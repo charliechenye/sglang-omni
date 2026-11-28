@@ -149,7 +149,6 @@ class Qwen3ASRTemporalModelRunner(Qwen3ASRModelRunner):
         else:
             pass
         verification = batch_result.logits_output.temporal_verification
-        output.outputs[verification.request_id].data = None
         return Qwen3ASRTemporalRunnerOutput(
             outputs=output.outputs,
             req_ids=output.req_ids,

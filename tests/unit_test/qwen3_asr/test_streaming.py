@@ -9,6 +9,7 @@ import torch
 
 import sglang_omni.preprocessing.transcription as transcription
 from sglang_omni.models.qwen3_asr.request_builders import (
+    encode_literal,
     make_qwen3_asr_scheduler_adapters,
     retained_streaming_prefix,
 )
@@ -46,7 +47,9 @@ def test_retained_streaming_prefix_rolls_back_tokens(
     expected_ids: list[int],
     expected_text: str,
 ) -> None:
-    assert retained_streaming_prefix(Tokenizer(), text, rollback) == (
+    tokenizer = Tokenizer()
+    transcript_token_ids = encode_literal(tokenizer, text)
+    assert retained_streaming_prefix(tokenizer, transcript_token_ids, rollback) == (
         expected_ids,
         expected_text,
     )
@@ -57,7 +60,9 @@ def test_retained_streaming_prefix_drops_incomplete_utf8_suffix() -> None:
         def decode(self, token_ids: list[int], **_: object) -> str:
             return {3: "hello\ufffd", 2: "hello"}.get(len(token_ids), "")
 
-    assert retained_streaming_prefix(Utf8Tokenizer(), "four", 1) == (
+    tokenizer = Utf8Tokenizer()
+    transcript_token_ids = encode_literal(tokenizer, "four")
+    assert retained_streaming_prefix(tokenizer, transcript_token_ids, 1) == (
         [1, 2],
         "hello",
     )

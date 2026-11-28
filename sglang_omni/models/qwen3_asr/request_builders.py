@@ -135,10 +135,13 @@ def encode_literal(tokenizer: PreTrainedTokenizerBase, text: str) -> list[int]:
 
 
 def retained_streaming_prefix(
-    tokenizer: PreTrainedTokenizerBase, text: str, rollback_tokens: int
+    tokenizer: PreTrainedTokenizerBase,
+    transcript_token_ids: list[int],
+    rollback_tokens: int,
 ) -> tuple[list[int], str]:
-    token_ids = encode_literal(tokenizer, text)
-    retained = token_ids[: max(len(token_ids) - rollback_tokens, 0)]
+    retained = transcript_token_ids[
+        : max(len(transcript_token_ids) - rollback_tokens, 0)
+    ]
     while retained:
         decoded = decode_token_ids(tokenizer, retained, skip_special_tokens=False)
         try:
@@ -254,13 +257,16 @@ def make_qwen3_asr_scheduler_adapters(
         is_streaming_refresh = params.get("_asr_streaming") is True
         streaming_prefix = params.get("_asr_streaming_prefix_text")
         rollback_tokens = int(params.get("_asr_streaming_rollback_tokens", 0))
-        streaming_prefix_token_ids, retained_prefix_text = (
-            retained_streaming_prefix(
-                tokenizer, streaming_prefix or "", rollback_tokens
+        if is_streaming_refresh and streaming_prefix:
+            transcript_token_ids = encode_literal(tokenizer, streaming_prefix)
+            streaming_prefix_token_ids, retained_prefix_text = (
+                retained_streaming_prefix(
+                    tokenizer, transcript_token_ids, rollback_tokens
+                )
             )
-            if is_streaming_refresh and streaming_prefix
-            else ([], "")
-        )
+        else:
+            transcript_token_ids = []
+            streaming_prefix_token_ids, retained_prefix_text = [], ""
         is_temporal_final_request = (
             enable_temporal_final_verification
             and payload.request.internal_realtime_final_verification
@@ -286,9 +292,8 @@ def make_qwen3_asr_scheduler_adapters(
             and bool(streaming_prefix)
             and rollback_tokens > 0
         ):
-            previous_token_ids = encode_literal(tokenizer, streaming_prefix)
             temporal_candidate_token_ids = tuple(
-                previous_token_ids[len(streaming_prefix_token_ids) :][:5]
+                transcript_token_ids[len(streaming_prefix_token_ids) :][:5]
             )
         else:
             pass

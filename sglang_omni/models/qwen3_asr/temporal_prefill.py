@@ -49,7 +49,7 @@ class Qwen3ASRTemporalPrefillAdder(PrefillAdder):
         try:
             extend_token_count = candidate_end - request.prefix_len
             remaining_new_tokens = min(
-                request.sampling_params.max_new_tokens - len(request.output_ids),
+                request.sampling_params.max_new_tokens,
                 CLIP_MAX_NEW_TOKENS,
             )
             required_tokens = (
@@ -153,8 +153,7 @@ class Qwen3ASRTemporalPrefillAdder(PrefillAdder):
             or request.sampling_params.temperature != 1
             or request.sampling_params.top_k != 1
             or request.sampling_params.repetition_penalty != 1
-            or request.sampling_params.max_new_tokens - len(request.output_ids)
-            < len(candidate_token_ids) + 1
+            or request.sampling_params.max_new_tokens < len(candidate_token_ids) + 1
         ):
             return False
         else:

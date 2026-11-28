@@ -61,7 +61,6 @@ from sglang_omni.models.qwen3_asr.temporal_verification import (
     verify_greedy_candidates,
 )
 from sglang_omni.proto import OmniRequest, StagePayload
-from sglang_omni.scheduling.engine_factory import SGLangGenerationEngineBuilder
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 
 
@@ -264,15 +263,17 @@ def test_graph_load_preserves_request_identity_and_logical_boundaries(
         "is_final",
         "max_tokens",
         "exclude_special_candidate",
+        "utf8_shortened",
         "expected",
     ),
     [
-        (False, True, 8, False, ()),
-        (True, False, 8, False, ()),
-        (True, True, 1, False, ()),
-        (True, True, 2, False, (24,)),
-        (True, True, 8, False, (24, 25)),
-        (True, True, 8, True, ()),
+        (False, True, 8, False, False, ()),
+        (True, False, 8, False, False, ()),
+        (True, True, 1, False, False, ()),
+        (True, True, 2, False, False, (24,)),
+        (True, True, 8, False, False, (24, 25)),
+        (True, True, 8, True, False, ()),
+        (True, True, 8, False, True, (23, 24, 25)),
     ],
 )
 def test_only_enabled_matching_final_requests_get_proposals(
@@ -281,8 +282,11 @@ def test_only_enabled_matching_final_requests_get_proposals(
     is_final: bool,
     max_tokens: int,
     exclude_special_candidate: bool,
+    utf8_shortened: bool,
     expected: tuple[int, ...],
 ) -> None:
+    prefix_encode_calls = 0
+
     class Tokenizer:
         eos_token_id = 2
         all_special_ids = [2, 42, 24] if exclude_special_candidate else [2, 42]
@@ -295,7 +299,10 @@ def test_only_enabled_matching_final_requests_get_proposals(
             return 42
 
         def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            nonlocal prefix_encode_calls
             assert not add_special_tokens
+            if text == "abcdef":
+                prefix_encode_calls += 1
             return [100, 101] if text == "<asr_text>" else [20, 21, 22, 23, 24, 25]
 
         def __call__(self, _text: str, *, add_special_tokens: bool = False):
@@ -303,6 +310,8 @@ def test_only_enabled_matching_final_requests_get_proposals(
             return SimpleNamespace(input_ids=[11, 42, 12, 13])
 
         def decode(self, token_ids: list[int], **_: object) -> str:
+            if utf8_shortened and len(token_ids) == 4:
+                return "abc\ufffd"
             return "".join("abcdef"[token_id - 20] for token_id in token_ids)
 
     monkeypatch.setattr(
@@ -310,8 +319,9 @@ def test_only_enabled_matching_final_requests_get_proposals(
         "load_audio",
         lambda _source, **_kwargs: np.zeros(1600, dtype=np.float32),
     )
+    tokenizer = Tokenizer()
     request_builder, _ = make_qwen3_asr_scheduler_adapters(
-        tokenizer=Tokenizer(),
+        tokenizer=tokenizer,
         max_new_tokens=max_tokens,
         feature_extractor=lambda *_args, **_kwargs: SimpleNamespace(
             input_features=torch.zeros((1, 128, 100)),
@@ -329,7 +339,7 @@ def test_only_enabled_matching_final_requests_get_proposals(
                 "_asr_streaming_prefix_text": "abcdef",
                 "_asr_streaming_rollback_tokens": 2,
             },
-            internal_realtime_final_verification=enabled and is_final,
+            internal_realtime_final_verification=is_final,
         ),
         data={},
     )
@@ -338,6 +348,10 @@ def test_only_enabled_matching_final_requests_get_proposals(
     temporal = request_data.temporal_request
     assert (() if temporal is None else temporal.candidate_token_ids) == expected
     assert request_data.req.sampling_params.temperature == 1
+    assert prefix_encode_calls == 1
+    if utf8_shortened:
+        assert request_data.streaming_prefix_text == "abc"
+        assert request_data.prompt_token_ids[-3:] == [20, 21, 22]
 
 
 def test_internal_final_marker_round_trips_without_public_serialization() -> None:
@@ -360,9 +374,7 @@ def test_engine_builder_selects_temporal_runner_and_scheduler_only_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     builder = object.__new__(Qwen3ASREngineBuilder)
-    builder.enable_temporal_final_verification = False
     builder.torch_mps_model_runner = None
-    builder.audio_encoder_service = None
     builder.uses_torch_mps = lambda: False
     model_worker = SimpleNamespace(
         model_runner=SimpleNamespace(
@@ -370,23 +382,17 @@ def test_engine_builder_selects_temporal_runner_and_scheduler_only_when_enabled(
             is_hybrid_ssm_cache=False,
         )
     )
+    encoder_service = SimpleNamespace(close=lambda: None)
+    builder.audio_encoder_service = encoder_service
     monkeypatch.setattr(Qwen3ASRModelRunner, "__init__", lambda *_args: None)
     monkeypatch.setattr(Qwen3ASRTemporalModelRunner, "__init__", lambda *_args: None)
-    ordinary_runner = builder.make_model_runner(model_worker, object())
-    assert isinstance(ordinary_runner, Qwen3ASRModelRunner)
-
-    inherited_scheduler = object()
-    inherited_calls: list[dict[str, object]] = []
-
-    def make_inherited_scheduler(
-        _builder: SGLangGenerationEngineBuilder, **kwargs: object
-    ) -> object:
-        inherited_calls.append(kwargs)
-        return inherited_scheduler
-
+    request_builder = object()
+    result_adapter = object()
+    scheduler_extras = {"prefill_coalesce_requests": 3}
     monkeypatch.setattr(
-        SGLangGenerationEngineBuilder, "make_scheduler", make_inherited_scheduler
+        builder, "make_adapters", lambda _model: (request_builder, result_adapter)
     )
+    monkeypatch.setattr(builder, "extra_scheduler_kwargs", lambda: scheduler_extras)
     monkeypatch.setattr(
         engine_builder_module,
         "get_schedule",
@@ -399,33 +405,64 @@ def test_engine_builder_selects_temporal_runner_and_scheduler_only_when_enabled(
     monkeypatch.setattr(
         engine_builder_module, "TokenToKVPoolAllocator", NativeAllocator
     )
-    monkeypatch.setattr(
-        Qwen3ASRTemporalScheduler,
-        "__init__",
-        lambda *_args, **_kwargs: None,
-    )
-    scheduler_args = {
-        "model_worker": model_worker,
-        "tree_cache": object(),
-        "req_to_token_pool": object(),
-        "token_to_kv_pool_allocator": NativeAllocator(),
-        "server_args": object(),
-        "model_config": object(),
-        "model_runner": ordinary_runner,
-        "request_builder": None,
-        "result_adapter": None,
-        "extra_scheduler_kwargs": {},
-    }
-    assert builder.make_scheduler(**scheduler_args) is inherited_scheduler
-    assert inherited_calls == [scheduler_args]
+    ordinary_scheduler_kwargs: list[dict[str, object]] = []
+    temporal_scheduler_kwargs: list[dict[str, object]] = []
 
-    builder.enable_temporal_final_verification = True
-    temporal_runner = builder.make_model_runner(model_worker, object())
-    assert isinstance(temporal_runner, Qwen3ASRTemporalModelRunner)
-    scheduler_args["model_runner"] = temporal_runner
-    temporal_scheduler = builder.make_scheduler(**scheduler_args)
-    assert isinstance(temporal_scheduler, Qwen3ASRTemporalScheduler)
-    assert len(inherited_calls) == 1
+    def capture_ordinary_scheduler(_scheduler: OmniScheduler, **kwargs: object) -> None:
+        ordinary_scheduler_kwargs.append(kwargs)
+
+    def capture_temporal_scheduler(
+        _scheduler: Qwen3ASRTemporalScheduler, **kwargs: object
+    ) -> None:
+        temporal_scheduler_kwargs.append(kwargs)
+
+    monkeypatch.setattr(OmniScheduler, "__init__", capture_ordinary_scheduler)
+    monkeypatch.setattr(
+        Qwen3ASRTemporalScheduler, "__init__", capture_temporal_scheduler
+    )
+    tree_cache = object()
+    req_to_token_pool = object()
+    allocator = NativeAllocator()
+    server_args = object()
+    model_config = object()
+    output_proc = object()
+
+    for enabled in (False, True):
+        builder.enable_temporal_final_verification = enabled
+        scheduler, model_runner = builder.build_runtime(
+            model_worker=model_worker,
+            model=object(),
+            output_proc=output_proc,
+            tree_cache=tree_cache,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=allocator,
+            server_args=server_args,
+            model_config=model_config,
+        )
+        if enabled:
+            assert isinstance(model_runner, Qwen3ASRTemporalModelRunner)
+            assert isinstance(scheduler, Qwen3ASRTemporalScheduler)
+            captured_scheduler_kwargs = temporal_scheduler_kwargs[-1]
+        else:
+            assert isinstance(model_runner, Qwen3ASRModelRunner)
+            assert isinstance(scheduler, OmniScheduler)
+            captured_scheduler_kwargs = ordinary_scheduler_kwargs[-1]
+
+        assert captured_scheduler_kwargs == {
+            "tp_worker": model_worker,
+            "tree_cache": tree_cache,
+            "req_to_token_pool": req_to_token_pool,
+            "token_to_kv_pool_allocator": allocator,
+            "server_args": server_args,
+            "model_config": model_config,
+            "model_runner": model_runner,
+            "request_builder": request_builder,
+            "result_adapter": result_adapter,
+            "abort_callback": None,
+            "request_finished_callback": None,
+            "shutdown_callback": encoder_service.close,
+            **scheduler_extras,
+        }
 
 
 def test_runner_passes_pending_target_token_to_native_result() -> None:
@@ -911,12 +948,19 @@ def test_temporal_precommit_reclaims_only_the_rejected_suffix(
         )
     )
     published_next_tokens: list[list[int]] = []
+    emitted_token_batches: list[tuple[int, ...]] = []
+
+    def record_committed_tokens(
+        emitted_request: Req,
+        _request_data: Qwen3ASRRequestData,
+    ) -> None:
+        emitted_token_batches.append(tuple(emitted_request.output_ids_through_stop))
 
     def record_batch_failure(batch: ScheduleBatch, error: Exception) -> None:
         assert batch is schedule_batch
         raise error
 
-    monkeypatch.setattr(scheduler, "emit_speculative_tokens", lambda *_args: None)
+    monkeypatch.setattr(scheduler, "emit_speculative_tokens", record_committed_tokens)
     monkeypatch.setattr(scheduler, "handle_batch_failure", record_batch_failure)
     scheduler.process_batch_result(schedule_batch, batch_result)
     assert precommit_state == (
@@ -949,11 +993,13 @@ def test_temporal_precommit_reclaims_only_the_rejected_suffix(
         assert request.output_ids == array("q")
         assert request.finished()
         assert published_next_tokens == []
+        assert emitted_token_batches == []
         assert streamed_request_outputs == [()]
         assert released_checkpoints == [False]
         return
     else:
         assert list(request.output_ids) == [*accepted_prefix, pending_token_id]
+        assert emitted_token_batches == [tuple([*accepted_prefix, pending_token_id])]
 
     if request.finished():
         assert pending_token_id == 2
