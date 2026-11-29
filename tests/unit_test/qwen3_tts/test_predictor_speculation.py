@@ -1072,9 +1072,17 @@ def test_disabled_native_api_skips_speculative_dispatch() -> None:
     assert calls[0][1].shape == (1, 1, 8)
 
 
-def test_native_host_and_conditional_dispatch_can_alternate_safely() -> None:
+def test_native_host_and_conditional_dispatch_can_alternate_safely(
+    monkeypatch,
+) -> None:
+    import sglang_omni.models.qwen3_tts.speculative_execution as speculative_execution
     from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
 
+    monkeypatch.setattr(
+        speculative_execution,
+        "load_conditional_graph_extension",
+        lambda: pytest.fail("Predictor dispatch must not build the CUDA bridge"),
+    )
     native_result = (torch.tensor([1]), torch.tensor([10]))
     host_result = (torch.tensor([2]), torch.tensor([20]))
     device_packet = torch.zeros((128,), dtype=torch.long)
