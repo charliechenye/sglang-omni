@@ -17,6 +17,11 @@ from sglang_omni.models.qwen3_tts.sampling_kernels import (
     triton,
 )
 
+if triton is not None:
+    import triton.language as tl
+else:
+    tl = None
+
 SpeculativeDrawPurpose = Literal["proposal", "acceptance", "correction", "bonus"]
 
 SPECULATIVE_DRAW_SALTS: dict[SpeculativeDrawPurpose, int] = {
@@ -136,3 +141,97 @@ def speculative_uniforms_frame_pool(
         num_warps=4,
     )
     return output[: seeds.shape[0], :, :max_rounds, :max_verify_width]
+
+
+if triton is not None:
+
+    @triton.jit
+    def gather_conditional_round_uniforms_kernel(POOL, STATE, OUTPUT):
+        round_index = tl.load(STATE + 1)
+        lane = tl.arange(0, 16)
+        offset = (lane // 4) * 56 + round_index * 4 + lane % 4
+        tl.store(OUTPUT + lane, tl.load(POOL + offset))
+
+    @triton.jit
+    def publish_conditional_round_kernel(
+        STATE,
+        METADATA,
+        LEDGER,
+        DEPTH: tl.constexpr,
+        WIDTH: tl.constexpr,
+    ):
+        current_depth = tl.load(STATE)
+        round_index = tl.load(STATE + 1)
+        accepted_count = tl.load(METADATA).to(tl.int32)
+        active_count = tl.load(METADATA + 1).to(tl.int32)
+        proposed_count = tl.load(METADATA + 2).to(tl.int32)
+        committed_count = tl.load(METADATA + 3).to(tl.int32)
+        valid_target_count = tl.load(METADATA + 6).to(tl.int32)
+        next_depth = tl.load(METADATA + 7).to(tl.int32)
+        invalid_rows = tl.load(METADATA + 8)
+        valid_index = (round_index >= 0) & (round_index < 14)
+        valid_round = (
+            (current_depth == DEPTH)
+            & valid_index
+            & (invalid_rows == 0)
+            & (committed_count >= 1)
+            & (committed_count <= WIDTH)
+            & (accepted_count + 1 == committed_count)
+            & (proposed_count == WIDTH - 1)
+            & (valid_target_count == WIDTH)
+            & (next_depth == DEPTH + committed_count)
+            & (next_depth <= 15)
+            & (active_count == (next_depth < 15).to(tl.int32))
+        )
+        column = tl.arange(0, 16)
+        metadata_values = tl.load(METADATA + column, mask=column < 9, other=0)
+        tl.store(
+            LEDGER + round_index * 9 + column,
+            metadata_values,
+            mask=(column < 9) & valid_index,
+        )
+        tl.store(STATE, next_depth, mask=valid_round)
+        tl.store(STATE + 1, round_index + 1, mask=valid_round)
+        tl.store(STATE + 2, tl.where(invalid_rows != 0, 7, 3), mask=~valid_round)
+
+else:
+    pass
+
+
+def gather_conditional_round_uniforms(
+    rng_pool: torch.Tensor, state: torch.Tensor, uniforms: torch.Tensor
+) -> None:
+    if triton is None or tl is None:
+        raise RuntimeError("conditional speculative RNG requires Triton")
+    else:
+        pass
+    assert rng_pool.shape == (1, 4, 14, 4)
+    assert state.shape == (3,) and uniforms.shape == (1, 4, 4)
+    assert rng_pool.is_contiguous() and uniforms.is_contiguous()
+    gather_conditional_round_uniforms_kernel[(1,)](
+        rng_pool, state, uniforms, num_warps=1
+    )
+
+
+def publish_conditional_round(
+    state: torch.Tensor,
+    metadata: torch.Tensor,
+    ledger: torch.Tensor,
+    round_depth: int,
+    verify_width: int,
+) -> None:
+    if triton is None or tl is None:
+        raise RuntimeError("conditional speculative state requires Triton")
+    else:
+        pass
+    assert state.shape == (3,)
+    assert metadata.shape == (1, 9) and metadata.dtype is torch.long
+    assert ledger.shape == (14, 9) and ledger.dtype is torch.long
+    publish_conditional_round_kernel[(1,)](
+        state,
+        metadata,
+        ledger,
+        DEPTH=round_depth,
+        WIDTH=verify_width,
+        num_warps=1,
+    )

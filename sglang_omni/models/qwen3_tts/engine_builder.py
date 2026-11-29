@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import FunctionType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -47,6 +47,9 @@ from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestD
 from sglang_omni.models.qwen3_tts.speculative_draft import (
     P16DraftRuntime,
     load_p16_draft_checkpoint,
+)
+from sglang_omni.models.qwen3_tts.speculative_execution import (
+    PredictorSpeculativeAuditObserver,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16WorkerTelemetry
 from sglang_omni.platforms import current_platform
@@ -87,6 +90,7 @@ else:
 logger = logging.getLogger(__name__)
 
 P16_ENABLE_ENV = "SGLANG_OMNI_QTTS_P16_ENABLE"
+P16_BACKEND_ENV = "SGLANG_OMNI_QTTS_P16_BACKEND"
 P16_DRAFT_PATH_ENV = "SGLANG_OMNI_QTTS_P16_DRAFT_PATH"
 P16_DRAFT_SHA256_ENV = "SGLANG_OMNI_QTTS_P16_DRAFT_SHA256"
 P16_TELEMETRY_PATH_ENV = "SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH"
@@ -95,6 +99,8 @@ P16_TALKER_HIDDEN_SIZE = 2048
 P16_PREDICTOR_HIDDEN_SIZE = 1024
 P16_NUM_CODE_GROUPS = 16
 P16_VOCAB_SIZE = 2048
+P16_CONDITIONAL_MIN_CUDA_VERSION = (12, 8)
+P16_CONDITIONAL_CUDA_VERSION_FALLBACK = "conditional-graph-requires-cuda-12.8"
 
 
 def p16_model_fallback_reason(
@@ -118,6 +124,25 @@ def p16_model_fallback_reason(
         or vocab_size != P16_VOCAB_SIZE
     ):
         return "unsupported-model"
+    else:
+        return None
+
+
+def p16_conditional_cuda_fallback_reason(cuda_version: str | None) -> str | None:
+    if cuda_version is None:
+        return P16_CONDITIONAL_CUDA_VERSION_FALLBACK
+    else:
+        pass
+    version_parts = cuda_version.split(".")
+    if len(version_parts) < 2 or not all(part.isdigit() for part in version_parts[:2]):
+        return P16_CONDITIONAL_CUDA_VERSION_FALLBACK
+    else:
+        pass
+    if (
+        tuple(int(part) for part in version_parts[:2])
+        < P16_CONDITIONAL_MIN_CUDA_VERSION
+    ):
+        return P16_CONDITIONAL_CUDA_VERSION_FALLBACK
     else:
         return None
 
@@ -290,6 +315,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         leading_silence_mask_frames: int = (
             qwen3_stages.DEFAULT_LEADING_SILENCE_MASK_FRAMES
         ),
+        speculative_audit_observer: PredictorSpeculativeAuditObserver | None = None,
     ) -> None:
         self.attn_implementation = attn_implementation
         self.prefill_coalesce_requests = prefill_coalesce_requests
@@ -298,6 +324,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             reference_encoder_cuda_graph_bucket_frames
         )
         self.leading_silence_mask_frames = leading_silence_mask_frames
+        self.speculative_audit_observer = speculative_audit_observer
         self.silence_codec_ids: torch.Tensor | None = None
         self.wrapper: Qwen3TTSModel | None = None
         self.talker_model: Qwen3TTSTalker | None = None
@@ -429,6 +456,13 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         else:
             pass
         p16_enabled = p16_enable_value == "1"
+        p16_backend_value = os.environ.get(P16_BACKEND_ENV, "host")
+        if p16_backend_value == "host":
+            p16_backend: Literal["host", "conditional"] = "host"
+        elif p16_backend_value == "conditional":
+            p16_backend = "conditional"
+        else:
+            raise ValueError(f"{P16_BACKEND_ENV} must be host or conditional")
         resolved_checkpoint_path = Path(checkpoint_dir).resolve()
         telemetry_path = os.environ.get(P16_TELEMETRY_PATH_ENV)
         p16_static_fallback_reason: str | None = None
@@ -471,6 +505,16 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 pass
         else:
             pass
+        if (
+            p16_enabled
+            and p16_backend == "conditional"
+            and p16_static_fallback_reason is None
+        ):
+            p16_static_fallback_reason = p16_conditional_cuda_fallback_reason(
+                torch.version.cuda
+            )
+        else:
+            pass
         model.code_predictor_p16_static_fallback_reason = p16_static_fallback_reason
         draft_loaded = False
         loaded_draft_sha256: str | None = None
@@ -484,6 +528,12 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 p16_fallback_reason = "unsupported-model"
             else:
                 pass
+        else:
+            pass
+        if p16_enabled and p16_backend == "conditional" and p16_fallback_reason:
+            raise RuntimeError(
+                f"P16 conditional backend is unsupported: {p16_fallback_reason}"
+            )
         else:
             pass
         if p16_enabled and p16_fallback_reason is None:
@@ -509,7 +559,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 projected_tables,
                 model.predictor_device,
             )
-            model.configure_code_predictor_p16(True)
+            model.configure_code_predictor_p16(True, backend=p16_backend)
             model.code_predictor_p16_enabled = (
                 model.code_predictor_spec_effective_width == 4
                 and model.code_predictor_spec_fallback_reason is None
@@ -525,7 +575,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             model.code_predictor_p16_draft = None
             model.code_predictor_p16_enabled = False
             model.code_predictor_p16_draft_sha256 = None
-            model.configure_code_predictor_p16(False)
+            model.configure_code_predictor_p16(False, backend=p16_backend)
             model.code_predictor_spec_fallback_reason = p16_fallback_reason
             if p16_enabled:
                 logger.warning(
@@ -539,6 +589,9 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 enabled=model.code_predictor_p16_enabled,
                 draft_sha256=loaded_draft_sha256,
                 draft_loaded=draft_loaded,
+                execution_backend=(
+                    p16_backend if model.code_predictor_p16_enabled else "native"
+                ),
             )
         else:
             model.code_predictor_p16_telemetry = None
@@ -605,11 +658,21 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         subtalker = request_builders.resolve_subtalker_sampling(
             self.wrapper._merge_generate_kwargs()  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
         )
+        if self.speculative_audit_observer is not None:
+            model.set_code_predictor_speculative_audit_observer(
+                self.speculative_audit_observer
+            )
+        else:
+            pass
         model.capture_predictor_graphs(
             do_sample=subtalker.do_sample,
             top_k=subtalker.top_k,
             top_p=subtalker.top_p,
         )
+        if model.code_predictor_p16_enabled and p16_backend == "conditional":
+            model.capture_code_predictor_conditional_graphs()
+        else:
+            pass
 
     def setup_model(
         self,
@@ -723,6 +786,25 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             "prefill_coalesce_wait_ms": self.prefill_coalesce_wait_ms,
             "should_run_top_priority_stream": current_platform.is_cuda(),
         }
+
+    def extra_scheduler_callbacks(self) -> dict[str, Callable[[], None]]:
+        return {"shutdown_callback": self.close_predictor_backend}
+
+    def close_predictor_backend(self) -> None:
+        talker_model = self.talker_model
+        if talker_model is not None:
+            talker_model.close_code_predictor_speculative_backend()
+            telemetry = talker_model.code_predictor_p16_telemetry
+            if telemetry is not None:
+                telemetry.close()
+                talker_model.code_predictor_p16_telemetry = None
+            else:
+                pass
+        else:
+            pass
+
+    def cleanup_build_failure(self) -> None:
+        self.close_predictor_backend()
 
     def make_abort_callback(self) -> Callable[[str], None]:
         def abort_request(request_id: str) -> None:

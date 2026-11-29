@@ -8,7 +8,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang_omni.models.qwen3_tts.speculative_execution import PredictorSpeculativeMixin
+from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalPendingSpeculativeFrame,
+    PredictorSpeculativeMixin,
+)
 from sglang_omni.models.qwen3_tts.speculative_runtime import (
     is_fatal_cuda_capture_error,
     speculative_opening_code_output_view,
@@ -19,6 +22,211 @@ from sglang_omni.utils.predictor_layers import (
     p16_fused_predictor_scratch_rows,
     resolve_fused_predictor_width,
 )
+
+
+class FakeCompletionEvent:
+    def __init__(self, ready: bool = True) -> None:
+        self.ready = ready
+        self.record_count = 0
+        self.query_count = 0
+        self.synchronize_count = 0
+
+    def record(self) -> None:
+        self.record_count += 1
+
+    def query(self) -> bool:
+        self.query_count += 1
+        return self.ready
+
+    def synchronize(self) -> None:
+        self.synchronize_count += 1
+
+
+def make_conditional_talker(
+    receipt_state: torch.Tensor,
+    receipt_ledger: torch.Tensor,
+    completion_event: FakeCompletionEvent,
+) -> SimpleNamespace:
+    conditional_state = torch.zeros((3,), dtype=torch.int32)
+    conditional_ledger = torch.full((14, 9), -1, dtype=torch.long)
+    host_state = torch.empty_like(conditional_state)
+    host_ledger = torch.empty_like(conditional_ledger)
+    output_codes = torch.zeros((1, 16), dtype=torch.long)
+    output_embeddings = torch.zeros((1, 8))
+    workspace = SimpleNamespace(rng_pool=torch.empty((1,)))
+    staged_inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    published_ledgers: list[list[list[int]]] = []
+
+    def launch() -> None:
+        conditional_state.copy_(receipt_state)
+        conditional_ledger.copy_(receipt_ledger)
+
+    def normalize_positions(
+        positions: torch.Tensor,
+        *,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        return positions.reshape(batch_size, seq_len).to(device=device)
+
+    def frame_ineligibility_reason(
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None,
+    ) -> None:
+        return None
+
+    talker = SimpleNamespace(
+        code_predictor_p16_backend="conditional",
+        code_predictor_spec_conditional_failed=False,
+        code_predictor_spec_conditional_pending_frame=None,
+        code_predictor_spec_conditional_opening=SimpleNamespace(
+            stage=lambda codes, hidden, positions: staged_inputs.append(
+                (codes, hidden, positions)
+            )
+        ),
+        code_predictor_spec_conditional_controller=SimpleNamespace(launch=launch),
+        code_predictor_spec_conditional_host_state=host_state,
+        code_predictor_spec_conditional_host_ledger=host_ledger,
+        code_predictor_spec_conditional_event=completion_event,
+        code_predictor_spec_conditional_state=conditional_state,
+        code_predictor_spec_conditional_ledger=conditional_ledger,
+        code_predictor_spec_conditional_graph_launch_count=0,
+        code_predictor_spec_cuda_errors=0,
+        code_predictor_spec_invalid_probability_rows=0,
+        code_predictor_spec_round_count=0,
+        code_predictor_spec_full_round_graph_replay_count=0,
+        code_predictor_spec_opening_graph_replay_count=0,
+        code_predictor_spec_proposed_count=0,
+        code_predictor_spec_accepted_count=0,
+        code_predictor_spec_committed_count=0,
+        code_predictor_spec_bonus_count=0,
+        code_predictor_spec_rejection_count=0,
+        code_predictor_spec_packed_forward_count=0,
+        code_predictor_spec_fused_predictor_forward_count=0,
+        code_predictor_spec_draft_head_evaluation_count=0,
+        code_predictor_spec_target_head_evaluation_count=0,
+        code_predictor_spec_packed_query_slots=0,
+        code_predictor_spec_padded_query_slots=0,
+        code_predictor_spec_effective_width_histogram={},
+        code_predictor_spec_probability_backend_execution_counts={"split_top_k": 0},
+        code_predictor_spec_acceptance_backend_execution_counts={"compact": 0},
+        code_predictor_spec_correction_forward_watch=False,
+        code_predictor_spec_frame_count=0,
+        code_predictor_p16_frame_ineligibility_reason=frame_ineligibility_reason,
+        predictor_device=torch.device("cpu"),
+        normalize_semantic_positions=normalize_positions,
+        ensure_code_predictor_speculative_workspace=lambda: workspace,
+        output_codes=output_codes,
+        output_embeds=output_embeddings,
+        publish_conditional_audit_snapshots=published_ledgers.append,
+        staged_inputs=staged_inputs,
+        published_ledgers=published_ledgers,
+    )
+    return talker
+
+
+@pytest.mark.parametrize("event_ready", [True, False])
+def test_conditional_launch_and_receipt_use_actual_round_ledger(
+    event_ready: bool,
+) -> None:
+    receipt_state = torch.tensor([15, 14, 0], dtype=torch.int32)
+    receipt_ledger = torch.full((14, 9), -1, dtype=torch.long)
+    current_depth = 1
+    for round_index in range(14):
+        verify_width = min(4, 15 - current_depth)
+        next_depth = current_depth + 1
+        receipt_ledger[round_index] = torch.tensor(
+            [
+                0,
+                int(next_depth < 15),
+                verify_width - 1,
+                1,
+                int(verify_width == 1),
+                int(verify_width > 1),
+                verify_width,
+                next_depth,
+                0,
+            ],
+            dtype=torch.long,
+        )
+        current_depth = next_depth
+    completion_event = FakeCompletionEvent(ready=event_ready)
+    talker = make_conditional_talker(receipt_state, receipt_ledger, completion_event)
+    layer0_codes = torch.tensor([[7]], dtype=torch.long)
+    talker_hidden = torch.ones((1, 1, 8))
+    semantic_positions = torch.tensor([11], dtype=torch.long)
+
+    pending_frame = PredictorSpeculativeMixin.launch_code_predictor_conditional_frame(
+        talker, layer0_codes, talker_hidden, semantic_positions
+    )
+
+    assert isinstance(pending_frame, ConditionalPendingSpeculativeFrame)
+    assert pending_frame.output_codes.shape == (1, 16, 1)
+    assert pending_frame.summed_embeddings.shape == (1, 1, 8)
+    assert talker.code_predictor_spec_conditional_graph_launch_count == 1
+    assert completion_event.record_count == 1
+    assert completion_event.query_count == completion_event.synchronize_count == 0
+    assert talker.staged_inputs[0][0] is layer0_codes
+    assert talker.staged_inputs[0][1] is talker_hidden
+    torch.testing.assert_close(talker.staged_inputs[0][2], semantic_positions)
+
+    resolved_codes, resolved_embeddings = (
+        PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+            talker, pending_frame
+        )
+    )
+
+    assert resolved_codes.shape == (1, 16, 1)
+    assert resolved_embeddings.shape == (1, 1, 8)
+    assert talker.code_predictor_spec_round_count == 14
+    assert talker.code_predictor_spec_full_round_graph_replay_count == 14
+    assert talker.code_predictor_spec_opening_graph_replay_count == 1
+    assert talker.code_predictor_spec_proposed_count == 36
+    assert talker.code_predictor_spec_committed_count == 14
+    assert talker.code_predictor_spec_probability_backend_execution_counts == {
+        "split_top_k": 50
+    }
+    assert talker.code_predictor_spec_acceptance_backend_execution_counts == {
+        "compact": 14
+    }
+    assert completion_event.query_count == 1
+    assert completion_event.synchronize_count == int(not event_ready)
+    assert pending_frame.resolved is True
+    assert talker.code_predictor_spec_conditional_pending_frame is None
+    assert talker.published_ledgers == [receipt_ledger.tolist()]
+    with pytest.raises(RuntimeError, match="already resolved"):
+        PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+            talker, pending_frame
+        )
+
+
+def test_conditional_device_error_is_fatal_without_telemetry() -> None:
+    receipt_state = torch.tensor([1, 0, 7], dtype=torch.int32)
+    receipt_ledger = torch.full((14, 9), -1, dtype=torch.long)
+    receipt_ledger[0] = torch.tensor([0, 1, 3, 1, 0, 1, 4, 2, 1])
+    completion_event = FakeCompletionEvent()
+    talker = make_conditional_talker(receipt_state, receipt_ledger, completion_event)
+    pending_frame = PredictorSpeculativeMixin.launch_code_predictor_conditional_frame(
+        talker,
+        torch.tensor([[7]], dtype=torch.long),
+        torch.ones((1, 1, 8)),
+        torch.tensor([11], dtype=torch.long),
+    )
+
+    assert isinstance(pending_frame, ConditionalPendingSpeculativeFrame)
+    with pytest.raises(RuntimeError, match="device execution failed with status 7"):
+        PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+            talker, pending_frame
+        )
+
+    assert completion_event.record_count == completion_event.query_count == 1
+    assert completion_event.synchronize_count == 0
+    assert talker.code_predictor_spec_conditional_failed is True
+    assert talker.code_predictor_spec_cuda_errors == 1
+    assert talker.code_predictor_spec_invalid_probability_rows == 1
+    assert talker.code_predictor_spec_conditional_pending_frame is None
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
@@ -391,6 +599,7 @@ def test_p16_terminal_cleanup_prevents_request_id_reuse_leaks() -> None:
         ),
         pending_p16_frame_telemetry={"reused": "stale-frame"},
         pending_p16_finish_reasons={"reused": "abort"},
+        pending_conditional_frame_publication=None,
     )
 
     Qwen3TTSModelRunner.on_request_terminal(runner, "reused", succeeded=False)

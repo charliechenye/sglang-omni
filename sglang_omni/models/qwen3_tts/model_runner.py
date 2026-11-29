@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, TypedDict
 
@@ -16,7 +17,10 @@ from sglang_omni.model_runner.prefill_inputs import (
     attach_omni_prefill_inputs,
 )
 from sglang_omni.models.qwen3_omni.talker_model_runner import QwenTalkerModelRunner
-from sglang_omni.models.qwen3_tts.speculative_execution import PredictorSpeculativeStats
+from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalPendingSpeculativeFrame,
+    PredictorSpeculativeStats,
+)
 from sglang_omni.models.qwen3_tts.speculative_telemetry import (
     P16FrameTelemetry,
     P16GraphDiagnostics,
@@ -50,6 +54,15 @@ QWEN3_TTS_MIN_NEW_FRAMES = 2
 logger = logging.getLogger(__name__)
 
 
+@dataclass(slots=True)
+class PendingConditionalFramePublication:
+    owner_request: SchedulerRequest
+    owner_request_id: str
+    speculative_frame: ConditionalPendingSpeculativeFrame
+    eligibility_reason: str | None
+    counters_before: dict[str, int] | None
+
+
 class Qwen3TTSModelInfo(TypedDict):
     predictor_cuda_graph: PredictorGraphStats
     predictor_speculative: PredictorSpeculativeStats
@@ -60,6 +73,9 @@ class Qwen3TTSModelRunner(ModelRunner):
 
     model: Qwen3TTSTalker
     tp_worker: ModelWorker
+    pending_conditional_frame_publication: PendingConditionalFramePublication | None = (
+        None
+    )
     # Resolved in __init__: post_process_outputs records a readiness event per
     # decode step, and the device cannot change under the runner.
     codes_event_module: ModuleType | None = None
@@ -79,6 +95,9 @@ class Qwen3TTSModelRunner(ModelRunner):
         self.silence_codec_ids = silence_codec_ids
         self.pending_p16_frame_telemetry: dict[str, P16FrameTelemetry] = {}
         self.pending_p16_finish_reasons: dict[str, str | None] = {}
+        self.pending_conditional_frame_publication: (
+            PendingConditionalFramePublication | None
+        ) = None
         self.codes_event_module = (
             torch.get_device_module(self.device)
             if has_device_streams(self.device)
@@ -90,6 +109,28 @@ class Qwen3TTSModelRunner(ModelRunner):
             "predictor_cuda_graph": self.model.predictor_graph_stats(),
             "predictor_speculative": self.model.predictor_speculative_stats(),
         }
+
+    def record_p16_failed_frame_counters(
+        self, counters_before: dict[str, int] | None
+    ) -> None:
+        telemetry = self.model.code_predictor_p16_telemetry
+        if telemetry is None or counters_before is None:
+            return
+        else:
+            pass
+        counters_after = self.model.p16_telemetry_counters()
+        telemetry.note_worker_counters(
+            {
+                name: counters_after[name] - counters_before[name]
+                for name in (
+                    "conditional_graph_launches",
+                    "graph_capture_failures",
+                    "eager_spec_rounds",
+                    "invalid_probability_rows",
+                    "cuda_errors",
+                )
+            }
+        )
 
     def before_prefill(
         self,
@@ -268,11 +309,8 @@ class Qwen3TTSModelRunner(ModelRunner):
         semantic_positions = self.sample_positions(forward_batch, layer0_codes.device)
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None:
-            self.model.code_predictor_forward(
-                layer0_codes,
-                hidden,
-                semantic_positions=semantic_positions,
-            )
+            eligibility_reason = None
+            counters_before = None
         else:
             eligibility_reason = (
                 self.model.code_predictor_p16_frame_ineligibility_reason(
@@ -282,28 +320,54 @@ class Qwen3TTSModelRunner(ModelRunner):
                 )
             )
             counters_before = self.model.p16_telemetry_counters()
-            try:
-                self.model.code_predictor_forward(
+        if self.pending_conditional_frame_publication is not None:
+            raise RuntimeError("a conditional Predictor frame is still pending")
+        else:
+            pass
+        conditional_async = (
+            self.model.code_predictor_p16_enabled
+            and self.model.code_predictor_p16_backend == "conditional"
+        )
+        try:
+            if conditional_async:
+                predictor_result = self.model.code_predictor_forward_async(
                     layer0_codes,
                     hidden,
                     semantic_positions=semantic_positions,
                 )
-            except Exception:
-                counters_after_failure = self.model.p16_telemetry_counters()
-                telemetry.note_worker_counters(
-                    {
-                        name: counters_after_failure[name] - counters_before[name]
-                        for name in (
-                            "graph_capture_failures",
-                            "eager_spec_rounds",
-                            "invalid_probability_rows",
-                            "cuda_errors",
-                        )
-                    }
+            else:
+                predictor_result = self.model.code_predictor_forward(
+                    layer0_codes,
+                    hidden,
+                    semantic_positions=semantic_positions,
                 )
-                raise
+        except Exception:
+            self.record_p16_failed_frame_counters(counters_before)
+            raise
+        else:
+            pass
+        if isinstance(predictor_result, ConditionalPendingSpeculativeFrame):
+            if len(requests) != 1:
+                raise RuntimeError(
+                    "conditional Predictor returned a pending multi-request frame"
+                )
             else:
                 pass
+            owner_request = requests[0]
+            self.pending_conditional_frame_publication = (
+                PendingConditionalFramePublication(
+                    owner_request=owner_request,
+                    owner_request_id=owner_request.request_id,
+                    speculative_frame=predictor_result,
+                    eligibility_reason=eligibility_reason,
+                    counters_before=counters_before,
+                )
+            )
+            self.has_pending_code_step = True
+            return
+        else:
+            pass
+        if telemetry is not None and counters_before is not None:
             counters_after = self.model.p16_telemetry_counters()
             counter_delta = {
                 name: counters_after[name] - counters_before[name]
@@ -318,6 +382,9 @@ class Qwen3TTSModelRunner(ModelRunner):
                     spec_openings=counter_delta["spec_openings"],
                     spec_rounds=counter_delta["rounds"],
                     spec_graph_replays=counter_delta["spec_graph_replays"],
+                    conditional_graph_launches=counter_delta[
+                        "conditional_graph_launches"
+                    ],
                     proposed=counter_delta["proposed"],
                     accepted=counter_delta["accepted"],
                     committed=counter_delta["committed"],
@@ -354,6 +421,8 @@ class Qwen3TTSModelRunner(ModelRunner):
                 self.pending_p16_frame_telemetry[sched_req.request_id] = frame_telemetry
             else:
                 pass
+        else:
+            pass
         self.has_pending_code_step = True
 
     def post_process_outputs(
@@ -368,6 +437,75 @@ class Qwen3TTSModelRunner(ModelRunner):
         else:
             pass
         self.has_pending_code_step = False
+        pending_frame = self.pending_conditional_frame_publication
+        if pending_frame is not None:
+            try:
+                self.model.resolve_code_predictor_conditional_frame(
+                    pending_frame.speculative_frame
+                )
+            except Exception:
+                self.record_p16_failed_frame_counters(pending_frame.counters_before)
+                raise
+            finally:
+                self.pending_conditional_frame_publication = None
+            if scheduler_output is None or len(scheduler_output.requests) != 1:
+                self.record_p16_failed_frame_counters(pending_frame.counters_before)
+                raise RuntimeError(
+                    "conditional Predictor frame lost its one-request output owner"
+                )
+            else:
+                pass
+            if (
+                scheduler_output.requests[0] is not pending_frame.owner_request
+                or scheduler_output.requests[0].request_id
+                != pending_frame.owner_request_id
+            ):
+                self.record_p16_failed_frame_counters(pending_frame.counters_before)
+                raise RuntimeError(
+                    "conditional Predictor frame output owner changed before resolve"
+                )
+            else:
+                pass
+            telemetry = self.model.code_predictor_p16_telemetry
+            if telemetry is not None:
+                counters_before = pending_frame.counters_before
+                if counters_before is None:
+                    raise RuntimeError(
+                        "conditional Predictor telemetry lost its launch counters"
+                    )
+                else:
+                    pass
+                counters_after = self.model.p16_telemetry_counters()
+                counter_delta = {
+                    name: counters_after[name] - counters_before[name]
+                    for name in counters_before
+                }
+                self.pending_p16_frame_telemetry[pending_frame.owner_request_id] = (
+                    P16FrameTelemetry(
+                        eligible=pending_frame.eligibility_reason is None,
+                        speculative=True,
+                        native_reason=None,
+                        spec_openings=counter_delta["spec_openings"],
+                        spec_rounds=counter_delta["rounds"],
+                        spec_graph_replays=counter_delta["spec_graph_replays"],
+                        conditional_graph_launches=counter_delta[
+                            "conditional_graph_launches"
+                        ],
+                        proposed=counter_delta["proposed"],
+                        accepted=counter_delta["accepted"],
+                        committed=counter_delta["committed"],
+                        graph_capture_failures=counter_delta["graph_capture_failures"],
+                        eager_spec_rounds=counter_delta["eager_spec_rounds"],
+                        invalid_probability_rows=counter_delta[
+                            "invalid_probability_rows"
+                        ],
+                        cuda_errors=counter_delta["cuda_errors"],
+                    )
+                )
+            else:
+                pass
+        else:
+            pass
         eos_id = int(self.model.config.codec_eos_token_id)
         # Note: (Jiaxin Deng) per-row clones were a c32 decode-loop hot spot;
         # rows must stay views of a snapshot, never of the reused graph buffers.
@@ -448,6 +586,16 @@ class Qwen3TTSModelRunner(ModelRunner):
         )
 
     def on_request_terminal(self, request_id: str, succeeded: bool) -> None:
+        pending_frame = self.pending_conditional_frame_publication
+        if pending_frame is not None and pending_frame.owner_request_id == request_id:
+            try:
+                self.model.resolve_code_predictor_conditional_frame(
+                    pending_frame.speculative_frame
+                )
+            finally:
+                self.pending_conditional_frame_publication = None
+        else:
+            pass
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None:
             return

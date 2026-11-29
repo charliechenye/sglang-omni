@@ -69,6 +69,8 @@ from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
 )
 from sglang_omni.models.qwen3_tts.speculative_draft import P16DraftRuntime
 from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalGraphController,
+    ConditionalPendingSpeculativeFrame,
     PredictorSpeculativeAuditObserver,
     PredictorSpeculativeMixin,
     PredictorSpeculativeOpeningGraph,
@@ -1282,6 +1284,32 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             PredictorSpeculativeRoundGraphKey
         ] = set()
         self.code_predictor_spec_graph_pool = None
+        self.code_predictor_p16_backend: Literal["host", "conditional"] = "host"
+        self.code_predictor_spec_conditional_opening: (
+            PredictorSpeculativeOpeningGraph | None
+        ) = None
+        self.code_predictor_spec_conditional_round_graphs: list[
+            torch.cuda.CUDAGraph
+        ] = []
+        self.code_predictor_spec_conditional_controller: (
+            ConditionalGraphController | None
+        ) = None
+        self.code_predictor_spec_conditional_state: torch.Tensor | None = None
+        self.code_predictor_spec_conditional_ledger: torch.Tensor | None = None
+        self.code_predictor_spec_conditional_host_state: torch.Tensor | None = None
+        self.code_predictor_spec_conditional_host_ledger: torch.Tensor | None = None
+        self.code_predictor_spec_conditional_event: torch.cuda.Event | None = None
+        self.code_predictor_spec_conditional_pending_frame: (
+            ConditionalPendingSpeculativeFrame | None
+        ) = None
+        self.code_predictor_spec_conditional_graph_launch_count = 0
+        self.code_predictor_spec_conditional_failed = False
+        self.code_predictor_spec_conditional_opening_audit: (
+            dict[str, torch.Tensor | int] | None
+        ) = None
+        self.code_predictor_spec_conditional_round_audits: dict[
+            int, dict[str, torch.Tensor | int]
+        ] = {}
         self.code_predictor_spec_lm_head_weights: torch.Tensor | None = None
         self.code_predictor_p16_draft: P16DraftRuntime | None = None
         self.code_predictor_p16_draft_sha256: str | None = None
@@ -1567,54 +1595,66 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         else:
             pass
         if self.code_predictor_spec_requested_width > 0:
-            try:
-                speculative_result = self.code_predictor_forward_speculative(
+            if self.code_predictor_p16_backend == "conditional":
+                pending_frame = self.launch_code_predictor_conditional_frame(
                     layer0_codes,
                     talker_hidden,
                     semantic_positions,
                 )
-            except Exception as error:
-                if self.code_predictor_p16_enabled:
-                    error_cursor: BaseException | None = error
-                    while error_cursor is not None:
-                        error_text = (
-                            f"{type(error_cursor).__module__}."
-                            f"{type(error_cursor).__name__}: {error_cursor}"
-                        ).lower()
-                        if any(
-                            marker in error_text
-                            for marker in (
-                                "cuda",
-                                "device-side assert",
-                                "illegal memory access",
-                                "unspecified launch failure",
-                            )
-                        ):
-                            self.code_predictor_spec_cuda_errors += 1
-                            break
-                        else:
-                            pass
-                        error_cursor = error_cursor.__cause__
-                    else:
-                        pass
+                if pending_frame is not None:
+                    return self.resolve_code_predictor_conditional_frame(pending_frame)
                 else:
                     pass
-                raise
             else:
-                pass
-            if speculative_result is not None:
-                return speculative_result
-            else:
-                self.code_predictor_spec_native_fallback_count += int(
-                    layer0_codes.shape[0]
-                )
-                self.code_predictor_spec_fallback_reason = (
-                    self.code_predictor_spec_fallback_reason
-                    or self.code_predictor_p16_frame_ineligibility_reason(
-                        layer0_codes, talker_hidden, semantic_positions
+                try:
+                    speculative_result = self.code_predictor_forward_speculative(
+                        layer0_codes,
+                        talker_hidden,
+                        semantic_positions,
                     )
-                    or "unsupported-predictor-capability"
+                except Exception as error:
+                    if self.code_predictor_p16_enabled:
+                        error_cursor: BaseException | None = error
+                        while error_cursor is not None:
+                            error_text = (
+                                f"{type(error_cursor).__module__}."
+                                f"{type(error_cursor).__name__}: {error_cursor}"
+                            ).lower()
+                            if any(
+                                marker in error_text
+                                for marker in (
+                                    "cuda",
+                                    "device-side assert",
+                                    "illegal memory access",
+                                    "unspecified launch failure",
+                                )
+                            ):
+                                self.code_predictor_spec_cuda_errors += 1
+                                break
+                            else:
+                                pass
+                            error_cursor = error_cursor.__cause__
+                        else:
+                            pass
+                    else:
+                        pass
+                    raise
+                else:
+                    pass
+                if speculative_result is not None:
+                    return speculative_result
+                else:
+                    pass
+            self.code_predictor_spec_native_fallback_count += int(layer0_codes.shape[0])
+            self.code_predictor_spec_fallback_reason = (
+                self.code_predictor_spec_fallback_reason
+                or self.code_predictor_p16_frame_ineligibility_reason(
+                    layer0_codes,
+                    talker_hidden,
+                    semantic_positions,
                 )
+                or "unsupported-predictor-capability"
+            )
         else:
             pass
         graph_result = self.predictor_forward_graphed(
@@ -1633,6 +1673,55 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             semantic_positions=semantic_positions,
         )
         return result_codes, summed_embeddings
+
+    @torch.no_grad()
+    def code_predictor_forward_async(
+        self,
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
+        if (
+            self.code_predictor_p16_backend != "conditional"
+            or self.code_predictor_spec_requested_width == 0
+        ):
+            return self.code_predictor_forward(
+                layer0_codes,
+                talker_hidden,
+                semantic_positions,
+            )
+        else:
+            pass
+        if layer0_codes.ndim == 1:
+            layer0_codes = layer0_codes.unsqueeze(1)
+        else:
+            pass
+        if talker_hidden.ndim == 2:
+            talker_hidden = talker_hidden.unsqueeze(1)
+        else:
+            pass
+        pending_frame = self.launch_code_predictor_conditional_frame(
+            layer0_codes,
+            talker_hidden,
+            semantic_positions,
+        )
+        if pending_frame is not None:
+            if (
+                self.code_predictor_spec_requested_width > 0
+                or self.code_predictor_p16_telemetry is not None
+            ):
+                self.code_predictor_output_frame_count += int(
+                    layer0_codes.shape[0] * layer0_codes.shape[1]
+                )
+            else:
+                pass
+            return pending_frame
+        else:
+            return self.code_predictor_forward(
+                layer0_codes,
+                talker_hidden,
+                semantic_positions,
+            )
 
     def predictor_graph_stats(self) -> PredictorGraphStats:
         return {

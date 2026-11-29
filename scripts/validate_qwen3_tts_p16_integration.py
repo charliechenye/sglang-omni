@@ -16,7 +16,7 @@ import tempfile
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypeAlias, cast
+from typing import Literal, TypeAlias, TypedDict, cast
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang_omni.models.qwen3_tts.engine_builder import (
+    P16_BACKEND_ENV,
     P16_DRAFT_PATH_ENV,
     P16_DRAFT_SHA256_ENV,
     P16_ENABLE_ENV,
@@ -54,7 +55,8 @@ P12_MANIFEST_SHA256 = "87ae5928d52fe1675b43c24ea15d7e054df3e0b4810e1c3ca1b42a4a4
 P12_TEACHER_BASE = "caf13d4d4bd0eab7edb7186675fb7307a5a0ecdc"
 P12_TEACHER_MODE = "native_fused_fixed_prefix"
 P15_COHORT_SHA256 = "c823f32c837b4979c0e74e4b1f4c60b53f40089e9f2a7119be6b11bb8ce24725"
-P16_SCHEMA = "qtts-p16-integration-v1"
+P16_SCHEMA = "qtts-p21-integration-v1"
+P19AB_TRACE_SCHEMA = "qtts-p19ab-exact-trace-v1"
 P16_UPSTREAM_BASE_SHA = "a6e2fc6d98ab6abbed1c0ea40d0a7d6d038f3d74"
 P16_NATIVE_REFERENCE_ROOT_ENV = "SGLANG_OMNI_QTTS_P16_REFERENCE_ROOT"
 P16_NATIVE_REFERENCE_IMPORTS: dict[str, str] = {
@@ -76,6 +78,22 @@ AuditValue: TypeAlias = torch.Tensor | int
 AuditRecord: TypeAlias = dict[str, AuditValue]
 
 
+class P19ABTraceFrame(TypedDict):
+    uid: str
+    ordinal: int
+    seed: int
+    codes: torch.Tensor
+    feedback: torch.Tensor
+    opening: AuditRecord
+    rounds: list[AuditRecord]
+
+
+class P19ABTraceArtifact(TypedDict):
+    schema: str
+    identity_sha256: str
+    frames: list[P19ABTraceFrame]
+
+
 @dataclass(frozen=True)
 class ValidationArguments:
     model: Path
@@ -85,6 +103,9 @@ class ValidationArguments:
     frames: int
     seeds: int
     out: Path
+    backend: Literal["host", "conditional"]
+    p19ab_trace_reference: Path | None
+    p19ab_trace_output: Path | None
 
 
 @dataclass(frozen=True)
@@ -141,6 +162,142 @@ class P16AuditCapture:
             self.current.rounds.append(record)
 
 
+def trace_identity_sha256(identity: dict[str, JsonValue]) -> str:
+    canonical_identity = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return json_digest(canonical_identity)
+
+
+def trace_frame_matches(actual: P19ABTraceFrame, expected: P19ABTraceFrame) -> bool:
+    if (
+        actual["uid"] != expected["uid"]
+        or actual["ordinal"] != expected["ordinal"]
+        or actual["seed"] != expected["seed"]
+        or actual["codes"].shape != expected["codes"].shape
+        or actual["codes"].dtype is not expected["codes"].dtype
+        or not torch.equal(actual["codes"], expected["codes"])
+        or actual["feedback"].shape != expected["feedback"].shape
+        or actual["feedback"].dtype is not expected["feedback"].dtype
+        or not torch.equal(actual["feedback"], expected["feedback"])
+        or len(actual["rounds"]) != len(expected["rounds"])
+    ):
+        return False
+    else:
+        pass
+    records = [(actual["opening"], expected["opening"])]
+    records.extend(zip(actual["rounds"], expected["rounds"], strict=True))
+    for actual_record, expected_record in records:
+        if actual_record.keys() != expected_record.keys():
+            return False
+        else:
+            pass
+        for name, actual_value in actual_record.items():
+            expected_value = expected_record[name]
+            if isinstance(actual_value, torch.Tensor) and isinstance(
+                expected_value, torch.Tensor
+            ):
+                if (
+                    actual_value.dtype is not expected_value.dtype
+                    or actual_value.shape != expected_value.shape
+                    or not torch.equal(actual_value, expected_value)
+                ):
+                    return False
+                else:
+                    pass
+            elif (
+                isinstance(expected_value, torch.Tensor)
+                or type(actual_value) is not type(expected_value)
+                or actual_value != expected_value
+            ):
+                return False
+            else:
+                pass
+        else:
+            pass
+    else:
+        pass
+    return True
+
+
+def load_p19ab_trace_reference(
+    path: Path,
+    expected_identity_sha256: str,
+    expected_frame_count: int,
+) -> P19ABTraceArtifact:
+    loaded = torch.load(
+        path.resolve(strict=True), map_location="cpu", weights_only=True
+    )
+    if not isinstance(loaded, dict):
+        raise RuntimeError("P19AB trace reference must contain a dictionary")
+    else:
+        pass
+    frames = loaded.get("frames")
+    if (
+        loaded.get("schema") != P19AB_TRACE_SCHEMA
+        or loaded.get("identity_sha256") != expected_identity_sha256
+        or not isinstance(frames, list)
+        or len(frames) != expected_frame_count
+    ):
+        raise RuntimeError("P19AB trace reference identity or frame count differs")
+    else:
+        pass
+    typed_frames: list[P19ABTraceFrame] = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            raise RuntimeError("P19AB trace reference frame must be a dictionary")
+        else:
+            pass
+        uid = frame.get("uid")
+        ordinal = frame.get("ordinal")
+        seed = frame.get("seed")
+        codes = frame.get("codes")
+        feedback = frame.get("feedback")
+        opening = frame.get("opening")
+        rounds = frame.get("rounds")
+        if (
+            not isinstance(uid, str)
+            or not isinstance(ordinal, int)
+            or not isinstance(seed, int)
+            or not isinstance(codes, torch.Tensor)
+            or not isinstance(feedback, torch.Tensor)
+            or not isinstance(opening, dict)
+            or not isinstance(rounds, list)
+        ):
+            raise RuntimeError("P19AB trace reference frame fields are malformed")
+        else:
+            pass
+        audit_records = [opening, *rounds]
+        if not all(
+            isinstance(record, dict)
+            and all(
+                isinstance(name, str)
+                and (isinstance(value, torch.Tensor) or isinstance(value, int))
+                for name, value in record.items()
+            )
+            for record in audit_records
+        ):
+            raise RuntimeError("P19AB trace reference audit fields are malformed")
+        else:
+            pass
+        typed_frames.append(
+            P19ABTraceFrame(
+                uid=uid,
+                ordinal=ordinal,
+                seed=seed,
+                codes=codes,
+                feedback=feedback,
+                opening=opening,
+                rounds=rounds,
+            )
+        )
+    else:
+        pass
+    return P19ABTraceArtifact(
+        schema=P19AB_TRACE_SCHEMA,
+        identity_sha256=expected_identity_sha256,
+        frames=typed_frames,
+    )
+
+
 @dataclass
 class AuditTotals:
     native_target_rows: int = 0
@@ -180,6 +337,21 @@ def parse_arguments() -> ValidationArguments:
     parser.add_argument("--frames", type=int, choices=(4, 128), required=True)
     parser.add_argument("--seeds", type=int, choices=(1, 4), required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--backend", choices=("host", "conditional"), default="host")
+    parser.add_argument(
+        "--p19ab-trace-reference",
+        type=Path,
+        help="frozen P19AB host trace required for a passing host or conditional validation",
+    )
+    parser.add_argument(
+        "--p19ab-trace-output",
+        type=Path,
+        help=(
+            "write the host trace; without --p19ab-trace-reference this produces a "
+            "trace-capture-only receipt, not a validation pass; only a trace produced "
+            "from the pinned P19AB baseline can be used as the frozen reference"
+        ),
+    )
     parsed = parser.parse_args()
     return ValidationArguments(
         model=parsed.model,
@@ -189,6 +361,9 @@ def parse_arguments() -> ValidationArguments:
         frames=parsed.frames,
         seeds=parsed.seeds,
         out=parsed.out,
+        backend=parsed.backend,
+        p19ab_trace_reference=parsed.p19ab_trace_reference,
+        p19ab_trace_output=parsed.p19ab_trace_output,
     )
 
 
@@ -552,11 +727,14 @@ def build_talker(
     device: torch.device,
     *,
     enabled: bool,
+    backend: Literal["host", "conditional"] = "host",
     draft_path: Path | None = None,
     max_running_requests: int = 1,
+    audit_observer: P16AuditCapture | None = None,
 ) -> tuple[OmniScheduler[Qwen3TTSSGLangRequestData], Qwen3TTSTalker]:
     variable_names = (
         P16_ENABLE_ENV,
+        P16_BACKEND_ENV,
         P16_DRAFT_PATH_ENV,
         P16_DRAFT_SHA256_ENV,
         "SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH",
@@ -566,6 +744,7 @@ def build_talker(
     prior_environment = {name: os.environ.get(name) for name in variable_names}
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ[P16_BACKEND_ENV] = backend
     os.environ.pop("SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH", None)
     if enabled:
         if draft_path is None:
@@ -578,7 +757,10 @@ def build_talker(
         os.environ[P16_DRAFT_PATH_ENV] = "/p16-disabled-draft-must-not-be-read"
         os.environ[P16_DRAFT_SHA256_ENV] = "invalid-disabled-digest"
     try:
-        builder = Qwen3TtsEngineBuilder(leading_silence_mask_frames=0)
+        builder = Qwen3TtsEngineBuilder(
+            leading_silence_mask_frames=0,
+            speculative_audit_observer=audit_observer,
+        )
         scheduler = builder.build(
             str(model_path),
             device=device.type,
@@ -1457,7 +1639,7 @@ def audit_sequential_reference(
     assert_tensor_equal(
         code_prefix.cpu().unsqueeze(-1),
         candidate_codes,
-        "same_seed_B_C_trace_exact",
+        "sequential_reference_codes_exact",
         context,
     )
     codec_tables = talker.code_predictor.model.codec_embedding.weight
@@ -1916,9 +2098,7 @@ def audit_capacity_four_batch_fallback(
         close_runtime(scheduler)
 
 
-def opening_trace_checks(
-    first: AuditRecord, other: AuditRecord
-) -> dict[str, bool]:
+def opening_trace_checks(first: AuditRecord, other: AuditRecord) -> dict[str, bool]:
     fields = (
         "opening_logits",
         "opening_sampling_seeds",
@@ -2027,11 +2207,15 @@ def test_request_reset_and_reuse(
         "repeated_feedback": torch.equal(first_embedding, repeated_embedding),
         "independent_codes": torch.equal(first_codes, independent_codes),
         "independent_feedback": torch.equal(first_embedding, independent_embedding),
-        **{f"independent_{name}": passed for name, passed in independent_opening.items()},
+        **{
+            f"independent_{name}": passed
+            for name, passed in independent_opening.items()
+        },
         **{f"repeated_{name}": passed for name, passed in repeated_opening.items()},
         "repeated_round_count": len(first_audit.rounds) == len(repeated_audit.rounds),
         "repeated_rounds": first_evidence["rounds"] == repeated_evidence["rounds"],
-        "independent_rounds": first_evidence["rounds"] == independent_evidence["rounds"],
+        "independent_rounds": first_evidence["rounds"]
+        == independent_evidence["rounds"],
         "repeated_seed": first_speculative_seed == repeated_speculative_seed,
         "independent_seed": first_speculative_seed == independent_speculative_seed,
         "changed_seed": first_speculative_seed != second_speculative_seed,
@@ -2142,9 +2326,7 @@ def candidate_control_main() -> int:
     arguments = parser.parse_args()
     try:
         device = require_h200()
-        artifact = torch.load(
-            arguments.inputs, map_location="cpu", weights_only=True
-        )
+        artifact = torch.load(arguments.inputs, map_location="cpu", weights_only=True)
         # The coordinator serializes frames in frame-major, then seed order.
         # Both controls consume the same frozen rows as the upstream reference.
         cohort = [
@@ -2189,6 +2371,11 @@ def candidate_control_main() -> int:
 
 def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
     candidate_sha = current_git_sha()
+    capture_only = (
+        arguments.backend == "host"
+        and arguments.p19ab_trace_reference is None
+        and arguments.p19ab_trace_output is not None
+    )
     require(
         not arguments.out.exists(),
         "receipt_path",
@@ -2197,6 +2384,28 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
     require(
         arguments.out.is_absolute(), "receipt_path", "--out must be an absolute path"
     )
+    require(
+        arguments.p19ab_trace_reference is not None or capture_only,
+        "p19ab_trace_reference",
+        (
+            "passing host and conditional validation require a frozen P19AB host trace; "
+            "host may omit it only when writing a trace-capture-only artifact"
+        ),
+    )
+    if arguments.p19ab_trace_output is not None:
+        require(
+            arguments.backend == "host",
+            "p19ab_trace_output",
+            "only the host backend can create the P19AB trace artifact",
+        )
+        require(
+            arguments.p19ab_trace_output.is_absolute()
+            and not arguments.p19ab_trace_output.exists(),
+            "p19ab_trace_output",
+            "P19AB trace output must be an unused absolute path",
+        )
+    else:
+        pass
     native_reference_path = arguments.out.with_suffix(".native-reference.pt")
     native_reference_json_path = arguments.out.with_suffix(".native-reference.json")
     require(
@@ -2220,6 +2429,36 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
         "p15_gate",
         "P15A cohort identity differs from the P16 validation cohort",
     )
+    trace_inputs: list[JsonValue] = [
+        {
+            "uid": frame.uid,
+            "ordinal": frame.ordinal,
+            "seed": seed_for(frame.uid, frame.ordinal, repeat),
+        }
+        for frame in cohort
+        for repeat in range(arguments.seeds)
+    ]
+    trace_identity: dict[str, JsonValue] = {
+        "model_identity": model_identity_value,
+        "draft_sha256": P16_DRAFT_SHA256,
+        "cohort_sha256": cohort_sha,
+        "frame_inputs": trace_inputs,
+        "sampling": {
+            "do_sample": True,
+            "temperature": 0.9,
+            "top_p": 1.0,
+            "top_k": P16_MAX_TOP_K,
+        },
+    }
+    trace_identity_hash = trace_identity_sha256(trace_identity)
+    if arguments.p19ab_trace_reference is None:
+        p19ab_trace_reference = None
+    else:
+        p19ab_trace_reference = load_p19ab_trace_reference(
+            arguments.p19ab_trace_reference,
+            trace_identity_hash,
+            arguments.frames * arguments.seeds,
+        )
     require(
         sha256_file(draft_path) == P16_DRAFT_SHA256,
         "draft_checkpoint",
@@ -2327,11 +2566,14 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
     os.environ.pop("MASTER_PORT", None)
     device = require_h200()
     print("P16_CONTROL_START candidate_on", flush=True)
+    audit_capture = P16AuditCapture()
     candidate_scheduler, talker = build_talker(
         model_path,
         device,
         enabled=True,
+        backend=arguments.backend,
         draft_path=draft_path,
+        audit_observer=audit_capture,
     )
     try:
         require(
@@ -2370,9 +2612,9 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
         )
 
         totals = AuditTotals()
-        audit_capture = P16AuditCapture()
         candidate_visits: list[dict[str, JsonValue]] = []
-        same_seed_trace_exact = True
+        candidate_trace_frames: list[P19ABTraceFrame] = []
+        p19ab_trace_exact = p19ab_trace_reference is not None
         for cohort_index, frame in enumerate(cohort):
             for repeat in range(arguments.seeds):
                 seed = seed_for(frame.uid, frame.ordinal, repeat)
@@ -2398,6 +2640,30 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
                     totals,
                 )
                 audit_capture.release(captured)
+                if captured.opening is None:
+                    raise RuntimeError("production trace omitted the opening state")
+                else:
+                    pass
+                trace_frame = P19ABTraceFrame(
+                    uid=frame.uid,
+                    ordinal=frame.ordinal,
+                    seed=seed,
+                    codes=candidate_codes,
+                    feedback=candidate_embedding,
+                    opening=captured.opening,
+                    rounds=captured.rounds,
+                )
+                candidate_trace_frames.append(trace_frame)
+                if p19ab_trace_reference is not None:
+                    expected_trace_frame = p19ab_trace_reference["frames"][
+                        len(candidate_trace_frames) - 1
+                    ]
+                    p19ab_trace_exact = (
+                        trace_frame_matches(trace_frame, expected_trace_frame)
+                        and p19ab_trace_exact
+                    )
+                else:
+                    pass
                 evidence["cohort_index"] = cohort_index
                 counter_json: dict[str, JsonValue] = {}
                 for name, value in counters.items():
@@ -2497,7 +2763,7 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
             "native_target_logits_exact": True,
             "compact_probability_exact": True,
             "committed_kv_exact": True,
-            "same_seed_B_C_trace_exact": same_seed_trace_exact,
+            "p19ab_trace_reference_match": p19ab_trace_exact,
             "reject_and_bonus_audited": True,
             "real_wrapper_used": type(talker).__name__ == "Qwen3TTSTalker",
             "graph_replays_no_fallback": (
@@ -2514,15 +2780,40 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
             == P16_DRAFT_SHA256,
             "no_cuda_errors": no_cuda_errors,
         }
-        require(
-            all(checks.values()),
-            "p16_checks",
-            f"one or more required P16 checks failed: {[name for name, passed in checks.items() if not passed]}",
+        required_checks = (
+            [
+                passed
+                for name, passed in checks.items()
+                if name != "p19ab_trace_reference_match"
+            ]
+            if capture_only
+            else list(checks.values())
         )
+        require(
+            all(required_checks),
+            "p16_checks",
+            f"one or more required P16 checks failed: {[name for name, passed in checks.items() if not passed and not (capture_only and name == 'p19ab_trace_reference_match')]}",
+        )
+        if arguments.p19ab_trace_output is not None:
+            write_torch_atomic(
+                arguments.p19ab_trace_output,
+                P19ABTraceArtifact(
+                    schema=P19AB_TRACE_SCHEMA,
+                    identity_sha256=trace_identity_hash,
+                    frames=candidate_trace_frames,
+                ),
+            )
+        else:
+            pass
         receipt: dict[str, JsonValue] = {
             "schema": P16_SCHEMA,
-            "status": "P16_INTEGRATION_PASS",
+            "status": (
+                "P21_HOST_TRACE_CAPTURE_ONLY"
+                if capture_only
+                else "P21_INTEGRATION_PASS"
+            ),
             "candidate_sha": candidate_sha,
+            "backend": arguments.backend,
             "draft_sha256": P16_DRAFT_SHA256,
             "model_revision": P16_MODEL_REVISION,
             "production_entrypoint": "Qwen3TTSTalker.code_predictor_forward",

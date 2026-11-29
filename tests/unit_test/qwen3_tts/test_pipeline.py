@@ -2924,6 +2924,26 @@ def test_qwen3_tts_p16_model_gate_checks_talker_and_predictor_widths() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("cuda_version", "expected_reason"),
+    [
+        (None, "conditional-graph-requires-cuda-12.8"),
+        ("unknown", "conditional-graph-requires-cuda-12.8"),
+        ("12.7", "conditional-graph-requires-cuda-12.8"),
+        ("12.8", None),
+        ("13.0", None),
+    ],
+)
+def test_qwen3_tts_p16_conditional_backend_checks_cuda_version(
+    cuda_version: str | None, expected_reason: str | None
+) -> None:
+    from sglang_omni.models.qwen3_tts.engine_builder import (
+        p16_conditional_cuda_fallback_reason,
+    )
+
+    assert p16_conditional_cuda_fallback_reason(cuda_version) == expected_reason
+
+
 def test_qwen3_tts_codec_tables_embed_each_codebook_from_its_own_table() -> None:
     codec_tables = Qwen3TTSCodecTables(3, 5, 4)
     codes = torch.cat(
@@ -9609,6 +9629,8 @@ def test_qwen3_tts_collect_codes_excludes_semantic_eos(
 
     runner.model = SimpleNamespace(
         config=SimpleNamespace(codec_eos_token_id=42),
+        code_predictor_p16_enabled=False,
+        code_predictor_p16_backend="host",
         code_predictor_forward=code_predictor_forward,
         output_codes=torch.tensor([[1, 2], [3, 4]], dtype=torch.long),
         output_embeds=torch.tensor([[0.1, 0.2], [0.3, 0.4]]),

@@ -26,6 +26,7 @@ class TelemetryCounters(TypedDict):
     spec_openings: int
     spec_rounds: int
     spec_graph_replays: int
+    conditional_graph_launches: int
     proposed: int
     accepted: int
     committed: int
@@ -39,6 +40,7 @@ class StartupRecord(TypedDict):
     schema: str
     kind: Literal["startup"]
     enabled: bool
+    execution_backend: Literal["native", "host", "conditional"]
     draft_sha256: str | None
     draft_loaded: bool
     policy: str
@@ -72,6 +74,7 @@ def test_disabled_telemetry_counts_eligible_native_frames_and_owns_file(
         enabled=False,
         draft_sha256=None,
         draft_loaded=False,
+        execution_backend="native",
         pid=123,
     )
     with pytest.raises(FileExistsError):
@@ -80,6 +83,7 @@ def test_disabled_telemetry_counts_eligible_native_frames_and_owns_file(
             enabled=False,
             draft_sha256=None,
             draft_loaded=False,
+            execution_backend="native",
             pid=456,
         )
 
@@ -97,9 +101,10 @@ def test_disabled_telemetry_counts_eligible_native_frames_and_owns_file(
     startup, completion = read_records(path)
     assert startup["kind"] == "startup"
     assert startup == {
-        "schema": "qtts-p16-worker-v1",
+        "schema": "qtts-p16-worker-v2",
         "kind": "startup",
         "enabled": False,
+        "execution_backend": "native",
         "draft_sha256": None,
         "draft_loaded": False,
         "policy": "chained-k3-native-target",
@@ -123,6 +128,7 @@ def test_enabled_telemetry_requires_all_eligible_frames_to_run_speculation(
         enabled=True,
         draft_sha256="a" * 64,
         draft_loaded=True,
+        execution_backend="host",
         pid=123,
     )
     telemetry.record_frame(
@@ -153,6 +159,42 @@ def test_enabled_telemetry_requires_all_eligible_frames_to_run_speculation(
     assert counters["committed"] == 14
 
 
+def test_conditional_telemetry_separates_child_rounds_from_outer_launches(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "conditional.jsonl"
+    telemetry = P16WorkerTelemetry(
+        path,
+        enabled=True,
+        draft_sha256="d" * 64,
+        draft_loaded=True,
+        execution_backend="conditional",
+        pid=123,
+    )
+    telemetry.record_frame(
+        "request-conditional",
+        P16FrameTelemetry(
+            eligible=True,
+            speculative=True,
+            native_reason=None,
+            spec_openings=1,
+            spec_rounds=13,
+            spec_graph_replays=13,
+            conditional_graph_launches=1,
+            proposed=30,
+            accepted=1,
+            committed=14,
+        ),
+    )
+    telemetry.complete_request("request-conditional")
+    telemetry.close()
+
+    _, completion = read_records(path)
+    counters = completion["counters"]
+    assert counters["spec_rounds"] == counters["spec_graph_replays"] == 13
+    assert counters["conditional_graph_launches"] == 1
+
+
 def test_enabled_native_fallback_and_failed_requests_do_not_complete(
     tmp_path: Path,
 ) -> None:
@@ -162,6 +204,7 @@ def test_enabled_native_fallback_and_failed_requests_do_not_complete(
         enabled=True,
         draft_sha256="b" * 64,
         draft_loaded=True,
+        execution_backend="host",
         pid=123,
     )
     telemetry.record_frame(
@@ -188,6 +231,7 @@ def test_telemetry_rejects_invalid_frame_counters(
         enabled=True,
         draft_sha256="c" * 64,
         draft_loaded=True,
+        execution_backend="host",
         pid=123,
     )
     with pytest.raises(ValueError, match="frame counters"):
@@ -217,6 +261,7 @@ def test_graph_diagnostics_track_capture_deltas_without_changing_counter_schema(
         enabled=False,
         draft_sha256=None,
         draft_loaded=False,
+        execution_backend="native",
         pid=123,
     )
     diagnostics: P16GraphDiagnostics = {

@@ -23,8 +23,8 @@ from scripts.qwen3_tts_p16_native_reference import (
     P16_UPSTREAM_BASE_SHA,
     REPOSITORY_ROOT,
     NativeReferenceSample,
-    native_reference_output_rows,
     native_reference_import_source_paths,
+    native_reference_output_rows,
     native_reference_talker,
 )
 from scripts.validate_qwen3_tts_p16_integration import (

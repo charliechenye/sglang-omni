@@ -6,6 +6,10 @@ from __future__ import annotations
 import pytest
 import torch
 
+from sglang_omni.models.qwen3_tts.conditional_graph import (
+    ConditionalGraphController,
+    load_conditional_graph_extension,
+)
 from sglang_omni.models.qwen3_tts.sampling_kernels import (
     build_speculative_probability_candidates,
     sample_from_logits_with_seed_top_k_top_p,
@@ -79,6 +83,53 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> 
     torch.testing.assert_close(
         talker.predictor_v_cache[:, :1, :4], packed_value_prefix, atol=2e-2, rtol=2e-2
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -> None:
+    device = torch.device("cuda")
+    device_name = torch.cuda.get_device_properties(device).name
+    cuda_version = torch.version.cuda
+    if (
+        "H200" not in device_name
+        or cuda_version is None
+        or tuple(int(part) for part in cuda_version.split(".")[:2]) < (12, 8)
+    ):
+        pytest.skip("conditional graph bridge requires H200 and CUDA 12.8 or newer")
+    else:
+        pass
+
+    state = torch.zeros((3,), device=device, dtype=torch.int32)
+    child_graphs: list[torch.cuda.CUDAGraph] = []
+    for child_index in range(15):
+        child_graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(child_graph):
+            if child_index == 0:
+                state.zero_()
+                state[0].fill_(1)
+            else:
+                state[0].fill_(15)
+                state[1].add_(1)
+        child_graph.instantiate()
+        child_graphs.append(child_graph)
+    else:
+        pass
+
+    controller = ConditionalGraphController(
+        load_conditional_graph_extension(), child_graphs, state
+    )
+    del child_graphs
+    assert len(controller.graphs) == 15
+
+    controller.launch()
+    completion_event = torch.cuda.Event()
+    completion_event.record()
+    completion_event.synchronize()
+
+    assert state.tolist() == [15, 1, 0]
+    controller.close()
+    assert controller.handle == 0
+    assert controller.graphs == ()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

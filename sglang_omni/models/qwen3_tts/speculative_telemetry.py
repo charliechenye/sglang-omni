@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional request-boundary telemetry for Qwen3-TTS P16 workers."""
+"""Request-boundary telemetry for Qwen3-TTS P16 execution arms.
+
+The spec_graph_replays counter measures executed round children; conditional_graph_launches counts outer graph submissions separately.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO, TypeAlias, TypedDict
 
-P16_TELEMETRY_SCHEMA = "qtts-p16-worker-v1"
+P16_TELEMETRY_SCHEMA = "qtts-p16-worker-v2"
 P16_POLICY = "chained-k3-native-target"
 P16_COUNTER_NAMES = (
     "completed_requests",
@@ -21,6 +24,7 @@ P16_COUNTER_NAMES = (
     "spec_openings",
     "spec_rounds",
     "spec_graph_replays",
+    "conditional_graph_launches",
     "proposed",
     "accepted",
     "committed",
@@ -41,6 +45,7 @@ class P16TelemetryCounters(TypedDict):
     spec_openings: int
     spec_rounds: int
     spec_graph_replays: int
+    conditional_graph_launches: int
     proposed: int
     accepted: int
     committed: int
@@ -54,6 +59,7 @@ class P16StartupRecord(TypedDict):
     schema: str
     kind: Literal["startup"]
     enabled: bool
+    execution_backend: Literal["native", "host", "conditional"]
     draft_sha256: str | None
     draft_loaded: bool
     policy: str
@@ -103,6 +109,7 @@ class P16FrameTelemetry:
     spec_openings: int = 0
     spec_rounds: int = 0
     spec_graph_replays: int = 0
+    conditional_graph_launches: int = 0
     proposed: int = 0
     accepted: int = 0
     committed: int = 0
@@ -122,6 +129,7 @@ class RequestTelemetry:
     spec_openings: int = 0
     spec_rounds: int = 0
     spec_graph_replays: int = 0
+    conditional_graph_launches: int = 0
     proposed: int = 0
     accepted: int = 0
     committed: int = 0
@@ -142,6 +150,7 @@ class P16WorkerTelemetry:
         enabled: bool,
         draft_sha256: str | None,
         draft_loaded: bool,
+        execution_backend: Literal["native", "host", "conditional"],
         pid: int | None = None,
     ) -> None:
         self.path = Path(path)
@@ -151,6 +160,8 @@ class P16WorkerTelemetry:
             raise ValueError("enabled P16 telemetry requires a validated loaded draft")
         elif not enabled and (draft_sha256 is not None or draft_loaded):
             raise ValueError("disabled P16 telemetry must not report a loaded draft")
+        elif enabled and execution_backend == "native":
+            raise ValueError("enabled P16 telemetry requires a speculative backend")
         else:
             pass
         descriptor = os.open(
@@ -160,10 +171,12 @@ class P16WorkerTelemetry:
         )
         self.stream: TextIO = os.fdopen(descriptor, "w", encoding="utf-8")
         self.enabled = enabled
+        self.execution_backend = execution_backend
         self.pid = os.getpid() if pid is None else pid
         self.sequence = 0
         self.counters: P16TelemetryCounters = {name: 0 for name in P16_COUNTER_NAMES}
         self.pending_worker_counters = {
+            "conditional_graph_launches": 0,
             "graph_capture_failures": 0,
             "eager_spec_rounds": 0,
             "invalid_probability_rows": 0,
@@ -177,6 +190,7 @@ class P16WorkerTelemetry:
                 schema=P16_TELEMETRY_SCHEMA,
                 kind="startup",
                 enabled=enabled,
+                execution_backend=execution_backend,
                 draft_sha256=draft_sha256,
                 draft_loaded=draft_loaded,
                 policy=P16_POLICY,
@@ -201,6 +215,7 @@ class P16WorkerTelemetry:
             frame.spec_openings,
             frame.spec_rounds,
             frame.spec_graph_replays,
+            frame.conditional_graph_launches,
             frame.proposed,
             frame.accepted,
             frame.committed,
@@ -216,6 +231,8 @@ class P16WorkerTelemetry:
             or frame.committed != 14
             or frame.spec_rounds != frame.spec_graph_replays
             or frame.spec_rounds + frame.accepted != frame.committed
+            or frame.conditional_graph_launches
+            != int(self.execution_backend == "conditional")
         ):
             raise ValueError("P16 speculative frame counters violate round invariants")
         elif not frame.speculative and any(frame_counts):
@@ -234,6 +251,7 @@ class P16WorkerTelemetry:
         request.spec_openings += frame.spec_openings
         request.spec_rounds += frame.spec_rounds
         request.spec_graph_replays += frame.spec_graph_replays
+        request.conditional_graph_launches += frame.conditional_graph_launches
         request.proposed += frame.proposed
         request.accepted += frame.accepted
         request.committed += frame.committed
@@ -280,6 +298,10 @@ class P16WorkerTelemetry:
             raise RuntimeError("P16 telemetry opening count is inconsistent")
         elif request.spec_rounds != request.spec_graph_replays:
             raise RuntimeError("P16 telemetry graph replay count is inconsistent")
+        elif request.conditional_graph_launches != (
+            request.spec_frames if self.execution_backend == "conditional" else 0
+        ):
+            raise RuntimeError("P16 conditional graph launch count is inconsistent")
         elif request.spec_rounds + request.accepted != request.committed:
             raise RuntimeError("P16 telemetry committed-token count is inconsistent")
         else:
@@ -296,6 +318,7 @@ class P16WorkerTelemetry:
             "spec_openings": request.spec_openings,
             "spec_rounds": request.spec_rounds,
             "spec_graph_replays": request.spec_graph_replays,
+            "conditional_graph_launches": request.conditional_graph_launches,
             "proposed": request.proposed,
             "accepted": request.accepted,
             "committed": request.committed,
