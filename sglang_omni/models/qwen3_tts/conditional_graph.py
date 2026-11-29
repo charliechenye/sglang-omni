@@ -25,7 +25,7 @@ def load_conditional_graph_extension() -> ModuleType:
     extension = cpp_extension.load(
         name="sglang_omni_qwen3_tts_conditional_graph",
         sources=[str(source_path)],
-        extra_cuda_cflags=["-std=c++17"],
+        extra_cuda_cflags=["-std=c++20"],
         with_cuda=True,
         is_python_module=True,
         verbose=False,
