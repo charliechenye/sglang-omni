@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,8 +31,10 @@ from scripts.qwen3_tts_p16_native_reference import (
 from scripts.validate_qwen3_tts_p16_integration import (
     P16_MODEL_REVISION,
     P16_NATIVE_REFERENCE_IMPORTS,
+    P19ABTraceFrame,
     ValidationFailure,
     opening_trace_checks,
+    trace_frame_matches,
     validate_native_reference,
 )
 from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
@@ -293,3 +296,95 @@ def test_opening_trace_ignores_only_uncommitted_code_suffix() -> None:
     other["output_codes"][0, 1] = 23
     other["opening_sampling_seeds"][0] = 20
     assert not opening_trace_checks(first, other)["opening_sampling_seeds"]
+
+
+def make_trace_frame() -> P19ABTraceFrame:
+    return {
+        "uid": "trace-frame",
+        "ordinal": 7,
+        "seed": 41,
+        "codes": torch.arange(16, dtype=torch.long).view(1, 16),
+        "feedback": torch.arange(4, dtype=torch.float32).view(1, 4),
+        "opening": {
+            "output_codes": torch.arange(16, dtype=torch.long).view(1, 16),
+            "opening_logits": torch.arange(5, dtype=torch.float32).view(1, 5),
+        },
+        "rounds": [
+            {
+                "round_depth": 2,
+                "verify_width": 3,
+                "logical_kv_length": 3,
+                "proposal_count": 2,
+                "committed_token_counts": torch.tensor([2], dtype=torch.int32),
+                "output_codes": torch.arange(16, dtype=torch.long).view(1, 16),
+                "committed_tokens": torch.arange(3, dtype=torch.long).view(1, 3),
+                "uniforms": torch.arange(16, dtype=torch.float32).view(1, 4, 4),
+                "valid_kv_length": 5,
+                "key_cache": torch.arange(30, dtype=torch.float32).view(2, 1, 5, 3),
+                "value_cache": torch.arange(30, dtype=torch.float32).view(2, 1, 5, 3),
+            }
+        ],
+    }
+
+
+def test_trace_frame_matches_ignores_only_unused_rng_lanes() -> None:
+    expected = make_trace_frame()
+    actual = deepcopy(expected)
+    uniforms = actual["rounds"][0]["uniforms"]
+    uniforms[0, 0, 2:] += 0.25
+    uniforms[0, 1, 2:] += 0.25
+    uniforms[0, 2, 3:] += 0.25
+    uniforms[0, 3, 3:] += 0.25
+
+    assert trace_frame_matches(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("uniform_role", "lane"),
+    ((0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1), (2, 2), (3, 0), (3, 1), (3, 2)),
+)
+def test_trace_frame_matches_rejects_any_valid_rng_lane_difference(
+    uniform_role: int, lane: int
+) -> None:
+    expected = make_trace_frame()
+    actual = deepcopy(expected)
+    actual["rounds"][0]["uniforms"][0, uniform_role, lane] += 0.25
+
+    assert not trace_frame_matches(actual, expected)
+
+
+def test_trace_frame_matches_ignores_uncommitted_code_and_token_slots() -> None:
+    expected = make_trace_frame()
+    actual = deepcopy(expected)
+    actual["opening"]["output_codes"][:, 2:] += 1
+    actual["rounds"][0]["output_codes"][:, 5:] += 1
+    actual["rounds"][0]["committed_tokens"][:, 2:] += 1
+
+    assert trace_frame_matches(actual, expected)
+
+
+def test_trace_frame_matches_rejects_committed_outputs_metadata_and_valid_kv() -> None:
+    expected = make_trace_frame()
+    actual = deepcopy(expected)
+    actual["rounds"][0]["output_codes"][0, 4] += 1
+    assert not trace_frame_matches(actual, expected)
+
+    actual = deepcopy(expected)
+    actual["rounds"][0]["committed_tokens"][0, 1] += 1
+    assert not trace_frame_matches(actual, expected)
+
+    actual = deepcopy(expected)
+    actual["codes"][0, 0] += 1
+    assert not trace_frame_matches(actual, expected)
+
+    actual = deepcopy(expected)
+    actual["feedback"][0, 0] += 1
+    assert not trace_frame_matches(actual, expected)
+
+    actual = deepcopy(expected)
+    actual["rounds"][0]["proposal_count"] = 1
+    assert not trace_frame_matches(actual, expected)
+
+    actual = deepcopy(expected)
+    actual["rounds"][0]["key_cache"][0, 0, 4, 0] += 1
+    assert not trace_frame_matches(actual, expected)

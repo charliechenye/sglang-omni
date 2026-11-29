@@ -185,8 +185,17 @@ def trace_frame_matches(actual: P19ABTraceFrame, expected: P19ABTraceFrame) -> b
         pass
     records = [(actual["opening"], expected["opening"])]
     records.extend(zip(actual["rounds"], expected["rounds"], strict=True))
-    for actual_record, expected_record in records:
+    for record_index, (actual_record, expected_record) in enumerate(records):
         if actual_record.keys() != expected_record.keys():
+            return False
+        else:
+            pass
+        masked_fields = (
+            {"output_codes"}
+            if record_index == 0
+            else {"output_codes", "committed_tokens", "uniforms"}
+        )
+        if not masked_fields.issubset(actual_record):
             return False
         else:
             pass
@@ -198,7 +207,10 @@ def trace_frame_matches(actual: P19ABTraceFrame, expected: P19ABTraceFrame) -> b
                 if (
                     actual_value.dtype is not expected_value.dtype
                     or actual_value.shape != expected_value.shape
-                    or not torch.equal(actual_value, expected_value)
+                    or (
+                        name not in masked_fields
+                        and not torch.equal(actual_value, expected_value)
+                    )
                 ):
                     return False
                 else:
@@ -211,8 +223,104 @@ def trace_frame_matches(actual: P19ABTraceFrame, expected: P19ABTraceFrame) -> b
                 return False
             else:
                 pass
+        if record_index == 0:
+            actual_codes = actual_record["output_codes"]
+            expected_codes = expected_record["output_codes"]
+            if (
+                not isinstance(actual_codes, torch.Tensor)
+                or not isinstance(expected_codes, torch.Tensor)
+                or actual_codes.ndim != 2
+                or actual_codes.shape[1] < 2
+                or not torch.equal(actual_codes[:, :2], expected_codes[:, :2])
+            ):
+                return False
+            else:
+                pass
         else:
-            pass
+            round_depth = actual_record.get("round_depth")
+            verify_width = actual_record.get("verify_width")
+            proposal_count = actual_record.get("proposal_count")
+            logical_kv_length = actual_record.get("logical_kv_length")
+            valid_kv_length = actual_record.get("valid_kv_length")
+            committed_token_counts = actual_record.get("committed_token_counts")
+            actual_codes = actual_record["output_codes"]
+            expected_codes = expected_record["output_codes"]
+            actual_committed_tokens = actual_record["committed_tokens"]
+            expected_committed_tokens = expected_record["committed_tokens"]
+            actual_uniforms = actual_record["uniforms"]
+            expected_uniforms = expected_record["uniforms"]
+            if (
+                type(round_depth) is not int
+                or type(verify_width) is not int
+                or type(proposal_count) is not int
+                or type(logical_kv_length) is not int
+                or type(valid_kv_length) is not int
+                or not isinstance(committed_token_counts, torch.Tensor)
+                or committed_token_counts.ndim != 1
+                or committed_token_counts.shape[0] != 1
+                or committed_token_counts.dtype not in (torch.int32, torch.int64)
+                or not isinstance(actual_codes, torch.Tensor)
+                or not isinstance(expected_codes, torch.Tensor)
+                or actual_codes.ndim != 2
+                or not isinstance(actual_committed_tokens, torch.Tensor)
+                or not isinstance(expected_committed_tokens, torch.Tensor)
+                or actual_committed_tokens.ndim != 2
+                or not isinstance(actual_uniforms, torch.Tensor)
+                or not isinstance(expected_uniforms, torch.Tensor)
+                or actual_uniforms.ndim != 3
+                or actual_uniforms.shape[0] != 1
+                or actual_uniforms.shape[1] != 4
+            ):
+                return False
+            else:
+                pass
+            committed_count = int(committed_token_counts[0])
+            code_end = round_depth + 1 + committed_count
+            if (
+                round_depth < 1
+                or verify_width < 1
+                or verify_width > actual_uniforms.shape[2]
+                or proposal_count < 0
+                or proposal_count >= verify_width
+                or committed_count < 0
+                or committed_count > verify_width
+                or committed_count > proposal_count + 1
+                or code_end > actual_codes.shape[1]
+                or committed_count > actual_committed_tokens.shape[1]
+                or logical_kv_length != round_depth + 1
+                or valid_kv_length != code_end
+            ):
+                return False
+            else:
+                pass
+            if (
+                not torch.equal(
+                    actual_codes[:, :code_end], expected_codes[:, :code_end]
+                )
+                or not torch.equal(
+                    actual_committed_tokens[:, :committed_count],
+                    expected_committed_tokens[:, :committed_count],
+                )
+                or not torch.equal(
+                    actual_uniforms[0, 0, :proposal_count],
+                    expected_uniforms[0, 0, :proposal_count],
+                )
+                or not torch.equal(
+                    actual_uniforms[0, 1, :proposal_count],
+                    expected_uniforms[0, 1, :proposal_count],
+                )
+                or not torch.equal(
+                    actual_uniforms[0, 2, :verify_width],
+                    expected_uniforms[0, 2, :verify_width],
+                )
+                or not torch.equal(
+                    actual_uniforms[0, 3, :verify_width],
+                    expected_uniforms[0, 3, :verify_width],
+                )
+            ):
+                return False
+            else:
+                pass
     else:
         pass
     return True
