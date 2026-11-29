@@ -727,7 +727,7 @@ def build_talker(
     device: torch.device,
     *,
     enabled: bool,
-    backend: Literal["host", "conditional"] = "host",
+    backend: Literal["host", "conditional"],
     draft_path: Path | None = None,
     max_running_requests: int = 1,
     audit_observer: P16AuditCapture | None = None,
@@ -779,6 +779,42 @@ def build_talker(
         talker = builder.talker_model
         if talker is None:
             raise RuntimeError("production Qwen3-TTS builder did not retain its Talker")
+        require(
+            talker.code_predictor_p16_backend == backend,
+            "backend_selection",
+            f"Talker configured {talker.code_predictor_p16_backend!r}, expected {backend!r}",
+        )
+        if enabled:
+            require(
+                talker.code_predictor_p16_enabled,
+                "backend_selection",
+                "enabled capacity control did not enable P16 speculation",
+            )
+            if backend == "conditional":
+                require(
+                    talker.code_predictor_conditional_runtime.controller is not None,
+                    "backend_selection",
+                    "conditional backend did not construct its graph controller",
+                )
+            else:
+                require(
+                    talker.code_predictor_conditional_runtime.controller is None,
+                    "backend_selection",
+                    "host backend constructed conditional graph resources",
+                )
+        else:
+            require(
+                not talker.code_predictor_p16_enabled
+                and talker.code_predictor_p16_draft is None
+                and not talker.code_predictor_spec_workspaces
+                and talker.code_predictor_spec_lm_head_weights is None
+                and talker.sub_speculative_seed_tensor is None
+                and talker.code_predictor_conditional_runtime.opening_graph is None
+                and talker.code_predictor_conditional_runtime.receipt is None
+                and talker.code_predictor_conditional_runtime.controller is None,
+                "backend_selection",
+                "default-off control allocated speculative resources",
+            )
         return scheduler, talker
     finally:
         for name, value in prior_environment.items():
@@ -1034,22 +1070,25 @@ def capture_frame(
         "request-owned speculative seed differs from the stable subtalker seed",
         context_for(frame, seed),
     )
-    layer0_codes, talker_hidden, semantic_positions = input_tensors(
-        [frame], talker.predictor_device
-    )
-    eligibility_reason = talker.code_predictor_p16_frame_ineligibility_reason(
-        layer0_codes,
-        talker_hidden,
-        semantic_positions,
+    require(
+        expected_seed == seed and bool(request.request_id),
+        "request_identity",
+        "speculative frame lost its deterministic request seed or identity",
+        context_for(frame, seed),
     )
     require(
-        eligibility_reason is None,
-        "p16_eligibility",
-        f"cohort frame is unexpectedly ineligible: {eligibility_reason}",
+        talker.sub_request_ids == (request.request_id,)
+        and torch.equal(
+            talker.sub_sampling_seed_tensor[:1].detach().cpu(),
+            torch.tensor([seed], dtype=torch.long),
+        ),
+        "request_identity",
+        "staged sampling identity differs from the frame request",
         context_for(frame, seed),
     )
     audit_frame = audit_capture.begin()
     counters_before = talker.p16_telemetry_counters()
+    graph_diagnostics_before = talker.predictor_speculative_graph_diagnostics()
     fallback_before = talker.code_predictor_spec_native_fallback_count
     layer0_codes, talker_hidden, semantic_positions = input_tensors(
         [frame], talker.predictor_device
@@ -1061,6 +1100,7 @@ def capture_frame(
     )
     torch.cuda.synchronize(talker.predictor_device)
     counters_after = talker.p16_telemetry_counters()
+    graph_diagnostics_after = talker.predictor_speculative_graph_diagnostics()
     counter_delta = {
         name: counters_after[name] - counters_before[name] for name in counters_before
     }
@@ -1080,6 +1120,25 @@ def capture_frame(
         f"speculative frame counters are inconsistent: {counter_delta}",
         context_for(frame, seed),
     )
+    expected_conditional_launches = int(
+        talker.code_predictor_p16_backend == "conditional"
+    )
+    require(
+        counter_delta["conditional_graph_launches"] == expected_conditional_launches,
+        "conditional_graph_launches",
+        "physical conditional graph launches do not match the selected backend",
+        context_for(frame, seed),
+    )
+    if talker.code_predictor_p16_backend == "conditional":
+        require(
+            graph_diagnostics_after["opening_pair_graph_captures"]
+            == graph_diagnostics_before["opening_pair_graph_captures"]
+            and graph_diagnostics_after["full_round_graph_captures"]
+            == graph_diagnostics_before["full_round_graph_captures"],
+            "conditional_graph_captures",
+            "conditional graph capture occurred during measured frame execution",
+            context_for(frame, seed),
+        )
     require(
         counter_delta["graph_capture_failures"] == 0
         and counter_delta["eager_spec_rounds"] == 0
@@ -1106,6 +1165,21 @@ def capture_frame(
         "actual full-round and opening-pair graph handles did not cover every replay",
         context_for(frame, seed),
     )
+    require(
+        talker.code_predictor_spec_active_workspace is not None
+        and talker.sub_speculative_seed_tensor is not None
+        and int(talker.sub_speculative_seed_tensor[0]) == expected_seed,
+        "speculative_state_reuse",
+        "speculative workspace or request-owned seed was not preserved",
+        context_for(frame, seed),
+    )
+    if talker.code_predictor_p16_backend == "conditional":
+        require(
+            talker.code_predictor_conditional_runtime.pending_frame is None,
+            "conditional_receipt_released",
+            "conditional completion receipt remains owned after frame resolution",
+            context_for(frame, seed),
+        )
     probability_counts = stats["probability_backend_execution_counts"]
     require(
         probability_counts["split_top_k"] > 0
@@ -2018,34 +2092,59 @@ def audit_unsupported_native_fallback(
     expected_reason: str,
     check_name: str,
 ) -> bool:
-    layer0_codes, talker_hidden, semantic_positions = input_tensors(
-        frames, talker.predictor_device
-    )
     talker.prepare_decode_buffers(requests)
-    reason = talker.code_predictor_p16_frame_ineligibility_reason(
-        layer0_codes,
-        talker_hidden,
-        semantic_positions,
+    expected_request_ids = tuple(request.request_id for request in requests)
+    expected_seeds = torch.tensor(
+        [int(request.data.subtalker_sampling_seed) for request in requests],
+        dtype=torch.long,
     )
     require(
-        reason == expected_reason,
+        talker.sub_request_ids == expected_request_ids
+        and torch.equal(
+            talker.sub_sampling_seed_tensor[: len(requests)].detach().cpu(),
+            expected_seeds,
+        ),
         check_name,
-        f"unexpected eligibility reason: {reason}",
+        "unsupported batch lost its request identities or staged sampling seeds",
     )
     fallback_before = talker.code_predictor_spec_native_fallback_count
     rounds_before = talker.code_predictor_spec_round_count
     replay_before = talker.code_predictor_spec_full_round_graph_replay_count
+    workspace_before = talker.code_predictor_spec_workspaces.get(P16_MAX_TOP_K)
+    conditional_launches_before = talker.p16_telemetry_counters()[
+        "conditional_graph_launches"
+    ]
+    graph_diagnostics_before = talker.predictor_speculative_graph_diagnostics()
     candidate_codes, candidate_embedding = run_public_predictor(
         talker, frames, requests
     )
+    conditional_launches_after = talker.p16_telemetry_counters()[
+        "conditional_graph_launches"
+    ]
+    graph_diagnostics_after = talker.predictor_speculative_graph_diagnostics()
     require(
-        talker.code_predictor_spec_native_fallback_count - fallback_before
+        talker.code_predictor_spec_frame_ineligibility_reason == expected_reason
+        and talker.code_predictor_spec_native_fallback_count - fallback_before
         == len(frames)
         and talker.code_predictor_spec_round_count == rounds_before
-        and talker.code_predictor_spec_full_round_graph_replay_count == replay_before,
+        and talker.code_predictor_spec_full_round_graph_replay_count == replay_before
+        and talker.code_predictor_spec_workspaces.get(P16_MAX_TOP_K) is workspace_before
+        and workspace_before is not None
+        and talker.code_predictor_spec_active_workspace is workspace_before
+        and conditional_launches_after == conditional_launches_before,
         check_name,
-        "unsupported request did not fall back before speculative state mutation",
+        "unsupported request changed speculative rounds or launched conditional graphs",
     )
+    if talker.code_predictor_p16_backend == "conditional":
+        require(
+            graph_diagnostics_after["opening_pair_graph_captures"]
+            == graph_diagnostics_before["opening_pair_graph_captures"]
+            and graph_diagnostics_after["full_round_graph_captures"]
+            == graph_diagnostics_before["full_round_graph_captures"]
+            and talker.code_predictor_conditional_runtime.pending_frame is None,
+            check_name,
+            "unsupported request captured graphs or retained a conditional receipt",
+        )
     native_codes, native_embedding = run_native_incremental(talker, frames, requests)
     require(
         torch.equal(candidate_codes, native_codes)
@@ -2061,39 +2160,181 @@ def audit_capacity_four_batch_fallback(
     draft_path: Path,
     device: torch.device,
     cohort: list[ValidationFrame],
-) -> bool:
+    backend: Literal["host", "conditional"],
+) -> dict[str, object]:
+    require(
+        len(cohort) >= 4,
+        "capacity_four_control",
+        "capacity-four control requires four frozen frames for the B4 fallback",
+    )
+    audit_capture = P16AuditCapture()
     scheduler, talker = build_talker(
         model_path,
         device,
         enabled=True,
+        backend=backend,
         draft_path=draft_path,
         max_running_requests=4,
+        audit_observer=audit_capture,
     )
     try:
         require(
-            talker.code_predictor_p16_enabled
+            talker.code_predictor_p16_backend == backend
             and talker.predictor_k_cache.shape[1] == 4
             and 4 in talker.predictor_graph_batch_sizes,
             "capacity_four_control",
-            "B2/B4 fallback control was not constructed with capacity four",
+            "capacity-four control did not use the selected backend and capacity",
         )
-        for batch_size in (2, 4):
-            batch_frames = cohort[:batch_size]
-            batch_requests = [
-                create_request(
-                    f"p16-capacity-four-{batch_size}:{frame.uid}:{frame.ordinal}:{index}",
-                    seed_for(frame.uid, frame.ordinal, index),
-                )
-                for index, frame in enumerate(batch_frames)
-            ]
-            audit_unsupported_native_fallback(
-                talker,
-                batch_frames,
-                batch_requests,
-                "unsupported_batch",
-                "unsupported_batch_native_exact",
+        startup_graph_diagnostics = talker.predictor_speculative_graph_diagnostics()
+        if backend == "conditional":
+            require(
+                startup_graph_diagnostics["opening_pair_graph_captures"] == 1
+                and startup_graph_diagnostics["full_round_graph_captures"] == 14,
+                "conditional_startup_capture",
+                "capacity-four conditional startup must capture one opening and fourteen round children",
             )
-        return True
+        sequence = ("C1", "B2", "C1", "B4", "C1")
+        sequence_evidence: list[dict[str, object]] = []
+        audit_totals = AuditTotals()
+        c1_index = 0
+        for sequence_index, operation in enumerate(sequence):
+            if operation == "C1":
+                frame = cohort[c1_index % len(cohort)]
+                seed = seed_for(frame.uid, frame.ordinal, sequence_index)
+                request = create_request(
+                    f"p21-capacity-four-{operation}:{sequence_index}:{frame.uid}:{frame.ordinal}",
+                    seed,
+                )
+                candidate_codes, candidate_feedback, captured, counters = capture_frame(
+                    talker, frame, request, seed, audit_capture
+                )
+                sequential_evidence = audit_sequential_reference(
+                    talker,
+                    frame,
+                    request,
+                    seed,
+                    candidate_codes,
+                    candidate_feedback,
+                    captured,
+                    audit_totals,
+                )
+                audit_capture.release(captured)
+                require(
+                    talker.code_predictor_p16_backend == backend
+                    and talker.code_predictor_spec_active_workspace
+                    is talker.code_predictor_spec_workspaces.get(P16_MAX_TOP_K)
+                    and talker.sub_speculative_seed_tensor is not None
+                    and int(talker.sub_speculative_seed_tensor[0]) == seed,
+                    "capacity_four_state_reuse",
+                    "eligible frame changed backend, seed ownership, or workspace state",
+                    context_for(frame, seed),
+                )
+                if backend == "conditional":
+                    require(
+                        talker.code_predictor_conditional_runtime.pending_frame is None,
+                        "conditional_receipt_released",
+                        "conditional receipt was not released before the next invocation",
+                        context_for(frame, seed),
+                    )
+                sequence_evidence.append(
+                    {
+                        "operation": operation,
+                        "request_id": request.request_id,
+                        "seed": seed,
+                        "conditional_graph_launches": counters[
+                            "conditional_graph_launches"
+                        ],
+                        "rounds": counters["rounds"],
+                        "sequential_reference": sequential_evidence,
+                    }
+                )
+                c1_index += 1
+            else:
+                batch_size = int(operation[1:])
+                batch_frames = cohort[:batch_size]
+                batch_requests = [
+                    create_request(
+                        f"p21-capacity-four-{operation}:{frame.uid}:{frame.ordinal}:{index}",
+                        seed_for(frame.uid, frame.ordinal, index),
+                    )
+                    for index, frame in enumerate(batch_frames)
+                ]
+                audit_unsupported_native_fallback(
+                    talker,
+                    batch_frames,
+                    batch_requests,
+                    "unsupported_batch",
+                    "unsupported_batch_native_exact",
+                )
+                sequence_evidence.append(
+                    {
+                        "operation": operation,
+                        "request_ids": [
+                            request.request_id for request in batch_requests
+                        ],
+                        "conditional_graph_launches": 0,
+                        "rounds": 0,
+                        "native_exact": True,
+                    }
+                )
+        final_counters = talker.p16_telemetry_counters()
+        final_graph_diagnostics = talker.predictor_speculative_graph_diagnostics()
+        require(
+            c1_index == 3
+            and final_counters["frames"] == 3
+            and final_counters["rounds"] == final_counters["spec_graph_replays"]
+            and final_counters["conditional_graph_launches"]
+            == (3 if backend == "conditional" else 0)
+            and final_counters["graph_capture_failures"] == 0
+            and final_counters["eager_spec_rounds"] == 0
+            and final_counters["invalid_probability_rows"] == 0
+            and final_counters["cuda_errors"] == 0,
+            "capacity_four_execution_counts",
+            "alternating capacity-four sequence executed an unexpected number of frames, rounds, or physical launches",
+        )
+        conditional_recapture_stable = backend != "conditional" or (
+            final_graph_diagnostics["opening_pair_graph_captures"]
+            == startup_graph_diagnostics["opening_pair_graph_captures"]
+            and final_graph_diagnostics["full_round_graph_captures"]
+            == startup_graph_diagnostics["full_round_graph_captures"]
+        )
+        require(
+            conditional_recapture_stable,
+            "capacity_four_graph_capture_stability",
+            "conditional graph captures changed after startup",
+        )
+        require(
+            audit_totals.rounds > 0
+            and audit_totals.valid_kv_rounds == audit_totals.rounds,
+            "capacity_four_sequential_reference",
+            "eligible frames did not complete the independent sequential audit",
+        )
+        checks = {
+            "selected_backend_configured": talker.code_predictor_p16_backend == backend,
+            "alternating_c1_b2_c1_b4_c1": len(sequence_evidence) == len(sequence),
+            "eligible_frames_sequentially_exact": audit_totals.valid_kv_rounds
+            == audit_totals.rounds,
+            "unsupported_batches_native_exact": True,
+            "physical_conditional_launches_exact": final_counters[
+                "conditional_graph_launches"
+            ]
+            == (3 if backend == "conditional" else 0),
+            "conditional_startup_capture_exact": (
+                backend != "conditional"
+                or (
+                    startup_graph_diagnostics["opening_pair_graph_captures"] == 1
+                    and startup_graph_diagnostics["full_round_graph_captures"] == 14
+                )
+            ),
+            "no_conditional_recapture_after_startup": (conditional_recapture_stable),
+        }
+        return {
+            "backend": backend,
+            "checks": checks,
+            "sequence": sequence_evidence,
+            "counter_totals": final_counters,
+            "graph_diagnostics": final_graph_diagnostics,
+        }
     finally:
         close_runtime(scheduler)
 
@@ -2269,6 +2510,7 @@ def check_invalid_request(
 
 def run_candidate_control_process(
     control: Literal["off", "capacity_four"],
+    backend: Literal["host", "conditional"],
     model_path: Path,
     draft_path: Path,
     inputs_path: Path,
@@ -2285,6 +2527,8 @@ def run_candidate_control_process(
             str(Path(__file__).resolve()),
             "--control",
             control,
+            "--backend",
+            backend,
             "--model",
             str(model_path),
             "--draft",
@@ -2318,6 +2562,7 @@ def run_candidate_control_process(
 def candidate_control_main() -> int:
     parser = argparse.ArgumentParser(description="Internal P16 candidate control")
     parser.add_argument("--control", choices=("off", "capacity_four"), required=True)
+    parser.add_argument("--backend", choices=("host", "conditional"), required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--draft", type=Path, required=True)
     parser.add_argument("--inputs", type=Path, required=True)
@@ -2340,7 +2585,11 @@ def candidate_control_main() -> int:
         ]
         if arguments.control == "off":
             scheduler, talker = build_talker(
-                arguments.model, device, enabled=False, max_running_requests=1
+                arguments.model,
+                device,
+                enabled=False,
+                backend=arguments.backend,
+                max_running_requests=1,
             )
             try:
                 checks, codes, feedback = run_native_controls(
@@ -2350,11 +2599,13 @@ def candidate_control_main() -> int:
                 close_runtime(scheduler)
             result = {"checks": checks, "codes": codes, "feedback": feedback}
         else:
-            result = {
-                "unsupported_batch_native_exact": audit_capacity_four_batch_fallback(
-                    arguments.model, arguments.draft, device, cohort
-                )
-            }
+            result = audit_capacity_four_batch_fallback(
+                arguments.model,
+                arguments.draft,
+                device,
+                cohort,
+                arguments.backend,
+            )
         write_torch_atomic(arguments.out, result)
     except ValidationFailure as error:
         write_json_atomic(
@@ -2505,7 +2756,12 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
         reference_inputs_path = Path(directory) / "native-inputs.pt"
         torch.save(input_artifact, reference_inputs_path)
         off_result = run_candidate_control_process(
-            "off", model_path, draft_path, reference_inputs_path, arguments.seeds
+            "off",
+            arguments.backend,
+            model_path,
+            draft_path,
+            reference_inputs_path,
+            arguments.seeds,
         )
         off_checks = cast(dict[str, JsonValue], off_result["checks"])
         candidate_off_codes = cast(torch.Tensor, off_result["codes"])
@@ -2555,12 +2811,16 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
 
         batch_result = run_candidate_control_process(
             "capacity_four",
+            arguments.backend,
             model_path,
             draft_path,
             reference_inputs_path,
             arguments.seeds,
         )
-        unsupported_batch_exact = batch_result["unsupported_batch_native_exact"] is True
+        capacity_four_checks = cast(dict[str, object], batch_result["checks"])
+        capacity_four_exact = all(
+            value is True for value in capacity_four_checks.values()
+        )
 
     # The coordinator has not built an engine yet. Its only engine is C1 ON.
     os.environ.pop("MASTER_PORT", None)
@@ -2576,9 +2836,19 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
         audit_observer=audit_capture,
     )
     try:
+        candidate_startup_graph_diagnostics = (
+            talker.predictor_speculative_graph_diagnostics()
+        )
+        if arguments.backend == "conditional":
+            require(
+                candidate_startup_graph_diagnostics["opening_pair_graph_captures"] == 1
+                and candidate_startup_graph_diagnostics["full_round_graph_captures"]
+                == 14,
+                "conditional_startup_capture",
+                "conditional candidate startup must capture one opening and fourteen round children",
+            )
         require(
-            talker.code_predictor_p16_enabled
-            and talker.predictor_max_batch_size == 1
+            talker.predictor_max_batch_size == 1
             and talker.predictor_graph_batch_sizes == (1,)
             and talker.predictor_fused_layers.max_rows >= P16_VERIFY_WIDTH
             and int(talker.config.hidden_size) == P16_TALKER_HIDDEN_SIZE
@@ -2727,6 +2997,14 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
             actual_stats["full_round_graph_captures"] <= 14
             and actual_stats["opening_pair_graph_captures"] <= 1
         )
+        conditional_capture_contract = arguments.backend != "conditional" or (
+            actual_stats["opening_pair_graph_captures"]
+            == candidate_startup_graph_diagnostics["opening_pair_graph_captures"]
+            == 1
+            and actual_stats["full_round_graph_captures"]
+            == candidate_startup_graph_diagnostics["full_round_graph_captures"]
+            == 14
+        )
         no_cuda_errors = (
             talker.code_predictor_spec_cuda_errors == 0
             and talker.code_predictor_spec_invalid_probability_rows == 0
@@ -2757,7 +3035,26 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
         checks = {
             **off_checks,
             "bad_checkpoint_rejected": bad_checkpoint_rejected,
-            "unsupported_batch_native_exact": unsupported_batch_exact,
+            "capacity_four_control_exact": capacity_four_exact,
+            "capacity_four_backend_matches": batch_result["backend"]
+            == arguments.backend,
+            "alternating_capacity_four_exact": capacity_four_checks[
+                "alternating_c1_b2_c1_b4_c1"
+            ]
+            is True,
+            "capacity_four_physical_launches_exact": capacity_four_checks[
+                "physical_conditional_launches_exact"
+            ]
+            is True,
+            "capacity_four_graph_capture_contract": capacity_four_checks[
+                "conditional_startup_capture_exact"
+            ]
+            is True
+            and capacity_four_checks["no_conditional_recapture_after_startup"] is True,
+            "unsupported_batch_native_exact": capacity_four_checks[
+                "unsupported_batches_native_exact"
+            ]
+            is True,
             "unsupported_sampling_native_exact": unsupported_sampling_exact,
             "packed_hidden_exact": True,
             "native_target_logits_exact": True,
@@ -2773,6 +3070,7 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
                 == unsupported_fallback_frames
             ),
             "graph_capture_count_bounded": graph_capture_count_bounded,
+            "conditional_capture_contract": conditional_capture_contract,
             "graph_memory_within_budget": graph_memory_within_budget,
             "request_reset_and_reuse": reuse_ok,
             "invalid_request_rejected": invalid_request_rejected,
@@ -2835,6 +3133,8 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
                 "audited_rounds": totals.rounds,
                 "committed_kv_exact_rounds": totals.valid_kv_rounds,
                 "predictor_graph_diagnostics": actual_stats,
+                "candidate_startup_graph_diagnostics": candidate_startup_graph_diagnostics,
+                "capacity_four_control": batch_result,
                 "graph_memory_budget_semantics": (
                     "The 512 MiB limit is a post-capture reserved-memory growth guard; "
                     "it does not preallocate or reserve that memory before capture."

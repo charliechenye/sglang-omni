@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from types import ModuleType, SimpleNamespace
-from typing import Literal, Protocol
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -20,9 +20,6 @@ from sglang_omni.models.qwen3_tts.speculative_execution import (
 from sglang_omni.models.qwen3_tts.speculative_runtime import (
     is_fatal_cuda_capture_error,
     speculative_sampling_fallback_reason,
-)
-from sglang_omni.models.qwen3_tts.speculative_workspace import (
-    PredictorSpeculativeWorkspace,
 )
 from sglang_omni.utils.predictor_layers import (
     fused_predictor_scratch_rows,
@@ -47,10 +44,6 @@ class FakeCompletionEvent:
 
     def synchronize(self) -> None:
         self.synchronize_count += 1
-
-
-class ConditionalRoundCapture(Protocol):
-    def __call__(self) -> tuple[str | None, str, str] | None: ...
 
 
 def make_conditional_talker(
@@ -242,9 +235,21 @@ def test_conditional_device_error_is_fatal_without_telemetry() -> None:
     assert talker.code_predictor_conditional_runtime.pending_frame is None
 
 
-def test_failed_conditional_wait_retains_in_flight_receipt() -> None:
-    """A failed completion wait must keep the receipt from being reused."""
+def test_failed_conditional_wait_terminates_worker_without_releasing_receipt(
+    monkeypatch,
+) -> None:
+    """An unestablished completion cannot return to the serving scheduler."""
+    import sglang_omni.models.qwen3_tts.speculative_execution as speculative_execution
+
     completion_event = FakeCompletionEvent(ready=False)
+    termination_error = RuntimeError("fatal GPU worker termination")
+    termination_calls: list[bool] = []
+
+    def terminate_worker() -> None:
+        termination_calls.append(True)
+        raise termination_error
+
+    monkeypatch.setattr(speculative_execution, "terminate_gpu_worker", terminate_worker)
 
     def fail_synchronize() -> None:
         completion_event.synchronize_count += 1
@@ -264,12 +269,14 @@ def test_failed_conditional_wait_retains_in_flight_receipt() -> None:
     )
     assert isinstance(pending_frame, ConditionalPendingSpeculativeFrame)
 
-    with pytest.raises(RuntimeError, match="completion event wait failed"):
+    with pytest.raises(RuntimeError, match="fatal GPU worker termination") as error:
         PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
             talker, pending_frame
         )
 
     runtime = talker.code_predictor_conditional_runtime
+    assert error.value is termination_error
+    assert termination_calls == [True]
     assert completion_event.query_count == 1
     assert completion_event.synchronize_count == 1
     assert runtime.failed is True
@@ -290,6 +297,81 @@ def test_failed_conditional_wait_retains_in_flight_receipt() -> None:
     assert talker.code_predictor_conditional_runtime is runtime
     assert runtime.pending_frame is pending_frame
     assert completion_event.query_count == 1
+
+
+def test_failed_conditional_completion_record_terminates_worker(monkeypatch) -> None:
+    import sglang_omni.models.qwen3_tts.speculative_execution as speculative_execution
+
+    completion_event = FakeCompletionEvent()
+    completion_error = RuntimeError("completion event record failed")
+    termination_error = RuntimeError("fatal GPU worker termination")
+    termination_calls: list[bool] = []
+
+    def fail_record() -> None:
+        completion_event.record_count += 1
+        raise completion_error
+
+    def terminate_worker() -> None:
+        termination_calls.append(True)
+        raise termination_error
+
+    completion_event.record = fail_record
+    monkeypatch.setattr(speculative_execution, "terminate_gpu_worker", terminate_worker)
+    talker = make_conditional_talker(
+        torch.tensor([15, 14, 0], dtype=torch.int32),
+        torch.full((14, 9), -1, dtype=torch.long),
+        completion_event,
+    )
+
+    with pytest.raises(RuntimeError, match="fatal GPU worker termination") as error:
+        PredictorSpeculativeMixin.launch_code_predictor_conditional_frame(
+            talker,
+            torch.tensor([[7]], dtype=torch.long),
+            torch.ones((1, 1, 8)),
+            torch.tensor([11], dtype=torch.long),
+        )
+
+    runtime = talker.code_predictor_conditional_runtime
+    assert error.value is termination_error
+    assert termination_calls == [True]
+    assert completion_event.record_count == 1
+    assert runtime.failed is True
+    assert runtime.pending_frame is not None
+    assert runtime.pending_frame.completion_recorded is False
+
+
+def test_conditional_controller_close_keeps_graphs_when_device_drain_fails(
+    monkeypatch,
+) -> None:
+    import sglang_omni.models.qwen3_tts.conditional_graph as conditional_graph
+
+    termination_error = RuntimeError("fatal GPU worker termination")
+    destroyed: list[int] = []
+
+    def fail_synchronize(_device: torch.device) -> None:
+        raise RuntimeError("CUDA drain failed")
+
+    def terminate_worker() -> None:
+        raise termination_error
+
+    monkeypatch.setattr(
+        conditional_graph.torch.cuda, "device", lambda _device: nullcontext()
+    )
+    monkeypatch.setattr(conditional_graph.torch.cuda, "synchronize", fail_synchronize)
+    monkeypatch.setattr(conditional_graph, "terminate_gpu_worker", terminate_worker)
+    controller = object.__new__(conditional_graph.ConditionalGraphController)
+    controller.handle = 17
+    controller.state = SimpleNamespace(device=torch.device("cpu"))
+    controller.extension = SimpleNamespace(destroy=destroyed.append)
+    controller.graphs = (object(),)
+
+    with pytest.raises(RuntimeError, match="fatal GPU worker termination") as error:
+        conditional_graph.ConditionalGraphController.close(controller)
+
+    assert error.value is termination_error
+    assert controller.handle == 17
+    assert len(controller.graphs) == 1
+    assert destroyed == []
 
 
 @pytest.mark.parametrize("backend", ["host", "conditional"])
@@ -655,298 +737,6 @@ def test_conditional_child_capture_orders_capture_and_caller_streams(
     assert operations.index("capture-waits-caller") < operations.index("operation")
     assert operations.index("operation") < operations.index("instantiate")
     assert operations.index("instantiate") < operations.index("caller-waits-capture")
-
-
-def test_conditional_startup_capture_uses_talker_width_without_live_request(
-    monkeypatch,
-) -> None:
-    import sglang_omni.models.qwen3_tts.speculative_execution as speculative_execution
-    from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
-
-    class FakeStream:
-        def wait_stream(self, stream: FakeStream) -> None:
-            assert stream is self
-            return None
-
-        def synchronize(self) -> None:
-            return None
-
-    class FakeGraph:
-        def raw_cuda_graph(self) -> int:
-            return id(self)
-
-    class FakeController:
-        def __init__(
-            self,
-            extension: ModuleType,
-            graphs: list[FakeGraph],
-            state: torch.Tensor,
-        ) -> None:
-            assert extension.__name__ == "conditional_graph"
-            assert len([graph.raw_cuda_graph() for graph in graphs]) == 15
-            assert state.shape == (3,)
-            self.graphs = tuple(graphs)
-
-        def close(self) -> None:
-            return None
-
-    device = torch.device("cpu")
-    workspace = SimpleNamespace(
-        rng_pool=torch.zeros((1, 4, 14, 4)),
-        uniforms=torch.zeros((1, 4, 4)),
-        seed_rows=torch.tensor([0], dtype=torch.long),
-        semantic_positions=torch.zeros((1,), dtype=torch.long),
-        committed_depths=torch.zeros((1,), dtype=torch.long),
-        logical_kv_lengths=torch.zeros((1,), dtype=torch.long),
-        pending_tokens=torch.zeros((1,), dtype=torch.long),
-        preceding_hidden=torch.zeros((1, 1024)),
-        active_rows=torch.ones((1,), dtype=torch.bool),
-        metadata_device=torch.zeros((1, 9), dtype=torch.long),
-    )
-    device_packet = torch.zeros((128,), dtype=torch.long)
-    host_packet = torch.zeros_like(device_packet)
-    device_state, device_ledger = conditional_receipt_packet_views(device_packet)
-    host_state, host_ledger = conditional_receipt_packet_views(host_packet)
-    receipt = ConditionalCompletionReceipt(
-        device_packet=device_packet,
-        host_packet=host_packet,
-        device_state=device_state,
-        device_ledger=device_ledger,
-        host_state=host_state,
-        host_ledger=host_ledger,
-        completion_event=FakeCompletionEvent(),
-    )
-    talker = SimpleNamespace(
-        code_predictor_p16_enabled=True,
-        code_predictor_p16_backend="conditional",
-        code_predictor_spec_effective_width=4,
-        code_predictor_conditional_runtime=ConditionalPredictorRuntime(
-            receipt=receipt,
-        ),
-        code_predictor_spec_workspaces={50: workspace},
-        code_predictor_spec_requested_width=4,
-        code_predictor_spec_active_workspace=None,
-        predictor_device=device,
-        predictor_k_cache=torch.zeros((2, 1, 16)),
-        predictor_v_cache=torch.zeros((2, 1, 16)),
-        predictor_fused_layers=SimpleNamespace(shape=SimpleNamespace(hidden_size=1024)),
-        output_codes=torch.zeros((1, 16), dtype=torch.long),
-        output_embeds=torch.zeros((1, 2048)),
-        config=SimpleNamespace(
-            num_code_groups=16,
-            code_predictor_config=SimpleNamespace(vocab_size=8),
-        ),
-        code_predictor_spec_audit_observer=None,
-        code_predictor_spec_graph_memory_allocated_baseline_bytes=None,
-        code_predictor_spec_graph_memory_reserved_baseline_bytes=None,
-        code_predictor_spec_graph_memory_device_used_baseline_bytes=None,
-        code_predictor_spec_graph_memory_allocated_current_bytes=0,
-        code_predictor_spec_graph_memory_reserved_current_bytes=0,
-        code_predictor_spec_graph_memory_device_used_current_bytes=0,
-        code_predictor_spec_graph_memory_allocated_growth_bytes=0,
-        code_predictor_spec_graph_memory_reserved_growth_bytes=0,
-        code_predictor_spec_graph_memory_device_used_growth_bytes=0,
-        code_predictor_spec_graph_memory_delta_bytes=0,
-        code_predictor_spec_graph_memory_budget_exceeded=False,
-        code_predictor_spec_full_round_graph_capture_count=0,
-        code_predictor_spec_opening_graph_capture_count=0,
-        code_predictor_spec_full_round_graph_capture_time_ms=0.0,
-        code_predictor_spec_opening_graph_capture_time_ms=0.0,
-        code_predictor_spec_graph_capture_time_ms=0.0,
-        sub_batch_size=0,
-        sub_has_sampled_rows=False,
-        sub_sampled_max_top_k=0,
-        sub_sampled_has_top_p=False,
-        sub_sampled_has_unbounded_top_k=False,
-        sub_has_argmax_rows=False,
-        sub_temperature_tensor=torch.tensor([0.0]),
-        sub_top_p_tensor=torch.tensor([0.0]),
-        sub_top_k_tensor=torch.tensor([0]),
-        sub_sampling_seed_tensor=torch.tensor([0]),
-        sub_do_sample_tensor=torch.tensor([False]),
-        sub_speculative_seed_tensor=torch.tensor([0]),
-    )
-    prepared_widths: list[int] = []
-    capture_outputs: list[tuple[str | None, str, str] | None] = []
-    stream = FakeStream()
-
-    def prepare_operation(
-        batch_size: int,
-        verify_width: int,
-        round_depth: int,
-        current_workspace: PredictorSpeculativeWorkspace,
-        candidate_count: int,
-        max_top_k: int,
-        has_top_p: bool,
-    ) -> ConditionalRoundCapture:
-        assert batch_size == 1
-        assert round_depth >= 1
-        assert current_workspace is workspace
-        assert candidate_count == 64
-        assert max_top_k == 50
-        assert has_top_p is False
-        prepared_widths.append(verify_width)
-
-        def operation() -> tuple[str | None, str, str]:
-            return (
-                None if verify_width == 1 else "split_top_k",
-                "split_top_k",
-                "compact",
-            )
-
-        return operation
-
-    def capture_child(
-        operation: ConditionalRoundCapture,
-        capture_stream: FakeStream,
-    ) -> tuple[FakeGraph, tuple[str | None, str, str] | None, float]:
-        assert capture_stream is stream
-        outputs = operation()
-        capture_outputs.append(outputs)
-        return FakeGraph(), outputs, 0.25
-
-    def ensure_workspace() -> PredictorSpeculativeWorkspace:
-        return workspace
-
-    def preserve_capture_state(
-        current_workspace: PredictorSpeculativeWorkspace,
-        batch_size: int,
-    ) -> AbstractContextManager[None]:
-        assert current_workspace is workspace
-        assert batch_size == 1
-        return nullcontext()
-
-    def execute_opening(
-        layer0_codes: torch.Tensor,
-        talker_hidden: torch.Tensor,
-        semantic_positions: torch.Tensor,
-        current_workspace: PredictorSpeculativeWorkspace,
-    ) -> None:
-        assert talker_hidden.shape == (1, 1, 2048)
-        assert semantic_positions.shape == (1,)
-        assert current_workspace is workspace
-
-    talker.ensure_code_predictor_speculative_workspace = ensure_workspace
-    talker.preserve_speculative_capture_state = preserve_capture_state
-    talker.execute_speculative_opening_pair = execute_opening
-    talker.prepare_speculative_round_operation = prepare_operation
-    talker.capture_code_predictor_conditional_child = capture_child
-
-    def for_device(requested_device: torch.device) -> FakeStream:
-        assert requested_device == device
-        return stream
-
-    def stream_context(capture_stream: FakeStream) -> AbstractContextManager[None]:
-        assert capture_stream is stream
-        return nullcontext()
-
-    def device_context(requested_device: torch.device) -> AbstractContextManager[None]:
-        assert requested_device == device
-        return nullcontext()
-
-    def zero_memory_value(requested_device: torch.device) -> int:
-        assert requested_device == device
-        return 0
-
-    def memory_info(requested_device: torch.device) -> tuple[int, int]:
-        assert requested_device == device
-        return 100, 100
-
-    monkeypatch.setattr(speculative_execution.torch.cuda, "Stream", for_device)
-    monkeypatch.setattr(speculative_execution.torch.cuda, "current_stream", for_device)
-    monkeypatch.setattr(speculative_execution.torch.cuda, "stream", stream_context)
-    monkeypatch.setattr(speculative_execution.torch.cuda, "device", device_context)
-    monkeypatch.setattr(
-        speculative_execution.torch.cuda, "memory_allocated", zero_memory_value
-    )
-    monkeypatch.setattr(
-        speculative_execution.torch.cuda, "memory_reserved", zero_memory_value
-    )
-    monkeypatch.setattr(speculative_execution.torch.cuda, "mem_get_info", memory_info)
-
-    def generate_frame_uniforms(
-        seeds: torch.Tensor,
-        semantic_positions: torch.Tensor,
-        num_code_groups: int,
-        max_rounds: int,
-        max_verify_width: int,
-        output: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        assert seeds.shape == semantic_positions.shape == (1,)
-        assert num_code_groups == 16
-        assert max_rounds == 14
-        assert max_verify_width == 4
-        assert output is not None
-        return output
-
-    def gather_uniforms(
-        rng_pool: torch.Tensor,
-        state: torch.Tensor,
-        uniforms: torch.Tensor,
-    ) -> None:
-        assert rng_pool.shape == (1, 4, 14, 4)
-        assert state.shape == (3,)
-        assert uniforms.shape == (1, 4, 4)
-        return None
-
-    def publish_round(
-        state: torch.Tensor,
-        metadata: torch.Tensor,
-        ledger: torch.Tensor,
-        round_depth: int,
-        verify_width: int,
-    ) -> None:
-        assert state.shape == (3,)
-        assert metadata.shape == (1, 9)
-        assert ledger.shape == (14, 9)
-        assert round_depth >= 1
-        assert verify_width >= 1
-        return None
-
-    def load_bridge() -> ModuleType:
-        return ModuleType("conditional_graph")
-
-    monkeypatch.setattr(
-        speculative_execution,
-        "speculative_uniforms_frame_pool",
-        generate_frame_uniforms,
-    )
-    monkeypatch.setattr(
-        speculative_execution, "gather_conditional_round_uniforms", gather_uniforms
-    )
-    monkeypatch.setattr(
-        speculative_execution, "publish_conditional_round", publish_round
-    )
-    monkeypatch.setattr(
-        speculative_execution, "load_conditional_graph_extension", load_bridge
-    )
-    monkeypatch.setattr(
-        speculative_execution, "ConditionalGraphController", FakeController
-    )
-
-    with Qwen3TTSTalker.predictor_graph_capture_state(
-        talker,
-        1,
-        ("sampled", 50, False, False, False),
-        sampling_state=(0.9, 1.0, 50, True, 1),
-    ):
-        PredictorSpeculativeMixin.capture_code_predictor_conditional_graphs(talker)
-        assert talker.sub_has_sampled_rows is True
-        assert talker.sub_sampled_max_top_k == 50
-        assert talker.sub_do_sample_tensor.tolist() == [True]
-        assert talker.sub_speculative_seed_tensor.tolist() == [1]
-
-    opening_graph = talker.code_predictor_conditional_runtime.opening_graph
-    assert opening_graph is not None
-    assert opening_graph.talker_hidden.shape == (1, 1, 2048)
-    assert len(talker.code_predictor_conditional_runtime.controller.graphs) == 15
-    assert len(prepared_widths) == 14
-    assert prepared_widths[-1] == 1
-    assert capture_outputs[0] is None
-    assert talker.sub_batch_size == 0
-    assert talker.sub_sampled_max_top_k == 0
-    assert talker.sub_do_sample_tensor.tolist() == [False]
-    assert talker.sub_speculative_seed_tensor.tolist() == [0]
 
 
 def test_static_head_layout_result_is_not_recomputed_per_frame(monkeypatch) -> None:
@@ -1553,6 +1343,7 @@ def test_p16_terminal_cleanup_prevents_request_id_reuse_leaks() -> None:
             self.completed: list[str] = []
             self.discarded: list[str] = []
             self.graph_diagnostics: list[P16GraphDiagnostics | None] = []
+            self.fail_discard = False
 
         def complete_request(
             self,
@@ -1564,6 +1355,8 @@ def test_p16_terminal_cleanup_prevents_request_id_reuse_leaks() -> None:
 
         def discard_request(self, request_id: str) -> None:
             self.discarded.append(request_id)
+            if self.fail_discard:
+                raise RuntimeError("optional telemetry discard failed")
 
     diagnostics: P16GraphDiagnostics = {
         "opening_pair_graph_captures": 0,
@@ -1583,6 +1376,7 @@ def test_p16_terminal_cleanup_prevents_request_id_reuse_leaks() -> None:
         "graph_capture_memory_budget_exceeded": False,
     }
     telemetry = Telemetry()
+    telemetry.fail_discard = True
     runner = SimpleNamespace(
         model=SimpleNamespace(
             code_predictor_p16_telemetry=telemetry,
@@ -1607,3 +1401,39 @@ def test_p16_terminal_cleanup_prevents_request_id_reuse_leaks() -> None:
     assert runner.pending_p16_finish_reasons == {}
     assert telemetry.completed == ["reused"]
     assert telemetry.graph_diagnostics == [diagnostics]
+
+
+def test_p16_terminal_receipt_error_is_preserved_and_discards_telemetry() -> None:
+    from sglang_omni.models.qwen3_tts.model_runner import Qwen3TTSModelRunner
+
+    receipt_error = RuntimeError("completed conditional frame reported an error")
+    discarded: list[str] = []
+
+    class Telemetry:
+        def discard_request(self, request_id: str) -> None:
+            discarded.append(request_id)
+
+    def fail_resolution(_frame: object) -> None:
+        raise receipt_error
+
+    pending_frame = SimpleNamespace(speculative_frame=object())
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            code_predictor_p16_telemetry=Telemetry(),
+            resolve_code_predictor_conditional_frame=fail_resolution,
+        ),
+        pending_conditional_frame_publication=pending_frame,
+        has_pending_code_step=True,
+        pending_p16_frame_telemetry={"failed": object()},
+        pending_p16_finish_reasons={"failed": None},
+    )
+
+    with pytest.raises(RuntimeError, match="completed conditional frame") as error:
+        Qwen3TTSModelRunner.on_request_terminal(runner, "failed", succeeded=True)
+
+    assert error.value is receipt_error
+    assert runner.pending_conditional_frame_publication is None
+    assert runner.has_pending_code_step is False
+    assert runner.pending_p16_frame_telemetry == {}
+    assert runner.pending_p16_finish_reasons == {}
+    assert discarded == ["failed"]

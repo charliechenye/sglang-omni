@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import logging
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 
 import torch
+
+from sglang_omni.utils.process import terminate_gpu_worker
+
+logger = logging.getLogger(__name__)
 
 
 def load_conditional_graph_extension() -> ModuleType:
@@ -58,7 +63,14 @@ class ConditionalGraphController:
         if self.handle == 0:
             return
         with torch.cuda.device(self.state.device):
-            torch.cuda.synchronize(self.state.device)
+            try:
+                torch.cuda.synchronize(self.state.device)
+            except Exception:
+                # A failed drain cannot prove that child graph buffers are idle.
+                logger.exception(
+                    "Conditional CodePredictor graph drain failed; terminating GPU worker"
+                )
+                terminate_gpu_worker()
             self.extension.destroy(self.handle)
         self.handle = 0
         self.graphs = ()

@@ -2169,8 +2169,10 @@ def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
         lambda rid, *, status: model_path_ends.append((rid, status)),
     )
     receipt_error = RuntimeError("conditional receipt failed")
+    terminal_calls: list[tuple[str, bool]] = []
 
-    def fail_terminal_callback(_request_id: str, _succeeded: bool) -> None:
+    def fail_terminal_callback(request_id: str, succeeded: bool) -> None:
+        terminal_calls.append((request_id, succeeded))
         raise receipt_error
 
     scheduler.model_runner = SimpleNamespace(
@@ -2200,6 +2202,7 @@ def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
     assert message.type == "error"
     assert message.request_id == req.rid
     assert message.data is receipt_error
+    assert terminal_calls == [(req.rid, True)]
     assert scheduler.outbox.empty()
     assert req.omni_data is None
     assert model_path_ends == [(req.rid, "error")]

@@ -513,20 +513,27 @@ class Qwen3TTSModelRunner(ModelRunner):
 
     def on_request_terminal(self, request_id: str, succeeded: bool) -> None:
         pending_frame = self.pending_conditional_frame_publication
+        completion_error: Exception | None = None
         if pending_frame is not None and pending_frame.owner_request_id == request_id:
             try:
                 self.model.resolve_code_predictor_conditional_frame(
                     pending_frame.speculative_frame
                 )
+            except Exception as error:
+                completion_error = error
             finally:
                 self.pending_conditional_frame_publication = None
                 self.has_pending_code_step = False
         telemetry = self.model.code_predictor_p16_telemetry
-        if telemetry is None:
-            return
         self.pending_p16_frame_telemetry.pop(request_id, None)
         finish_reason = self.pending_p16_finish_reasons.pop(request_id, None)
-        if succeeded and finish_reason not in ("abort", "error"):
+        if telemetry is None:
+            pass
+        elif (
+            completion_error is None
+            and succeeded
+            and finish_reason not in ("abort", "error")
+        ):
             try:
                 graph_diagnostics: P16GraphDiagnostics = (
                     self.model.predictor_speculative_graph_diagnostics()
@@ -539,7 +546,16 @@ class Qwen3TTSModelRunner(ModelRunner):
                     f"Failed to complete P16 telemetry for request {request_id}"
                 )
         else:
-            telemetry.discard_request(request_id)
+            try:
+                telemetry.discard_request(request_id)
+            except Exception:
+                logger.exception(
+                    f"Failed to discard P16 telemetry for request {request_id}"
+                )
+        if completion_error is not None:
+            raise completion_error
+        else:
+            pass
 
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:
         return {

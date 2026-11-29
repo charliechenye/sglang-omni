@@ -70,6 +70,7 @@ from sglang_omni.utils.predictor_layers import (
     FusedPredictorLayers,
     p16_fused_predictor_scratch_rows,
 )
+from sglang_omni.utils.process import terminate_gpu_worker
 
 logger = logging.getLogger("sglang_omni.models.qwen3_tts.sglang_model")
 
@@ -1487,7 +1488,12 @@ class PredictorSpeculativeMixin:
             pending_frame.completion_recorded = True
         except Exception:
             runtime.failed = True
-            raise
+            # The graph may still be in flight and no completion event can
+            # establish when its persistent buffers are safe to release.
+            logger.exception(
+                "Conditional CodePredictor launch or completion recording failed; terminating GPU worker"
+            )
+            terminate_gpu_worker()
         return pending_frame
 
     @torch.no_grad()
@@ -1626,6 +1632,15 @@ class PredictorSpeculativeMixin:
         except Exception:
             runtime.failed = True
             self.code_predictor_spec_cuda_errors += 1
+            if not completion_ready:
+                # Do not return to the scheduler while graph completion and
+                # persistent-buffer ownership are unknown.
+                logger.exception(
+                    "Conditional CodePredictor completion wait failed; terminating GPU worker"
+                )
+                terminate_gpu_worker()
+            else:
+                pass
             raise
         finally:
             if completion_ready:
