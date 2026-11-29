@@ -11,7 +11,7 @@
 
 namespace {
 constexpr int kRoundDepths = 14;
-constexpr int kSwitchBodies = kRoundDepths + 1;
+constexpr int kSwitchBodies = kRoundDepths;
 constexpr int kTerminalDepth = 15;
 
 void check(cudaError_t status, const char *operation) {
@@ -46,7 +46,7 @@ __global__ void select_depth(cudaGraphConditionalHandle handle, int *state) {
     if (state[2] == 0) {
       state[2] = 2;
     }
-    cudaGraphSetConditional(handle, kSwitchBodies - 1);
+    cudaGraphSetConditional(handle, kRoundDepths);
   } else {
     cudaGraphSetConditional(handle, depth - 1);
   }

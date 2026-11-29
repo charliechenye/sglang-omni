@@ -96,8 +96,6 @@ def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -
         or tuple(int(part) for part in cuda_version.split(".")[:2]) < (12, 8)
     ):
         pytest.skip("conditional graph bridge requires H200 and CUDA 12.8 or newer")
-    else:
-        pass
 
     state = torch.zeros((3,), device=device, dtype=torch.int32)
     child_graphs: list[torch.cuda.CUDAGraph] = []
@@ -112,8 +110,6 @@ def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -
                 state[1].add_(1)
         child_graph.instantiate()
         child_graphs.append(child_graph)
-    else:
-        pass
 
     controller = ConditionalGraphController(
         load_conditional_graph_extension(), child_graphs, state

@@ -19,6 +19,7 @@ import torch
 from sglang_omni.models.qwen3_tts.model_runner import Qwen3TTSModelRunner
 from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
 from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalCompletionReceipt,
     ConditionalPendingSpeculativeFrame,
     conditional_receipt_packet_views,
 )
@@ -68,15 +69,23 @@ def make_pending_frame(
     output_codes: torch.Tensor,
     summed_embeddings: torch.Tensor,
 ) -> ConditionalPendingSpeculativeFrame:
+    device_packet = torch.zeros((128,), dtype=torch.long, device=output_codes.device)
     host_packet = torch.zeros((128,), dtype=torch.long)
+    device_state, device_ledger = conditional_receipt_packet_views(device_packet)
     host_state, host_ledger = conditional_receipt_packet_views(host_packet)
-    return ConditionalPendingSpeculativeFrame(
-        output_codes=output_codes,
-        summed_embeddings=summed_embeddings,
+    receipt = ConditionalCompletionReceipt(
+        device_packet=device_packet,
         host_packet=host_packet,
+        device_state=device_state,
+        device_ledger=device_ledger,
         host_state=host_state,
         host_ledger=host_ledger,
         completion_event=FakeCompletionEvent(),
+    )
+    return ConditionalPendingSpeculativeFrame(
+        output_codes=output_codes,
+        summed_embeddings=summed_embeddings,
+        receipt=receipt,
     )
 
 

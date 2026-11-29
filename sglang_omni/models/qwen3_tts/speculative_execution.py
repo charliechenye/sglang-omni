@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, TypeAlias, TypedDict
+from typing import Literal, TypeAlias, TypedDict
 
 import torch
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -51,7 +51,6 @@ from sglang_omni.models.qwen3_tts.speculative_rng import (
 )
 from sglang_omni.models.qwen3_tts.speculative_runtime import (
     is_fatal_cuda_capture_error,
-    speculative_opening_code_output_view,
     speculative_sampling_fallback_reason,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16GraphDiagnostics
@@ -169,23 +168,24 @@ class PredictorSpeculativeStats(TypedDict):
     native_fallback_fraction: float
 
 
-class ConditionalCompletionEvent(Protocol):
-    def query(self) -> bool: ...
-
-    def record(self) -> None: ...
-
-    def synchronize(self) -> None: ...
+@dataclass(slots=True)
+class ConditionalCompletionReceipt:
+    device_packet: torch.Tensor
+    host_packet: torch.Tensor
+    device_state: torch.Tensor
+    device_ledger: torch.Tensor
+    host_state: torch.Tensor
+    host_ledger: torch.Tensor
+    completion_event: torch.cuda.Event
 
 
 @dataclass(slots=True)
 class ConditionalPendingSpeculativeFrame:
     output_codes: torch.Tensor
     summed_embeddings: torch.Tensor
-    host_packet: torch.Tensor
-    host_state: torch.Tensor
-    host_ledger: torch.Tensor
-    completion_event: ConditionalCompletionEvent
+    receipt: ConditionalCompletionReceipt
     completion_recorded: bool = False
+    completion_check_started: bool = False
     resolved: bool = False
 
 
@@ -193,13 +193,7 @@ class ConditionalPendingSpeculativeFrame:
 class ConditionalPredictorRuntime:
     opening_graph: PredictorSpeculativeOpeningGraph | None = None
     controller: ConditionalGraphController | None = None
-    device_packet: torch.Tensor | None = None
-    host_packet: torch.Tensor | None = None
-    device_state: torch.Tensor | None = None
-    device_ledger: torch.Tensor | None = None
-    host_state: torch.Tensor | None = None
-    host_ledger: torch.Tensor | None = None
-    completion_event: torch.cuda.Event | None = None
+    receipt: ConditionalCompletionReceipt | None = None
     pending_frame: ConditionalPendingSpeculativeFrame | None = None
     failed: bool = False
     opening_audit: dict[str, torch.Tensor | int] | None = None
@@ -884,9 +878,7 @@ class PredictorSpeculativeMixin:
         """Run opening pair, codebook-1 sampling, and initial round staging."""
         batch_size = int(layer0_codes.shape[0])
         predictor_dtype = self.predictor_k_cache.dtype
-        code_outputs = speculative_opening_code_output_view(
-            self.output_codes, batch_size
-        )
+        code_outputs = self.output_codes[:batch_size]
         summed_embeddings = self.output_embeds[:batch_size].unsqueeze(1)
         summed_embeddings.zero_()
         layer0_embed = self.get_input_embeddings()(layer0_codes).to(
@@ -1114,10 +1106,11 @@ class PredictorSpeculativeMixin:
         if self.code_predictor_conditional_runtime.controller is not None:
             raise RuntimeError("conditional CodePredictor graphs are already captured")
         workspace = self.ensure_code_predictor_speculative_workspace()
-        conditional_state = self.code_predictor_conditional_runtime.device_state
-        conditional_ledger = self.code_predictor_conditional_runtime.device_ledger
-        if conditional_state is None or conditional_ledger is None:
+        receipt = self.code_predictor_conditional_runtime.receipt
+        if receipt is None:
             raise RuntimeError("conditional CodePredictor receipt storage is missing")
+        conditional_state = receipt.device_state
+        conditional_ledger = receipt.device_ledger
         self.code_predictor_spec_graph_memory_allocated_baseline_bytes = (
             torch.cuda.memory_allocated(self.predictor_device)
         )
@@ -1464,25 +1457,14 @@ class PredictorSpeculativeMixin:
         workspace = self.ensure_code_predictor_speculative_workspace()
         opening_graph = self.code_predictor_conditional_runtime.opening_graph
         controller = self.code_predictor_conditional_runtime.controller
-        host_state = self.code_predictor_conditional_runtime.host_state
-        host_ledger = self.code_predictor_conditional_runtime.host_ledger
-        completion_event = self.code_predictor_conditional_runtime.completion_event
-        conditional_state = self.code_predictor_conditional_runtime.device_state
-        conditional_ledger = self.code_predictor_conditional_runtime.device_ledger
-        host_packet = self.code_predictor_conditional_runtime.host_packet
-        device_packet = self.code_predictor_conditional_runtime.device_packet
+        runtime = self.code_predictor_conditional_runtime
+        receipt = runtime.receipt
         if any(
             value is None
             for value in (
                 opening_graph,
                 controller,
-                host_state,
-                host_ledger,
-                completion_event,
-                conditional_state,
-                conditional_ledger,
-                host_packet,
-                device_packet,
+                receipt,
                 workspace.rng_pool,
             )
         ):
@@ -1494,20 +1476,17 @@ class PredictorSpeculativeMixin:
         pending_frame = ConditionalPendingSpeculativeFrame(
             output_codes=self.output_codes[:batch_size].unsqueeze(-1),
             summed_embeddings=self.output_embeds[:batch_size].unsqueeze(1),
-            host_packet=host_packet,
-            host_state=host_state,
-            host_ledger=host_ledger,
-            completion_event=completion_event,
+            receipt=receipt,
         )
+        runtime.pending_frame = pending_frame
         try:
             controller.launch()
             self.code_predictor_spec_conditional_graph_launch_count += 1
-            self.code_predictor_conditional_runtime.pending_frame = pending_frame
-            host_packet.copy_(device_packet, non_blocking=True)
-            completion_event.record()
+            receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+            receipt.completion_event.record()
             pending_frame.completion_recorded = True
         except Exception:
-            self.code_predictor_conditional_runtime.failed = True
+            runtime.failed = True
             raise
         return pending_frame
 
@@ -1515,19 +1494,30 @@ class PredictorSpeculativeMixin:
     def resolve_code_predictor_conditional_frame(
         self, pending_frame: ConditionalPendingSpeculativeFrame
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        runtime = self.code_predictor_conditional_runtime
         if pending_frame.resolved:
             raise RuntimeError("conditional CodePredictor frame was already resolved")
-        elif self.code_predictor_conditional_runtime.pending_frame is not pending_frame:
+        elif runtime.pending_frame is not pending_frame:
             raise RuntimeError("conditional CodePredictor frame ownership changed")
         elif not pending_frame.completion_recorded:
             raise RuntimeError(
                 "conditional CodePredictor completion event was not recorded"
             )
+        elif pending_frame.completion_check_started:
+            raise RuntimeError(
+                "conditional CodePredictor completion was already checked"
+            )
+        receipt = pending_frame.receipt
+        if receipt is not runtime.receipt:
+            raise RuntimeError("conditional CodePredictor receipt ownership changed")
+        completion_ready = False
+        pending_frame.completion_check_started = True
         try:
-            if not pending_frame.completion_event.query():
-                pending_frame.completion_event.synchronize()
-            final_depth, round_count, status = pending_frame.host_state.tolist()
-            ledger_rows = pending_frame.host_ledger.tolist()
+            if not receipt.completion_event.query():
+                receipt.completion_event.synchronize()
+            completion_ready = True
+            final_depth, round_count, status = receipt.host_state.tolist()
+            ledger_rows = receipt.host_ledger.tolist()
             invalid_probability_rows = sum(
                 row[8] != 0 for row in ledger_rows if row != [-1] * 9
             )
@@ -1634,12 +1624,13 @@ class PredictorSpeculativeMixin:
             self.code_predictor_spec_frame_count += 1
             result = (pending_frame.output_codes, pending_frame.summed_embeddings)
         except Exception:
-            self.code_predictor_conditional_runtime.failed = True
+            runtime.failed = True
             self.code_predictor_spec_cuda_errors += 1
             raise
         finally:
-            pending_frame.resolved = True
-            self.code_predictor_conditional_runtime.pending_frame = None
+            if completion_ready:
+                pending_frame.resolved = True
+                runtime.pending_frame = None
         self.publish_conditional_audit_snapshots(ledger_rows[:round_count])
         return result
 
@@ -1666,9 +1657,7 @@ class PredictorSpeculativeMixin:
         pending_tokens = workspace.pending_tokens[:batch_size]
         preceding_hidden = workspace.preceding_hidden[:batch_size]
         active_rows = workspace.active_rows[:batch_size]
-        code_outputs = speculative_opening_code_output_view(
-            self.output_codes, batch_size
-        )
+        code_outputs = self.output_codes[:batch_size]
         summed_embeddings = self.output_embeds[:batch_size].unsqueeze(1)
         temperatures = self.sub_temperature_tensor[:batch_size]
         top_ks = self.sub_top_k_tensor[:batch_size]
@@ -2027,8 +2016,8 @@ class PredictorSpeculativeMixin:
         workspace.semantic_positions[:batch_size].copy_(semantic_positions)
         semantic_positions = workspace.semantic_positions[:batch_size]
 
-        result_codes = self.output_codes[:batch_size].unsqueeze(-1)
-        code_outputs = result_codes[:, :, 0]
+        code_outputs = self.output_codes[:batch_size]
+        result_codes = code_outputs.unsqueeze(-1)
         summed_embeddings = self.output_embeds[:batch_size].unsqueeze(1)
         committed_depths = workspace.committed_depths[:batch_size]
         logical_kv_lengths = workspace.logical_kv_lengths[:batch_size]
@@ -2488,13 +2477,15 @@ class PredictorSpeculativeMixin:
             )
             host_state, host_ledger = conditional_receipt_packet_views(host_packet)
             self.code_predictor_conditional_runtime = ConditionalPredictorRuntime(
-                device_packet=device_packet,
-                host_packet=host_packet,
-                device_state=device_state,
-                device_ledger=device_ledger,
-                host_state=host_state,
-                host_ledger=host_ledger,
-                completion_event=torch.cuda.Event(),
+                receipt=ConditionalCompletionReceipt(
+                    device_packet=device_packet,
+                    host_packet=host_packet,
+                    device_state=device_state,
+                    device_ledger=device_ledger,
+                    host_state=host_state,
+                    host_ledger=host_ledger,
+                    completion_event=torch.cuda.Event(),
+                )
             )
             self.ensure_code_predictor_speculative_workspace()
         self.code_predictor_spec_configuration_time_ms = (
@@ -2504,19 +2495,28 @@ class PredictorSpeculativeMixin:
     def close_code_predictor_speculative_backend(self) -> None:
         runtime = self.code_predictor_conditional_runtime
         pending_frame = runtime.pending_frame
-        try:
-            if pending_frame is not None and not runtime.failed:
+        resolution_error: Exception | None = None
+        if pending_frame is not None:
+            if pending_frame.completion_check_started:
+                raise RuntimeError(
+                    "cannot close conditional CodePredictor with an unresolved receipt"
+                )
+            if not pending_frame.completion_recorded:
+                raise RuntimeError(
+                    "cannot close conditional CodePredictor before recording completion"
+                )
+            try:
                 self.resolve_code_predictor_conditional_frame(pending_frame)
-        except Exception:
-            if runtime.controller is not None:
-                runtime.controller.close()
-            self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
-            self.code_predictor_spec_conditional_graph_launch_count = 0
-            raise
+            except Exception as error:
+                if not pending_frame.resolved:
+                    raise
+                resolution_error = error
         if runtime.controller is not None:
             runtime.controller.close()
         self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
         self.code_predictor_spec_conditional_graph_launch_count = 0
+        if resolution_error is not None:
+            raise resolution_error
 
     def copy_code_predictor_spec_lm_head_weights(self) -> None:
         """Refresh the persistent grouped-head layout after checkpoint loading."""
@@ -2617,14 +2617,21 @@ class PredictorSpeculativeMixin:
             ):
                 if tensor.numel() > 0:
                     workspace_tensors[tensor.data_ptr()] = tensor
+        conditional_receipt = self.code_predictor_conditional_runtime.receipt
+        if conditional_receipt is None:
+            conditional_receipt_tensors = ()
+        else:
+            conditional_receipt_tensors = (
+                conditional_receipt.device_packet,
+                conditional_receipt.host_packet,
+            )
         for tensor in (
             self.sub_speculative_seed_tensor,
             self.sub_speculative_uniforms_tensor,
             self.sub_speculative_rng_pool_tensor,
             self.code_predictor_spec_metadata_device,
             self.code_predictor_spec_metadata_host,
-            self.code_predictor_conditional_runtime.device_packet,
-            self.code_predictor_conditional_runtime.host_packet,
+            *conditional_receipt_tensors,
         ):
             if tensor is not None and tensor.numel() > 0:
                 workspace_tensors[tensor.data_ptr()] = tensor

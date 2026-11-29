@@ -3,15 +3,6 @@
 
 from __future__ import annotations
 
-import torch
-
-
-def speculative_opening_code_output_view(
-    output_codes: torch.Tensor, batch_size: int
-) -> torch.Tensor:
-    """Return the persistent 2D code output slice used by opening-pair copies."""
-    return output_codes[:batch_size]
-
 
 def speculative_sampling_fallback_reason(
     request_ids: tuple[str, ...],

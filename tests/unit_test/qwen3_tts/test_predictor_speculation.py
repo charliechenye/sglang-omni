@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from typing import Literal, Protocol
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalCompletionReceipt,
     ConditionalPendingSpeculativeFrame,
     ConditionalPredictorRuntime,
     PredictorSpeculativeMixin,
@@ -18,7 +19,6 @@ from sglang_omni.models.qwen3_tts.speculative_execution import (
 )
 from sglang_omni.models.qwen3_tts.speculative_runtime import (
     is_fatal_cuda_capture_error,
-    speculative_opening_code_output_view,
     speculative_sampling_fallback_reason,
 )
 from sglang_omni.models.qwen3_tts.speculative_workspace import (
@@ -64,6 +64,15 @@ def make_conditional_talker(
         device_packet
     )
     host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+    receipt = ConditionalCompletionReceipt(
+        device_packet=device_packet,
+        host_packet=host_packet,
+        device_state=conditional_state,
+        device_ledger=conditional_ledger,
+        host_state=host_state,
+        host_ledger=host_ledger,
+        completion_event=completion_event,
+    )
     output_codes = torch.zeros((1, 16), dtype=torch.long)
     output_embeddings = torch.zeros((1, 8))
     workspace = SimpleNamespace(rng_pool=torch.empty((1,)))
@@ -90,13 +99,7 @@ def make_conditional_talker(
                 )
             ),
             controller=SimpleNamespace(launch=launch),
-            device_packet=device_packet,
-            host_packet=host_packet,
-            device_state=conditional_state,
-            device_ledger=conditional_ledger,
-            host_state=host_state,
-            host_ledger=host_ledger,
-            completion_event=completion_event,
+            receipt=receipt,
         ),
         code_predictor_spec_conditional_graph_launch_count=0,
         code_predictor_spec_cuda_errors=0,
@@ -179,6 +182,7 @@ def test_conditional_launch_and_receipt_use_actual_round_ledger(
     assert talker.staged_inputs[0][0] is layer0_codes
     assert talker.staged_inputs[0][1] is talker_hidden
     torch.testing.assert_close(talker.staged_inputs[0][2], semantic_positions)
+    talker.code_predictor_spec_correction_forward_watch = True
 
     resolved_codes, resolved_embeddings = (
         PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
@@ -199,6 +203,7 @@ def test_conditional_launch_and_receipt_use_actual_round_ledger(
     assert talker.code_predictor_spec_acceptance_backend_execution_counts == {
         "compact": 14
     }
+    assert talker.code_predictor_spec_correction_forward_watch is False
     assert completion_event.query_count == 1
     assert completion_event.synchronize_count == int(not event_ready)
     assert pending_frame.resolved is True
@@ -235,6 +240,56 @@ def test_conditional_device_error_is_fatal_without_telemetry() -> None:
     assert talker.code_predictor_spec_cuda_errors == 1
     assert talker.code_predictor_spec_invalid_probability_rows == 1
     assert talker.code_predictor_conditional_runtime.pending_frame is None
+
+
+def test_failed_conditional_wait_retains_in_flight_receipt() -> None:
+    """A failed completion wait must keep the receipt from being reused."""
+    completion_event = FakeCompletionEvent(ready=False)
+
+    def fail_synchronize() -> None:
+        completion_event.synchronize_count += 1
+        raise RuntimeError("completion event wait failed")
+
+    completion_event.synchronize = fail_synchronize
+    talker = make_conditional_talker(
+        torch.tensor([0, 0, 0], dtype=torch.int32),
+        torch.full((14, 9), -1, dtype=torch.long),
+        completion_event,
+    )
+    pending_frame = PredictorSpeculativeMixin.launch_code_predictor_conditional_frame(
+        talker,
+        torch.tensor([[7]], dtype=torch.long),
+        torch.ones((1, 1, 8)),
+        torch.tensor([11], dtype=torch.long),
+    )
+    assert isinstance(pending_frame, ConditionalPendingSpeculativeFrame)
+
+    with pytest.raises(RuntimeError, match="completion event wait failed"):
+        PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+            talker, pending_frame
+        )
+
+    runtime = talker.code_predictor_conditional_runtime
+    assert completion_event.query_count == 1
+    assert completion_event.synchronize_count == 1
+    assert runtime.failed is True
+    assert runtime.pending_frame is pending_frame
+    assert pending_frame.resolved is False
+    assert pending_frame.completion_check_started is True
+    assert pending_frame.receipt is runtime.receipt
+    close_count = 0
+
+    def close_controller() -> None:
+        nonlocal close_count
+        close_count += 1
+
+    runtime.controller.close = close_controller
+    with pytest.raises(RuntimeError, match="unresolved receipt"):
+        PredictorSpeculativeMixin.close_code_predictor_speculative_backend(talker)
+    assert close_count == 0
+    assert talker.code_predictor_conditional_runtime is runtime
+    assert runtime.pending_frame is pending_frame
+    assert completion_event.query_count == 1
 
 
 @pytest.mark.parametrize("backend", ["host", "conditional"])
@@ -323,18 +378,95 @@ def test_unsupported_speculative_dispatch_checks_eligibility_once(
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])
-def test_opening_pair_code_output_view_supports_batched_copies(
+def test_opening_pair_writes_two_dimensional_code_output_storage(
     batch_size: int,
 ) -> None:
+    """Opening writes must match the real output buffer for B=1 and B=2."""
     output_codes = torch.full((batch_size, 16), -1, dtype=torch.long)
     layer0_codes = torch.arange(10, 10 + batch_size, dtype=torch.long).unsqueeze(1)
     layer1_codes = torch.arange(30, 30 + batch_size, dtype=torch.long)
     pending_tokens = torch.full((batch_size,), -1, dtype=torch.long)
+    embedding_buffer = torch.zeros((batch_size, 8), dtype=torch.float32)
 
-    code_outputs = speculative_opening_code_output_view(output_codes, batch_size)
-    code_outputs[:, 0].copy_(layer0_codes[:, 0])
-    code_outputs[:, 1].copy_(layer1_codes)
-    pending_tokens.copy_(code_outputs[:, 1])
+    class FakeLmHead(torch.nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return (
+                torch.zeros((batch_size, hidden_states.shape[1], 32)),
+                None,
+            )
+
+    class FakeTalker:
+        def __init__(self) -> None:
+            self.output_codes = output_codes
+            self.output_embeds = torch.zeros((batch_size, 8), dtype=torch.float32)
+            self.input_embedding = torch.nn.Embedding(64, 8)
+            self.predictor_k_cache = SimpleNamespace(dtype=torch.float32)
+            self.predictor_embedding_buffer = embedding_buffer
+            self.predictor_projected_buffer = None
+            self.predictor_projected_embeddings = None
+            self.code_predictor_spec_audit_observer = None
+            self.code_predictor = SimpleNamespace(
+                project_input=torch.nn.Identity(),
+                lm_head=[FakeLmHead()],
+                model=SimpleNamespace(
+                    codec_embedding=SimpleNamespace(
+                        weight=torch.zeros((16, 32, 8), dtype=torch.float32)
+                    )
+                ),
+            )
+
+        def get_input_embeddings(self) -> torch.nn.Embedding:
+            return self.input_embedding
+
+        def predictor_forward_tokens(
+            self,
+            *,
+            token_embeds: torch.Tensor,
+            batch_size: int,
+            cache_len: int,
+        ) -> torch.Tensor:
+            assert batch_size == output_codes.shape[0]
+            assert cache_len == 0
+            return token_embeds
+
+        def sub_seed_positions(
+            self, semantic_positions: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return semantic_positions, semantic_positions
+
+        def sample_subtalker_embedding(
+            self,
+            logits: torch.Tensor,
+            codec_table: torch.Tensor,
+            summed_embedding: torch.Tensor,
+            output_code: torch.Tensor,
+            projected_table: torch.Tensor | None,
+            target_embedding_buffer: torch.Tensor,
+            projected_buffer: torch.Tensor | None,
+            seed_positions: torch.Tensor,
+        ) -> None:
+            output_code.copy_(layer1_codes)
+            summed_embedding.copy_(
+                layer1_codes.to(torch.float32)
+                .unsqueeze(-1)
+                .expand(-1, summed_embedding.shape[-1])
+            )
+
+    workspace = SimpleNamespace(
+        committed_depths=torch.zeros((batch_size,), dtype=torch.long),
+        logical_kv_lengths=torch.zeros((batch_size,), dtype=torch.long),
+        pending_tokens=pending_tokens,
+        preceding_hidden=torch.zeros((batch_size, 8), dtype=torch.float32),
+        active_rows=torch.zeros((batch_size,), dtype=torch.bool),
+    )
+    PredictorSpeculativeMixin.execute_speculative_opening_pair(
+        FakeTalker(),
+        layer0_codes,
+        torch.zeros((batch_size, 1, 8), dtype=torch.float32),
+        torch.zeros((batch_size,), dtype=torch.long),
+        workspace,
+    )
+    code_outputs = output_codes
 
     assert code_outputs.shape == (batch_size, 16)
     assert code_outputs[:, 0].shape == (batch_size,)
@@ -446,6 +578,85 @@ def test_predictor_graph_capture_state_stages_and_restores_warmup_sampling() -> 
     assert talker.sub_speculative_seed_tensor.tolist() == [0]
 
 
+def test_conditional_child_capture_orders_capture_and_caller_streams(
+    monkeypatch,
+) -> None:
+    import sglang_omni.models.qwen3_tts.speculative_execution as speculative_execution
+
+    operations: list[str] = []
+
+    class FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other: FakeStream) -> None:
+            operations.append(f"{self.name}-waits-{other.name}")
+
+    class FakeGraph:
+        def instantiate(self) -> None:
+            operations.append("instantiate")
+
+        def reset(self) -> None:
+            operations.append("reset")
+
+    caller_stream = FakeStream("caller")
+    capture_stream = FakeStream("capture")
+    graph = FakeGraph()
+
+    @contextmanager
+    def capture_context():
+        operations.append("capture-begin")
+        yield
+        operations.append("capture-end")
+
+    monkeypatch.setattr(
+        speculative_execution.torch.cuda,
+        "CUDAGraph",
+        lambda keep_graph: graph,
+    )
+    monkeypatch.setattr(
+        speculative_execution.torch.cuda,
+        "current_stream",
+        lambda device: caller_stream,
+    )
+    monkeypatch.setattr(
+        speculative_execution.torch.cuda,
+        "device",
+        lambda device: nullcontext(),
+    )
+    monkeypatch.setattr(
+        speculative_execution.torch.cuda,
+        "stream",
+        lambda stream: nullcontext(),
+    )
+    monkeypatch.setattr(
+        speculative_execution.torch.cuda,
+        "graph",
+        lambda captured_graph, *, stream: capture_context(),
+    )
+    monkeypatch.setattr(
+        speculative_execution.current_platform,
+        "graph_capture_attention",
+        nullcontext,
+    )
+    talker = SimpleNamespace(predictor_device=torch.device("cpu"))
+
+    def capture_operation() -> None:
+        operations.append("operation")
+
+    captured_graph, outputs, _ = (
+        PredictorSpeculativeMixin.capture_code_predictor_conditional_child(
+            talker, capture_operation, capture_stream
+        )
+    )
+
+    assert captured_graph is graph
+    assert outputs is None
+    assert operations.index("capture-waits-caller") < operations.index("operation")
+    assert operations.index("operation") < operations.index("instantiate")
+    assert operations.index("instantiate") < operations.index("caller-waits-capture")
+
+
 def test_conditional_startup_capture_uses_talker_width_without_live_request(
     monkeypatch,
 ) -> None:
@@ -496,17 +707,21 @@ def test_conditional_startup_capture_uses_talker_width_without_live_request(
     host_packet = torch.zeros_like(device_packet)
     device_state, device_ledger = conditional_receipt_packet_views(device_packet)
     host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+    receipt = ConditionalCompletionReceipt(
+        device_packet=device_packet,
+        host_packet=host_packet,
+        device_state=device_state,
+        device_ledger=device_ledger,
+        host_state=host_state,
+        host_ledger=host_ledger,
+        completion_event=FakeCompletionEvent(),
+    )
     talker = SimpleNamespace(
         code_predictor_p16_enabled=True,
         code_predictor_p16_backend="conditional",
         code_predictor_spec_effective_width=4,
         code_predictor_conditional_runtime=ConditionalPredictorRuntime(
-            device_packet=device_packet,
-            host_packet=host_packet,
-            device_state=device_state,
-            device_ledger=device_ledger,
-            host_state=host_state,
-            host_ledger=host_ledger,
+            receipt=receipt,
         ),
         code_predictor_spec_workspaces={50: workspace},
         code_predictor_spec_requested_width=4,
@@ -776,10 +991,18 @@ def test_conditional_close_keeps_resources_when_controller_destroy_fails() -> No
 
     runtime = SimpleNamespace(
         failed=True,
-        pending_frame=object(),
+        pending_frame=None,
         controller=Controller(),
         opening_graph=object(),
-        device_packet=torch.zeros((128,), dtype=torch.long),
+        receipt=ConditionalCompletionReceipt(
+            device_packet=torch.zeros((128,), dtype=torch.long),
+            host_packet=torch.zeros((128,), dtype=torch.long),
+            device_state=torch.zeros((3,), dtype=torch.int32),
+            device_ledger=torch.zeros((14, 9), dtype=torch.long),
+            host_state=torch.zeros((3,), dtype=torch.int32),
+            host_ledger=torch.zeros((14, 9), dtype=torch.long),
+            completion_event=FakeCompletionEvent(),
+        ),
     )
     talker = SimpleNamespace(
         code_predictor_conditional_runtime=runtime,
@@ -790,8 +1013,8 @@ def test_conditional_close_keeps_resources_when_controller_destroy_fails() -> No
         PredictorSpeculativeMixin.close_code_predictor_speculative_backend(talker)
 
     assert talker.code_predictor_conditional_runtime is runtime
-    assert talker.code_predictor_conditional_runtime.pending_frame is not None
-    assert talker.code_predictor_conditional_runtime.device_packet is not None
+    assert talker.code_predictor_conditional_runtime.pending_frame is None
+    assert talker.code_predictor_conditional_runtime.receipt is not None
 
 
 def test_unresolved_conditional_frame_blocks_native_predictor_dispatch() -> None:
@@ -831,6 +1054,7 @@ def test_disabled_native_api_skips_speculative_dispatch() -> None:
 
     talker = SimpleNamespace(
         code_predictor_spec_requested_width=0,
+        code_predictor_p16_backend="host",
         code_predictor_p16_enabled=False,
         code_predictor_p16_telemetry=None,
         code_predictor_forward_native=native_forward,
@@ -853,13 +1077,23 @@ def test_native_host_and_conditional_dispatch_can_alternate_safely() -> None:
 
     native_result = (torch.tensor([1]), torch.tensor([10]))
     host_result = (torch.tensor([2]), torch.tensor([20]))
+    device_packet = torch.zeros((128,), dtype=torch.long)
+    host_packet = torch.zeros_like(device_packet)
+    device_state, device_ledger = conditional_receipt_packet_views(device_packet)
+    host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+    receipt = ConditionalCompletionReceipt(
+        device_packet=device_packet,
+        host_packet=host_packet,
+        device_state=device_state,
+        device_ledger=device_ledger,
+        host_state=host_state,
+        host_ledger=host_ledger,
+        completion_event=FakeCompletionEvent(),
+    )
     pending_frame = ConditionalPendingSpeculativeFrame(
         output_codes=torch.zeros((1, 16, 1), dtype=torch.long),
         summed_embeddings=torch.zeros((1, 1, 8)),
-        host_packet=torch.zeros((128,), dtype=torch.long),
-        host_state=torch.zeros((3,), dtype=torch.int32),
-        host_ledger=torch.zeros((14, 9), dtype=torch.long),
-        completion_event=FakeCompletionEvent(),
+        receipt=receipt,
     )
 
     def native_forward(
@@ -927,6 +1161,7 @@ def test_native_host_and_conditional_dispatch_can_alternate_safely() -> None:
     talker.code_predictor_conditional_runtime = SimpleNamespace(
         pending_frame=None,
         failed=False,
+        receipt=receipt,
     )
 
     talker.launch_code_predictor_conditional_frame = launch_conditional
@@ -993,8 +1228,8 @@ def test_conditional_bridge_uses_integer_handles_for_all_entrypoints() -> None:
     assert "std::uintptr_t\ncreate_controller(" in source
     assert "launch_controller(std::uintptr_t controller_address" in source
     assert "destroy_controller(std::uintptr_t controller_address" in source
-    assert "constexpr int kSwitchBodies = kRoundDepths + 1;" in source
-    assert "cudaGraphSetConditional(handle, kSwitchBodies - 1);" in source
+    assert "constexpr int kSwitchBodies = kRoundDepths;" in source
+    assert "cudaGraphSetConditional(handle, kRoundDepths);" in source
 
 
 def test_p16_sampling_eligibility_keeps_native_fallbacks() -> None:

@@ -2154,6 +2154,57 @@ def test_omni_scheduler_flushes_stream_before_terminal_result(monkeypatch) -> No
     assert model_path_ends == [("req-finished", "success")]
 
 
+def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
+    scheduler = object.__new__(OmniScheduler)
+    init_terminal_output_state(scheduler)
+    scheduler.outbox = Queue()
+    scheduler.aborted_request_ids = set()
+    scheduler.first_emit_done = set()
+    scheduler.prefill_start_done = set()
+    scheduler.prefill_end_done = set()
+    model_path_ends: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        omni_scheduler_module,
+        "_emit_model_path_end",
+        lambda rid, *, status: model_path_ends.append((rid, status)),
+    )
+    receipt_error = RuntimeError("conditional receipt failed")
+
+    def fail_terminal_callback(_request_id: str, _succeeded: bool) -> None:
+        raise receipt_error
+
+    scheduler.model_runner = SimpleNamespace(
+        on_request_finished=lambda _request_id, _data: None,
+        on_request_terminal=fail_terminal_callback,
+    )
+    scheduler.result_adapter = lambda _data: {"text": "must not be published"}
+    request_data = SimpleNamespace(
+        prefill_input_embeds=None,
+        decode_input_embeds=None,
+    )
+    req = SimpleNamespace(
+        rid="req-terminal-receipt-error",
+        omni_data=request_data,
+        output_ids=[],
+        beam_group=None,
+        finished=lambda: True,
+        finished_reason=None,
+        _omni_terminal_claimed=False,
+    )
+    request_data.req = req
+    scheduler.prefill_start_done.add(req.rid)
+
+    scheduler.stream_output([req])
+
+    message = scheduler.outbox.get_nowait()
+    assert message.type == "error"
+    assert message.request_id == req.rid
+    assert message.data is receipt_error
+    assert scheduler.outbox.empty()
+    assert req.omni_data is None
+    assert model_path_ends == [(req.rid, "error")]
+
+
 @pytest.mark.parametrize(
     ("num_draft_tokens", "adaptive", "expected_rate"),
     [

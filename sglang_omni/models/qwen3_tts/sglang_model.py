@@ -1477,18 +1477,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if (
-            self.code_predictor_spec_requested_width == 0
-            and not self.code_predictor_p16_enabled
-            and self.code_predictor_p16_telemetry is None
-        ):
-            if layer0_codes.ndim == 1:
-                layer0_codes = layer0_codes.unsqueeze(1)
-            if talker_hidden.ndim == 2:
-                talker_hidden = talker_hidden.unsqueeze(1)
-            return self.code_predictor_forward_native(
-                layer0_codes, talker_hidden, semantic_positions
-            )
         result = self.dispatch_code_predictor(
             layer0_codes, talker_hidden, semantic_positions
         )
@@ -1507,6 +1495,20 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             layer0_codes = layer0_codes.unsqueeze(1)
         if talker_hidden.ndim == 2:
             talker_hidden = talker_hidden.unsqueeze(1)
+        if self.code_predictor_p16_backend == "conditional":
+            conditional_runtime = self.code_predictor_conditional_runtime
+            if conditional_runtime.pending_frame is not None:
+                raise RuntimeError("a conditional Predictor frame is still pending")
+            if conditional_runtime.failed:
+                raise RuntimeError("conditional CodePredictor backend is poisoned")
+        if (
+            self.code_predictor_spec_requested_width == 0
+            and not self.code_predictor_p16_enabled
+            and self.code_predictor_p16_telemetry is None
+        ):
+            return self.code_predictor_forward_native(
+                layer0_codes, talker_hidden, semantic_positions
+            )
         if (
             self.code_predictor_spec_requested_width > 0
             or self.code_predictor_p16_telemetry is not None
@@ -1516,12 +1518,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 layer0_codes.shape[0] * layer0_codes.shape[1]
             )
         if self.code_predictor_spec_requested_width > 0:
-            if self.code_predictor_p16_backend == "conditional":
-                conditional_runtime = self.code_predictor_conditional_runtime
-                if conditional_runtime.pending_frame is not None:
-                    raise RuntimeError("a conditional Predictor frame is still pending")
-                if conditional_runtime.failed:
-                    raise RuntimeError("conditional CodePredictor backend is poisoned")
             try:
                 if self.code_predictor_p16_backend == "conditional":
                     speculative_result = self.launch_code_predictor_conditional_frame(
@@ -1597,14 +1593,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
-        if (
-            self.code_predictor_spec_requested_width == 0
-            and not self.code_predictor_p16_enabled
-            and self.code_predictor_p16_telemetry is None
-        ):
-            return self.code_predictor_forward(
-                layer0_codes, talker_hidden, semantic_positions
-            )
         return self.dispatch_code_predictor(
             layer0_codes, talker_hidden, semantic_positions
         )

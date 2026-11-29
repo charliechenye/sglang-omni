@@ -172,6 +172,22 @@ class Qwen3TTSModelRunner(ModelRunner):
             native_reason=native_reason,
         )
 
+    def attribute_p16_frame_telemetry(
+        self,
+        request_ids: list[str],
+        counters_before: dict[str, int] | None,
+        eligibility_reason: str | None,
+    ) -> None:
+        if counters_before is None:
+            raise RuntimeError("P16 frame telemetry is missing its launch counters")
+        frame_telemetry = self.make_p16_frame_telemetry(
+            counters_before, eligibility_reason
+        )
+        if frame_telemetry is None:
+            raise RuntimeError("P16 frame telemetry could not be attributed")
+        for request_id in request_ids:
+            self.pending_p16_frame_telemetry[request_id] = frame_telemetry
+
     def before_prefill(
         self,
         forward_batch: ForwardBatch | None,
@@ -376,19 +392,15 @@ class Qwen3TTSModelRunner(ModelRunner):
             self.has_pending_code_step = True
             return
         if telemetry is not None:
-            eligibility_reason = (
-                self.model.code_predictor_spec_frame_ineligibility_reason
-            )
-            frame_telemetry = self.make_p16_frame_telemetry(
-                counters_before, eligibility_reason
-            )
             if len(requests) != layer0_codes.shape[0]:
                 raise RuntimeError(
                     "Qwen3-TTS telemetry request rows do not match Predictor rows"
                 )
-            assert frame_telemetry is not None
-            for sched_req in requests:
-                self.pending_p16_frame_telemetry[sched_req.request_id] = frame_telemetry
+            self.attribute_p16_frame_telemetry(
+                [sched_req.request_id for sched_req in requests],
+                counters_before,
+                self.model.code_predictor_spec_frame_ineligibility_reason,
+            )
         self.has_pending_code_step = True
 
     def post_process_outputs(
@@ -426,18 +438,11 @@ class Qwen3TTSModelRunner(ModelRunner):
                 raise RuntimeError(
                     "conditional Predictor frame output owner changed before resolve"
                 )
-            telemetry = self.model.code_predictor_p16_telemetry
-            if telemetry is not None:
-                frame_telemetry = self.make_p16_frame_telemetry(
+            if self.model.code_predictor_p16_telemetry is not None:
+                self.attribute_p16_frame_telemetry(
+                    [pending_frame.owner_request_id],
                     pending_frame.counters_before,
                     pending_frame.eligibility_reason,
-                )
-                if frame_telemetry is None:
-                    raise RuntimeError(
-                        "conditional Predictor telemetry lost its launch counters"
-                    )
-                self.pending_p16_frame_telemetry[pending_frame.owner_request_id] = (
-                    frame_telemetry
                 )
         eos_id = int(self.model.config.codec_eos_token_id)
         # Note: (Jiaxin Deng) per-row clones were a c32 decode-loop hot spot;
