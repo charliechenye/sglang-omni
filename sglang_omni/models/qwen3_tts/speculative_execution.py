@@ -1096,6 +1096,7 @@ class PredictorSpeculativeMixin:
             observer("round", audit_record)
             current_depth += accepted_count + 1
 
+    @torch.no_grad()
     def capture_code_predictor_conditional_graphs(self) -> None:
         """Capture the selected conditional child set before KV pool sizing."""
         if (
