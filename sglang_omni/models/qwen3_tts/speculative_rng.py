@@ -17,10 +17,9 @@ from sglang_omni.models.qwen3_tts.sampling_kernels import (
     triton,
 )
 
+tl = None
 if triton is not None:
     import triton.language as tl
-else:
-    tl = None
 
 SpeculativeDrawPurpose = Literal["proposal", "acceptance", "correction", "bonus"]
 
@@ -43,12 +42,8 @@ def speculative_uniforms(
     """Build graph-safe draws from seed, position, round, purpose, and index."""
     if seeds.ndim != 1 or semantic_positions.shape != seeds.shape:
         raise ValueError("speculative RNG seeds and positions must be aligned rows")
-    else:
-        pass
     if seeds.device != semantic_positions.device:
         raise ValueError("speculative RNG tensors must share one device")
-    else:
-        pass
     if (
         isinstance(round_index, bool)
         or not isinstance(round_index, int)
@@ -56,12 +51,8 @@ def speculative_uniforms(
         or round_index >= num_code_groups
     ):
         raise ValueError("speculative RNG round index is outside the frame")
-    else:
-        pass
     if column_count <= 0 or num_code_groups <= 0:
         raise ValueError("speculative RNG dimensions must be positive")
-    else:
-        pass
     try:
         salt = SPECULATIVE_DRAW_SALTS[purpose]
     except KeyError as exc:
@@ -105,24 +96,18 @@ def speculative_uniforms_frame_pool(
         or output.dtype is not torch.float32
     ):
         raise ValueError("persistent speculative RNG pool has an invalid shape")
-    else:
-        pass
     if output is None:
         output = torch.empty(
             (seeds.shape[0], 4, max_rounds, max_verify_width),
             device=seeds.device,
             dtype=torch.float32,
         )
-    else:
-        pass
     if (
         not output.is_contiguous()
         or not seeds.is_contiguous()
         or not semantic_positions.is_contiguous()
     ):
         raise ValueError("speculative RNG pool inputs must be contiguous")
-    else:
-        pass
     speculative_uniforms_frame_pool_kernel[(seeds.shape[0], max_rounds)](
         seeds,
         semantic_positions,
@@ -194,17 +179,12 @@ if triton is not None:
         tl.store(STATE + 1, round_index + 1, mask=valid_round)
         tl.store(STATE + 2, tl.where(invalid_rows != 0, 7, 3), mask=~valid_round)
 
-else:
-    pass
-
 
 def gather_conditional_round_uniforms(
     rng_pool: torch.Tensor, state: torch.Tensor, uniforms: torch.Tensor
 ) -> None:
     if triton is None or tl is None:
         raise RuntimeError("conditional speculative RNG requires Triton")
-    else:
-        pass
     assert rng_pool.shape == (1, 4, 14, 4)
     assert state.shape == (3,) and uniforms.shape == (1, 4, 4)
     assert rng_pool.is_contiguous() and uniforms.is_contiguous()
@@ -222,8 +202,6 @@ def publish_conditional_round(
 ) -> None:
     if triton is None or tl is None:
         raise RuntimeError("conditional speculative state requires Triton")
-    else:
-        pass
     assert state.shape == (3,)
     assert metadata.shape == (1, 9) and metadata.dtype is torch.long
     assert ledger.shape == (14, 9) and ledger.dtype is torch.long

@@ -111,7 +111,7 @@ cudaGraphNode_t add_conditional(cudaGraph_t graph, cudaGraphNode_t dependency,
   return node;
 }
 
-ConditionalGraphController *
+std::uintptr_t
 create_controller(const std::vector<std::uintptr_t> &child_graph_addresses,
                   std::uintptr_t state_address) {
   if (child_graph_addresses.size() != kRoundDepths + 1) {
@@ -160,7 +160,7 @@ create_controller(const std::vector<std::uintptr_t> &child_graph_addresses,
                continuation_arguments);
     CUDA_CHECK(cudaGraphInstantiateWithFlags(&controller->executable,
                                              controller->graph, 0));
-    return controller;
+    return reinterpret_cast<std::uintptr_t>(controller);
   } catch (...) {
     delete controller;
     throw;

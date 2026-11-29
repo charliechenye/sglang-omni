@@ -12,7 +12,7 @@ import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, TypeAlias, TypedDict
 
 import torch
@@ -80,6 +80,17 @@ _PREDICTOR_SPECULATIVE_GRAPH_MAX_KEYS = 14
 _PREDICTOR_SPECULATIVE_GRAPH_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024
 _SPECULATIVE_WORKSPACE_MAX_TOP_K = _P16_TOP_K
 _PREDICTOR_GRAPH_WARMUP_PASSES = 2
+P16_CAPTURE_SEED = 1
+_CONDITIONAL_RECEIPT_PACKET_WORDS = 128
+
+
+def conditional_receipt_packet_views(
+    packet: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert packet.shape == (_CONDITIONAL_RECEIPT_PACKET_WORDS,)
+    assert packet.dtype is torch.long
+    return packet[:2].view(torch.int32)[:3], packet[2:].view(14, 9)
+
 
 PredictorSpeculativeOpeningGraphKey: TypeAlias = tuple[int, PredictorGraphSignature]
 SpeculativeGraphCaptureOutputs: TypeAlias = tuple[str | None, str, str] | None
@@ -143,6 +154,9 @@ class PredictorSpeculativeStats(TypedDict):
     graph_capture_memory_reserved_baseline_bytes: int
     graph_capture_memory_reserved_current_bytes: int
     graph_capture_memory_reserved_growth_bytes: int
+    graph_capture_memory_device_used_baseline_bytes: int
+    graph_capture_memory_device_used_current_bytes: int
+    graph_capture_memory_device_used_growth_bytes: int
     graph_capture_memory_budget_bytes: int
     graph_capture_memory_budget_exceeded: bool
     graph_capture_time_ms: float
@@ -167,11 +181,29 @@ class ConditionalCompletionEvent(Protocol):
 class ConditionalPendingSpeculativeFrame:
     output_codes: torch.Tensor
     summed_embeddings: torch.Tensor
+    host_packet: torch.Tensor
     host_state: torch.Tensor
     host_ledger: torch.Tensor
     completion_event: ConditionalCompletionEvent
     completion_recorded: bool = False
     resolved: bool = False
+
+
+@dataclass(slots=True)
+class ConditionalPredictorRuntime:
+    opening_graph: PredictorSpeculativeOpeningGraph | None = None
+    controller: ConditionalGraphController | None = None
+    device_packet: torch.Tensor | None = None
+    host_packet: torch.Tensor | None = None
+    device_state: torch.Tensor | None = None
+    device_ledger: torch.Tensor | None = None
+    host_state: torch.Tensor | None = None
+    host_ledger: torch.Tensor | None = None
+    completion_event: torch.cuda.Event | None = None
+    pending_frame: ConditionalPendingSpeculativeFrame | None = None
+    failed: bool = False
+    opening_audit: dict[str, torch.Tensor | int] | None = None
+    round_audits: dict[int, dict[str, torch.Tensor | int]] = field(default_factory=dict)
 
 
 class PredictorSpeculativeOpeningGraph:
@@ -213,16 +245,12 @@ class PredictorSpeculativeOpeningGraph:
             or semantic_positions.shape != (self.batch_size,)
         ):
             raise ValueError("opening-pair graph inputs do not match its key")
-        else:
-            pass
         if (
             layer0_codes.device != self.device
             or talker_hidden.device != self.device
             or semantic_positions.device != self.device
         ):
             raise ValueError("opening-pair graph inputs must share its device")
-        else:
-            pass
         with self.device_module.device(self.device):
             self.layer0_codes.copy_(layer0_codes)
             self.talker_hidden.copy_(talker_hidden)
@@ -238,8 +266,6 @@ class PredictorSpeculativeOpeningGraph:
         with self.device_module.device(self.device):
             if self.graph is None:
                 raise RuntimeError("opening-pair graph has not been captured")
-            else:
-                pass
             self.graph.replay()
 
 
@@ -281,26 +307,21 @@ class PredictorSpeculativeMixin:
             return "fused-predictor-unavailable"
         elif not grouped_lm_head_warp_accumulate_available():
             return "draft-head-kernel-unavailable"
-        else:
-            pass
+        return self.code_predictor_p16_head_layout_fallback_reason
 
+    def validate_code_predictor_p16_head_layout(self) -> str | None:
         vocab_size = int(self.config.code_predictor_config.vocab_size)
+        hidden_size = int(self.code_predictor.model.norm.weight.shape[0])
         if not all(
             isinstance(lm_head.quant_method, UnquantizedLinearMethod)
             and lm_head.bias is None
             and lm_head.weight.device == self.predictor_device
             and lm_head.weight.dtype is torch.bfloat16
             and lm_head.weight.is_contiguous()
-            and tuple(lm_head.weight.shape)
-            == (
-                vocab_size,
-                int(self.code_predictor.model.norm.weight.shape[0]),
-            )
+            and tuple(lm_head.weight.shape) == (vocab_size, hidden_size)
             for lm_head in self.code_predictor.lm_head
         ):
             return "unsupported-draft-head-layout"
-        else:
-            pass
         return None
 
     def ensure_code_predictor_p16_fused_capacity(self) -> None:
@@ -308,19 +329,13 @@ class PredictorSpeculativeMixin:
         fused_layers = self.predictor_fused_layers
         if fused_layers is None:
             raise RuntimeError("P16 fused Predictor layers are unavailable")
-        else:
-            pass
         required_rows = p16_fused_predictor_scratch_rows(fused_layers.max_rows)
         if required_rows == fused_layers.max_rows:
             return
-        else:
-            pass
         if self.predictor_graphs or self.predictor_graph_capture_count:
             raise RuntimeError(
                 "P16 cannot resize fused Predictor scratch after graph capture"
             )
-        else:
-            pass
         self.predictor_fused_layers = FusedPredictorLayers(
             fused_layers.shape,
             required_rows,
@@ -334,8 +349,6 @@ class PredictorSpeculativeMixin:
         if graph_pool is None:
             graph_pool = self.predictor_device_module.graph_pool_handle()
             self.code_predictor_spec_graph_pool = graph_pool
-        else:
-            pass
         return graph_pool
 
     def prepare_code_predictor_speculative_workspace(self) -> None:
@@ -345,8 +358,6 @@ class PredictorSpeculativeMixin:
             or self.code_predictor_spec_effective_width <= 0
         ):
             return
-        else:
-            pass
         sampling_fallback = speculative_sampling_fallback_reason(
             self.sub_request_ids,
             self.sub_sample_rows,
@@ -358,8 +369,6 @@ class PredictorSpeculativeMixin:
             and self.sub_sampled_max_top_k <= _SPECULATIVE_WORKSPACE_MAX_TOP_K
         ):
             self.ensure_code_predictor_speculative_workspace()
-        else:
-            pass
 
     def code_predictor_p16_frame_ineligibility_reason(
         self,
@@ -380,13 +389,9 @@ class PredictorSpeculativeMixin:
             return "unsupported_sampling"
         elif self.sub_has_argmax_rows or not self.sub_has_sampled_rows:
             return "unsupported_sampling"
-        else:
-            pass
         runtime_reason = self.code_predictor_p16_runtime_fallback_reason()
         if runtime_reason is not None:
             return runtime_reason
-        else:
-            pass
         sampling_reason = speculative_sampling_fallback_reason(
             self.sub_request_ids,
             self.sub_sample_rows,
@@ -394,8 +399,6 @@ class PredictorSpeculativeMixin:
         )
         if sampling_reason is not None:
             return "unsupported_sampling"
-        else:
-            pass
         if (
             self.sub_sampled_max_top_k != _P16_TOP_K
             or fused_raw_logit_block_k(self.sub_sampled_max_top_k) is None
@@ -403,8 +406,6 @@ class PredictorSpeculativeMixin:
             return "unsupported_sampling"
         elif self.predictor_graph_signature(batch_size, semantic_positions) is None:
             return "unsupported_graph_signature"
-        else:
-            pass
         if self.code_predictor_p16_enabled:
             workspace = self.code_predictor_spec_workspaces.get(
                 _SPECULATIVE_WORKSPACE_MAX_TOP_K
@@ -432,11 +433,15 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "P16 eligible frame is missing configured speculative resources"
                 )
-            else:
-                pass
-        else:
-            pass
         return None
+
+    def code_predictor_p16_single_position(
+        self, semantic_positions: torch.Tensor | None
+    ) -> torch.Tensor:
+        assert semantic_positions is not None
+        return semantic_positions.to(
+            device=self.predictor_device, dtype=torch.long
+        ).reshape(1)
 
     def code_predictor_p16_target_logits(
         self, hidden_states: torch.Tensor, head_index: int
@@ -444,8 +449,6 @@ class PredictorSpeculativeMixin:
         """Apply the native target head to the native incremental input shape."""
         if hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
             raise ValueError("P16 target projection expects one native query row")
-        else:
-            pass
         logits, _ = self.code_predictor.lm_head[head_index](hidden_states)
         return logits
 
@@ -454,7 +457,7 @@ class PredictorSpeculativeMixin:
     ) -> None:
         if observer is self.code_predictor_spec_audit_observer:
             return
-        elif self.code_predictor_spec_conditional_controller is not None:
+        elif self.code_predictor_conditional_runtime.controller is not None:
             raise RuntimeError(
                 "the speculative audit observer cannot change after conditional capture"
             )
@@ -466,8 +469,6 @@ class PredictorSpeculativeMixin:
             ):
                 self.code_predictor_spec_audit_hidden_states = None
                 self.code_predictor_spec_audit_opening_logits = None
-            else:
-                pass
         elif self.code_predictor_spec_effective_width < 1:
             raise RuntimeError(
                 "speculative graph audit requires an enabled full-round graph"
@@ -537,12 +538,8 @@ class PredictorSpeculativeMixin:
         """Reserve one bounded workspace before SGLang sizes its KV pool."""
         if self.code_predictor_spec_requested_width <= 0:
             return
-        else:
-            pass
         if self.code_predictor_spec_workspaces:
             return
-        else:
-            pass
         if (
             self.sub_speculative_seed_tensor is None
             or self.code_predictor_spec_metadata_device is None
@@ -550,14 +547,10 @@ class PredictorSpeculativeMixin:
             or self.predictor_fused_layers is None
         ):
             raise RuntimeError("speculative workspace buffers were not configured")
-        else:
-            pass
 
         candidate_width = fused_raw_logit_block_k(_SPECULATIVE_WORKSPACE_MAX_TOP_K)
         if candidate_width is None:
             raise RuntimeError("bounded speculative workspace Top-K is unavailable")
-        else:
-            pass
         workspace = PredictorSpeculativeWorkspace(
             max_batch_size=1,
             max_verify_width=_P16_VERIFY_WIDTH,
@@ -586,18 +579,9 @@ class PredictorSpeculativeMixin:
         """Return the startup-reserved workspace for supported request signatures."""
         if self.code_predictor_spec_requested_width <= 0:
             raise RuntimeError("speculative workspace is disabled at width zero")
-        else:
-            pass
-        candidate_width = fused_raw_logit_block_k(self.sub_sampled_max_top_k)
-        if (
-            candidate_width is None
-            or self.sub_sampled_max_top_k > _SPECULATIVE_WORKSPACE_MAX_TOP_K
-        ):
-            raise RuntimeError(
-                "request Top-K exceeds the reserved speculative workspace"
-            )
-        else:
-            pass
+        candidate_width = fused_raw_logit_block_k(_SPECULATIVE_WORKSPACE_MAX_TOP_K)
+        if candidate_width is None:
+            raise RuntimeError("reserved speculative workspace Top-K is unavailable")
         workspace = self.code_predictor_spec_workspaces.get(
             _SPECULATIVE_WORKSPACE_MAX_TOP_K
         )
@@ -613,8 +597,6 @@ class PredictorSpeculativeMixin:
             raise RuntimeError(
                 "reserved speculative workspace has insufficient capacity"
             )
-        else:
-            pass
         self.code_predictor_spec_active_workspace = workspace
         return workspace
 
@@ -669,17 +651,15 @@ class PredictorSpeculativeMixin:
         backend = current_platform.get_device_graph_backend(device)
         if backend is None:
             raise RuntimeError("the selected device has no CUDA graph backend")
-        else:
-            pass
         if self.predictor_capture_stream is None:
             self.predictor_capture_stream = module.Stream(device=device)
-        else:
-            pass
         capture_stream = self.predictor_capture_stream
         current_stream = module.current_stream(device)
         capture_stream.wait_stream(current_stream)
         memory_allocated_before = torch.cuda.memory_allocated(device)
         memory_reserved_before = torch.cuda.memory_reserved(device)
+        memory_free_before, memory_total = torch.cuda.mem_get_info(device)
+        memory_device_used_before = memory_total - memory_free_before
         if self.code_predictor_spec_graph_memory_allocated_baseline_bytes is None:
             self.code_predictor_spec_graph_memory_allocated_baseline_bytes = (
                 memory_allocated_before
@@ -687,8 +667,9 @@ class PredictorSpeculativeMixin:
             self.code_predictor_spec_graph_memory_reserved_baseline_bytes = (
                 memory_reserved_before
             )
-        else:
-            pass
+            self.code_predictor_spec_graph_memory_device_used_baseline_bytes = (
+                memory_device_used_before
+            )
         capture_started = time.perf_counter()
         captured: ReplayableGraph | None = None
         capture_outputs: SpeculativeGraphCaptureOutputs = None
@@ -716,29 +697,29 @@ class PredictorSpeculativeMixin:
                     captured.reset()
                 except Exception:
                     pass
-            else:
-                pass
             raise
         finally:
             current_stream.wait_stream(capture_stream)
             if gc_was_enabled:
                 gc.enable()
-            else:
-                pass
         if captured is None:
             raise RuntimeError("device graph capture returned no replayable graph")
-        else:
-            pass
         elapsed_ms = (time.perf_counter() - capture_started) * 1000.0
         memory_allocated_after = torch.cuda.memory_allocated(device)
         memory_reserved_after = torch.cuda.memory_reserved(device)
+        memory_free_after, memory_total_after = torch.cuda.mem_get_info(device)
+        memory_device_used_after = memory_total_after - memory_free_after
         allocated_delta = max(memory_allocated_after - memory_allocated_before, 0)
         reserved_delta = max(memory_reserved_after - memory_reserved_before, 0)
+        device_used_delta = max(memory_device_used_after - memory_device_used_before, 0)
         self.code_predictor_spec_graph_memory_allocated_current_bytes = (
             memory_allocated_after
         )
         self.code_predictor_spec_graph_memory_reserved_current_bytes = (
             memory_reserved_after
+        )
+        self.code_predictor_spec_graph_memory_device_used_current_bytes = (
+            memory_device_used_after
         )
         allocated_baseline = (
             self.code_predictor_spec_graph_memory_allocated_baseline_bytes
@@ -746,9 +727,17 @@ class PredictorSpeculativeMixin:
         reserved_baseline = (
             self.code_predictor_spec_graph_memory_reserved_baseline_bytes
         )
-        assert allocated_baseline is not None and reserved_baseline is not None
+        device_used_baseline = (
+            self.code_predictor_spec_graph_memory_device_used_baseline_bytes
+        )
+        assert (
+            allocated_baseline is not None
+            and reserved_baseline is not None
+            and device_used_baseline is not None
+        )
         allocated_growth = max(memory_allocated_after - allocated_baseline, 0)
         reserved_growth = max(memory_reserved_after - reserved_baseline, 0)
+        device_used_growth = max(memory_device_used_after - device_used_baseline, 0)
         self.code_predictor_spec_graph_memory_allocated_growth_bytes = max(
             self.code_predictor_spec_graph_memory_allocated_growth_bytes,
             allocated_growth,
@@ -757,6 +746,10 @@ class PredictorSpeculativeMixin:
             self.code_predictor_spec_graph_memory_reserved_growth_bytes,
             reserved_growth,
         )
+        self.code_predictor_spec_graph_memory_device_used_growth_bytes = max(
+            self.code_predictor_spec_graph_memory_device_used_growth_bytes,
+            device_used_growth,
+        )
         if reserved_growth > _PREDICTOR_SPECULATIVE_GRAPH_MEMORY_BUDGET_BYTES:
             self.code_predictor_spec_graph_memory_budget_exceeded = True
             captured.reset()
@@ -764,9 +757,13 @@ class PredictorSpeculativeMixin:
                 "P16 speculative graph memory exceeded its 512 MiB reserved-memory budget "
                 f"({reserved_growth} bytes)"
             )
-        else:
-            pass
-        return captured, capture_outputs, elapsed_ms, allocated_delta, reserved_delta
+        return (
+            captured,
+            capture_outputs,
+            elapsed_ms,
+            max(allocated_delta, reserved_delta, device_used_delta),
+            reserved_delta,
+        )
 
     def try_replay_full_round_graph(
         self,
@@ -782,13 +779,19 @@ class PredictorSpeculativeMixin:
         )
         if signature is None:
             raise RuntimeError("P16 full-round graph signature changed after opening")
-        else:
-            pass
+        proposal_probability_backend: Literal["split_top_k"] | None = (
+            None if verify_width == 1 else "split_top_k"
+        )
+        target_probability_backend: Literal["split_top_k"] = "split_top_k"
+        expected_acceptance_backend: Literal["compact"] = "compact"
         key = (
             batch_size,
             round_depth,
             verify_width,
             signature,
+            proposal_probability_backend,
+            target_probability_backend,
+            expected_acceptance_backend,
         )
         graph = self.code_predictor_spec_round_graphs.get(key)
         if graph is not None:
@@ -799,12 +802,8 @@ class PredictorSpeculativeMixin:
                 graph.target_probability_backend,
                 "compact",
             )
-        else:
-            pass
         if key in self.code_predictor_spec_round_graph_disabled:
             raise RuntimeError(f"P16 full-round graph is disabled for key={key}")
-        else:
-            pass
         if graph is None:
             if (
                 len(self.code_predictor_spec_round_graphs)
@@ -815,14 +814,10 @@ class PredictorSpeculativeMixin:
             ):
                 self.code_predictor_spec_round_graph_disabled.add(key)
                 raise RuntimeError("P16 full-round graph cache capacity is exhausted")
-            else:
-                pass
             try:
                 with self.preserve_speculative_capture_state(workspace, batch_size):
                     for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
                         run_once()
-                    else:
-                        pass
                 with self.preserve_speculative_capture_state(workspace, batch_size):
                     graph_pool = self.code_predictor_p16_graph_pool()
                     captured_graph, captured_outputs, elapsed_ms, memory_delta, _ = (
@@ -835,8 +830,6 @@ class PredictorSpeculativeMixin:
                 self.code_predictor_spec_full_round_graph_capture_failure_count += 1
                 if is_fatal_cuda_capture_error(error):
                     raise
-                else:
-                    pass
                 logger.warning(
                     f"Disabling CodePredictor full-round graph for key={key}",
                     exc_info=True,
@@ -844,25 +837,25 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     f"P16 full-round graph capture failed for key={key}"
                 ) from error
-            else:
-                pass
             if not isinstance(captured_outputs, tuple) or len(captured_outputs) != 3:
                 captured_graph.reset()
                 self.code_predictor_spec_round_graph_disabled.add(key)
                 self.code_predictor_spec_full_round_graph_capture_failure_count += 1
                 raise RuntimeError("P16 full-round graph capture metadata is invalid")
-            else:
-                pass
-            proposal_backend, target_backend, acceptance_backend = captured_outputs
-            if acceptance_backend != "compact":
+            proposal_backend, target_backend, captured_acceptance_backend = (
+                captured_outputs
+            )
+            if captured_outputs != (
+                proposal_probability_backend,
+                target_probability_backend,
+                expected_acceptance_backend,
+            ):
                 captured_graph.reset()
                 self.code_predictor_spec_round_graph_disabled.add(key)
                 self.code_predictor_spec_full_round_graph_capture_failure_count += 1
                 raise RuntimeError(
-                    "full-round graph capture did not use compact acceptance"
+                    "full-round graph capture selected unexpected kernel backends"
                 )
-            else:
-                pass
             graph = PredictorSpeculativeRoundGraph(
                 captured_graph,
                 proposal_probability_backend=proposal_backend,
@@ -873,8 +866,6 @@ class PredictorSpeculativeMixin:
             self.code_predictor_spec_full_round_graph_capture_time_ms += elapsed_ms
             self.code_predictor_spec_graph_capture_time_ms += elapsed_ms
             self.code_predictor_spec_graph_memory_delta_bytes += memory_delta
-        else:
-            pass
         graph.replay()
         self.code_predictor_spec_full_round_graph_replay_count += 1
         return (
@@ -919,11 +910,7 @@ class PredictorSpeculativeMixin:
             audit_opening_logits = self.code_predictor_spec_audit_opening_logits
             if audit_opening_logits is None:
                 raise RuntimeError("speculative opening audit logits are missing")
-            else:
-                pass
             audit_opening_logits[:batch_size].copy_(code1_logits[:, -1, :])
-        else:
-            pass
         sub_positions = self.sub_seed_positions(semantic_positions)[0]
         codec_tables = self.code_predictor.model.codec_embedding.weight
         projected_tables = self.predictor_projected_embeddings
@@ -956,8 +943,6 @@ class PredictorSpeculativeMixin:
         signature = self.predictor_graph_signature(batch_size, semantic_positions)
         if signature is None:
             return None
-        else:
-            pass
         return (
             batch_size,
             signature,
@@ -977,8 +962,6 @@ class PredictorSpeculativeMixin:
             return False
         elif key in self.code_predictor_spec_opening_graph_disabled:
             return False
-        else:
-            pass
         graph = self.code_predictor_spec_opening_graphs.get(key)
         if graph is None:
             if (
@@ -988,8 +971,6 @@ class PredictorSpeculativeMixin:
             ):
                 self.code_predictor_spec_opening_graph_disabled.add(key)
                 return False
-            else:
-                pass
             graph = PredictorSpeculativeOpeningGraph(
                 batch_size,
                 device=self.predictor_device,
@@ -1012,8 +993,6 @@ class PredictorSpeculativeMixin:
                     graph.semantic_positions.copy_(semantic_positions)
                     for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
                         run_once()
-                    else:
-                        pass
                     graph_pool = self.code_predictor_p16_graph_pool()
                     captured_graph, _, elapsed_ms, memory_delta, _ = (
                         self.capture_code_predictor_spec_graph(
@@ -1025,23 +1004,17 @@ class PredictorSpeculativeMixin:
                 self.code_predictor_spec_opening_graph_capture_failure_count += 1
                 if is_fatal_cuda_capture_error(error):
                     raise
-                else:
-                    pass
                 logger.warning(
                     f"Disabling CodePredictor opening-pair graph for key={key}",
                     exc_info=True,
                 )
                 return False
-            else:
-                pass
             graph.graph = captured_graph
             self.code_predictor_spec_opening_graphs[key] = graph
             self.code_predictor_spec_opening_graph_capture_count += 1
             self.code_predictor_spec_opening_graph_capture_time_ms += elapsed_ms
             self.code_predictor_spec_graph_capture_time_ms += elapsed_ms
             self.code_predictor_spec_graph_memory_delta_bytes += memory_delta
-        else:
-            pass
         graph.replay(layer0_codes, talker_hidden, semantic_positions)
         self.code_predictor_spec_opening_graph_replay_count += 1
         return True
@@ -1052,6 +1025,8 @@ class PredictorSpeculativeMixin:
         capture_stream: torch.cuda.Stream,
     ) -> tuple[torch.cuda.CUDAGraph, SpeculativeGraphCaptureOutputs, float]:
         graph = torch.cuda.CUDAGraph(keep_graph=True)
+        current_stream = torch.cuda.current_stream(self.predictor_device)
+        capture_stream.wait_stream(current_stream)
         capture_started = time.perf_counter()
         gc_was_enabled = gc.isenabled()
         gc.disable()
@@ -1068,10 +1043,9 @@ class PredictorSpeculativeMixin:
             graph.reset()
             raise
         finally:
+            current_stream.wait_stream(capture_stream)
             if gc_was_enabled:
                 gc.enable()
-            else:
-                pass
         elapsed_ms = (time.perf_counter() - capture_started) * 1000.0
         return graph, capture_outputs, elapsed_ms
 
@@ -1083,30 +1057,24 @@ class PredictorSpeculativeMixin:
     ) -> None:
         if self.code_predictor_spec_audit_observer is None:
             return
-        else:
-            pass
         snapshot = {
             name: value.detach().clone() if isinstance(value, torch.Tensor) else value
             for name, value in tensors.items()
         }
         if event == "opening":
-            self.code_predictor_spec_conditional_opening_audit = snapshot
-        elif round_depth is not None:
-            self.code_predictor_spec_conditional_round_audits[round_depth] = snapshot
+            self.code_predictor_conditional_runtime.opening_audit = snapshot
         else:
-            raise RuntimeError("conditional round audit snapshot has no depth")
+            if round_depth is None:
+                raise RuntimeError("conditional round audit snapshot has no depth")
+            self.code_predictor_conditional_runtime.round_audits[round_depth] = snapshot
 
     def publish_conditional_audit_snapshots(self, ledger_rows: list[list[int]]) -> None:
         observer = self.code_predictor_spec_audit_observer
         if observer is None:
             return
-        else:
-            pass
-        opening_snapshot = self.code_predictor_spec_conditional_opening_audit
+        opening_snapshot = self.code_predictor_conditional_runtime.opening_audit
         if opening_snapshot is None:
             raise RuntimeError("conditional opening audit snapshot is missing")
-        else:
-            pass
         observer("opening", opening_snapshot)
         current_depth = 1
         for ledger_row in ledger_rows:
@@ -1114,17 +1082,13 @@ class PredictorSpeculativeMixin:
             committed_count = ledger_row[3]
             if ledger_row == [-1] * 9:
                 break
-            else:
-                pass
-            round_snapshot = self.code_predictor_spec_conditional_round_audits.get(
+            round_snapshot = self.code_predictor_conditional_runtime.round_audits.get(
                 current_depth
             )
             if round_snapshot is None:
                 raise RuntimeError(
                     f"conditional round audit snapshot is missing at depth {current_depth}"
                 )
-            else:
-                pass
             valid_kv_length = current_depth + 1 + committed_count
             key_cache = round_snapshot["key_cache"]
             value_cache = round_snapshot["value_cache"]
@@ -1132,16 +1096,12 @@ class PredictorSpeculativeMixin:
                 value_cache, torch.Tensor
             ):
                 raise RuntimeError("conditional audit KV snapshots are malformed")
-            else:
-                pass
             audit_record = dict(round_snapshot)
             audit_record["valid_kv_length"] = valid_kv_length
             audit_record["key_cache"] = key_cache[:, :, :valid_kv_length]
             audit_record["value_cache"] = value_cache[:, :, :valid_kv_length]
             observer("round", audit_record)
             current_depth += accepted_count + 1
-        else:
-            pass
 
     def capture_code_predictor_conditional_graphs(self) -> None:
         """Capture the selected conditional child set before KV pool sizing."""
@@ -1151,33 +1111,35 @@ class PredictorSpeculativeMixin:
             or self.code_predictor_spec_effective_width != _P16_VERIFY_WIDTH
         ):
             raise RuntimeError("conditional CodePredictor resources are not enabled")
-        elif self.code_predictor_spec_conditional_controller is not None:
+        if self.code_predictor_conditional_runtime.controller is not None:
             raise RuntimeError("conditional CodePredictor graphs are already captured")
-        else:
-            pass
         workspace = self.ensure_code_predictor_speculative_workspace()
-        conditional_state = self.code_predictor_spec_conditional_state
-        conditional_ledger = self.code_predictor_spec_conditional_ledger
+        conditional_state = self.code_predictor_conditional_runtime.device_state
+        conditional_ledger = self.code_predictor_conditional_runtime.device_ledger
         if conditional_state is None or conditional_ledger is None:
             raise RuntimeError("conditional CodePredictor receipt storage is missing")
-        else:
-            pass
         self.code_predictor_spec_graph_memory_allocated_baseline_bytes = (
             torch.cuda.memory_allocated(self.predictor_device)
         )
         self.code_predictor_spec_graph_memory_reserved_baseline_bytes = (
             torch.cuda.memory_reserved(self.predictor_device)
         )
+        memory_free_before, memory_total = torch.cuda.mem_get_info(
+            self.predictor_device
+        )
+        self.code_predictor_spec_graph_memory_device_used_baseline_bytes = (
+            memory_total - memory_free_before
+        )
         opening_graph = PredictorSpeculativeOpeningGraph(
             1,
             device=self.predictor_device,
-            hidden_size=int(self.predictor_fused_layers.shape.hidden_size),
+            hidden_size=int(self.output_embeds.shape[-1]),
             hidden_dtype=self.predictor_k_cache.dtype,
         )
         opening_graph.layer0_codes.zero_()
         opening_graph.talker_hidden.zero_()
         opening_graph.semantic_positions.zero_()
-        self.code_predictor_spec_conditional_opening = opening_graph
+        self.code_predictor_conditional_runtime.opening_graph = opening_graph
         capture_stream = torch.cuda.Stream(device=self.predictor_device)
         current_stream = torch.cuda.current_stream(self.predictor_device)
         capture_stream.wait_stream(current_stream)
@@ -1185,13 +1147,9 @@ class PredictorSpeculativeMixin:
         round_uniforms = workspace.uniforms
         if rng_pool is None or round_uniforms is None:
             raise RuntimeError("conditional CodePredictor RNG storage is missing")
-        else:
-            pass
         candidate_count = fused_raw_logit_block_k(_P16_TOP_K)
         if candidate_count is None:
             raise RuntimeError("conditional Top-K candidate width is unavailable")
-        else:
-            pass
 
         def opening_operation() -> None:
             conditional_state.zero_()
@@ -1217,8 +1175,6 @@ class PredictorSpeculativeMixin:
                 audit_opening_logits = self.code_predictor_spec_audit_opening_logits
                 if audit_opening_logits is None:
                     raise RuntimeError("speculative opening audit logits are missing")
-                else:
-                    pass
                 self.store_conditional_audit_snapshot(
                     "opening",
                     None,
@@ -1231,22 +1187,18 @@ class PredictorSpeculativeMixin:
                         "opening_sampling_positions": self.sub_seed_positions(
                             workspace.semantic_positions[:1]
                         )[0],
-                        "output_codes": self.output_codes[:1, :, 0],
+                        "output_codes": self.output_codes[:1],
                         "pending_tokens": workspace.pending_tokens[:1],
                         "preceding_hidden": workspace.preceding_hidden[:1],
                         "key_cache": self.predictor_k_cache[:, :1, :2],
                         "value_cache": self.predictor_v_cache[:, :1, :2],
                     },
                 )
-            else:
-                pass
             return None
 
         with self.preserve_speculative_capture_state(workspace, 1):
             for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
                 opening_operation()
-            else:
-                pass
         with self.preserve_speculative_capture_state(workspace, 1):
             capture_stream.wait_stream(torch.cuda.current_stream(self.predictor_device))
             opening_cuda_graph, opening_outputs, opening_elapsed_ms = (
@@ -1256,14 +1208,9 @@ class PredictorSpeculativeMixin:
             )
         if opening_outputs is not None:
             raise RuntimeError("conditional opening graph returned round metadata")
-        else:
-            pass
         opening_graph.graph = opening_cuda_graph
         conditional_graphs: list[torch.cuda.CUDAGraph] = [opening_cuda_graph]
-        round_graphs: list[torch.cuda.CUDAGraph] = []
         total_capture_ms = opening_elapsed_ms
-        capture_allocated_before = torch.cuda.memory_allocated(self.predictor_device)
-        capture_reserved_before = torch.cuda.memory_reserved(self.predictor_device)
         for round_depth in range(1, int(self.config.num_code_groups) - 1):
             verify_width = min(_P16_VERIFY_WIDTH, 15 - round_depth)
             round_operation = self.prepare_speculative_round_operation(
@@ -1304,8 +1251,6 @@ class PredictorSpeculativeMixin:
                         workspace,
                         audit_pending_tokens,
                     )
-                else:
-                    pass
                 return backends
 
             def prepare_round_capture_state(round_depth: int = round_depth) -> None:
@@ -1330,8 +1275,6 @@ class PredictorSpeculativeMixin:
                     for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
                         prepare_round_capture_state()
                         round_graph_operation()
-                    else:
-                        pass
                     prepare_round_capture_state()
                 capture_stream.synchronize()
                 captured_round_graph, capture_outputs, capture_elapsed_ms = (
@@ -1349,40 +1292,46 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     f"conditional round at depth {round_depth} selected an unexpected backend"
                 )
-            else:
-                pass
-            round_graphs.append(captured_round_graph)
             conditional_graphs.append(captured_round_graph)
             total_capture_ms += capture_elapsed_ms
-        else:
-            pass
-        capture_allocated_after = torch.cuda.memory_allocated(self.predictor_device)
-        capture_reserved_after = torch.cuda.memory_reserved(self.predictor_device)
-        allocated_growth = max(
-            capture_allocated_after
-            - self.code_predictor_spec_graph_memory_allocated_baseline_bytes,
-            0,
-        )
-        reserved_growth = max(
-            capture_reserved_after
-            - self.code_predictor_spec_graph_memory_reserved_baseline_bytes,
-            0,
-        )
-        if reserved_growth > _PREDICTOR_SPECULATIVE_GRAPH_MEMORY_BUDGET_BYTES:
-            self.code_predictor_spec_graph_memory_budget_exceeded = True
-            raise RuntimeError(
-                "conditional CodePredictor graph set exceeded its 512 MiB memory budget"
-            )
-        else:
-            pass
         with torch.cuda.device(self.predictor_device):
             conditional_extension = load_conditional_graph_extension()
             controller = ConditionalGraphController(
                 conditional_extension, conditional_graphs, conditional_state
             )
-        self.code_predictor_spec_conditional_round_graphs = round_graphs
-        self.code_predictor_spec_conditional_controller = controller
-        self.code_predictor_spec_full_round_graph_capture_count += len(round_graphs)
+        capture_allocated_after = torch.cuda.memory_allocated(self.predictor_device)
+        capture_reserved_after = torch.cuda.memory_reserved(self.predictor_device)
+        memory_free_after, memory_total_after = torch.cuda.mem_get_info(
+            self.predictor_device
+        )
+        capture_device_used_after = memory_total_after - memory_free_after
+        allocated_baseline = (
+            self.code_predictor_spec_graph_memory_allocated_baseline_bytes
+        )
+        reserved_baseline = (
+            self.code_predictor_spec_graph_memory_reserved_baseline_bytes
+        )
+        device_used_baseline = (
+            self.code_predictor_spec_graph_memory_device_used_baseline_bytes
+        )
+        assert (
+            allocated_baseline is not None
+            and reserved_baseline is not None
+            and device_used_baseline is not None
+        )
+        allocated_growth = max(capture_allocated_after - allocated_baseline, 0)
+        reserved_growth = max(capture_reserved_after - reserved_baseline, 0)
+        device_used_growth = max(capture_device_used_after - device_used_baseline, 0)
+        if reserved_growth > _PREDICTOR_SPECULATIVE_GRAPH_MEMORY_BUDGET_BYTES:
+            self.code_predictor_spec_graph_memory_budget_exceeded = True
+            controller.close()
+            raise RuntimeError(
+                "conditional CodePredictor graph set exceeded its 512 MiB memory budget"
+            )
+        self.code_predictor_conditional_runtime.controller = controller
+        self.code_predictor_spec_full_round_graph_capture_count += (
+            len(conditional_graphs) - 1
+        )
         self.code_predictor_spec_opening_graph_capture_count += 1
         self.code_predictor_spec_full_round_graph_capture_time_ms += (
             total_capture_ms - opening_elapsed_ms
@@ -1390,8 +1339,9 @@ class PredictorSpeculativeMixin:
         self.code_predictor_spec_opening_graph_capture_time_ms += opening_elapsed_ms
         self.code_predictor_spec_graph_capture_time_ms += total_capture_ms
         self.code_predictor_spec_graph_memory_delta_bytes += max(
-            capture_allocated_after - capture_allocated_before,
-            capture_reserved_after - capture_reserved_before,
+            allocated_growth,
+            reserved_growth,
+            device_used_growth,
         )
         self.code_predictor_spec_graph_memory_allocated_current_bytes = (
             capture_allocated_after
@@ -1399,8 +1349,14 @@ class PredictorSpeculativeMixin:
         self.code_predictor_spec_graph_memory_reserved_current_bytes = (
             capture_reserved_after
         )
+        self.code_predictor_spec_graph_memory_device_used_current_bytes = (
+            capture_device_used_after
+        )
         self.code_predictor_spec_graph_memory_allocated_growth_bytes = allocated_growth
         self.code_predictor_spec_graph_memory_reserved_growth_bytes = reserved_growth
+        self.code_predictor_spec_graph_memory_device_used_growth_bytes = (
+            device_used_growth
+        )
 
     def record_conditional_round_audit(
         self,
@@ -1413,8 +1369,6 @@ class PredictorSpeculativeMixin:
         audit_observer = self.code_predictor_spec_audit_observer
         if audit_observer is None:
             return
-        else:
-            pass
         round_workspace = workspace.rounds[verify_width]
         proposal_width = verify_width - 1
         proposal_rows = proposal_width
@@ -1423,8 +1377,6 @@ class PredictorSpeculativeMixin:
         audit_hidden_states = self.code_predictor_spec_audit_hidden_states
         if candidate_count is None or audit_hidden_states is None:
             raise RuntimeError("conditional speculative audit storage is incomplete")
-        else:
-            pass
         proposal_probabilities = compact_candidate_view(
             round_workspace.proposal_probabilities, proposal_rows, candidate_count
         )
@@ -1479,7 +1431,7 @@ class PredictorSpeculativeMixin:
                 "rejected_rows": round_workspace.acceptance_outputs.rejected_rows[:1],
                 "bonus_rows": round_workspace.acceptance_outputs.bonus_rows[:1],
                 "invalid_rows": round_workspace.acceptance_outputs.invalid_rows[:1],
-                "output_codes": self.output_codes[:1, :, 0],
+                "output_codes": self.output_codes[:1],
                 "pending_after": workspace.pending_tokens[:1],
                 "preceding_hidden": workspace.preceding_hidden[:1],
                 "valid_kv_length": round_depth + 1 + verify_width,
@@ -1501,17 +1453,6 @@ class PredictorSpeculativeMixin:
     ) -> ConditionalPendingSpeculativeFrame | None:
         batch_size = int(layer0_codes.shape[0])
         self.code_predictor_spec_frame_ineligibility_reason = None
-        if (
-            layer0_codes.shape[1] != 1
-            or talker_hidden.shape[0] != batch_size
-            or talker_hidden.shape[1] != 1
-        ):
-            self.code_predictor_spec_frame_ineligibility_reason = (
-                "unsupported_sequence_shape"
-            )
-            return None
-        else:
-            pass
         ineligibility_reason = self.code_predictor_p16_frame_ineligibility_reason(
             layer0_codes, talker_hidden, semantic_positions
         )
@@ -1520,24 +1461,16 @@ class PredictorSpeculativeMixin:
             return None
         elif self.code_predictor_p16_backend != "conditional":
             raise RuntimeError("conditional frame launch used by the host backend")
-        elif self.code_predictor_spec_conditional_failed:
-            raise RuntimeError("conditional CodePredictor backend is poisoned")
-        elif self.code_predictor_spec_conditional_pending_frame is not None:
-            raise RuntimeError("conditional CodePredictor frame is still pending")
-        else:
-            pass
-        if batch_size != 1:
-            raise RuntimeError("conditional CodePredictor requires batch size one")
-        else:
-            pass
         workspace = self.ensure_code_predictor_speculative_workspace()
-        opening_graph = self.code_predictor_spec_conditional_opening
-        controller = self.code_predictor_spec_conditional_controller
-        host_state = self.code_predictor_spec_conditional_host_state
-        host_ledger = self.code_predictor_spec_conditional_host_ledger
-        completion_event = self.code_predictor_spec_conditional_event
-        conditional_state = self.code_predictor_spec_conditional_state
-        conditional_ledger = self.code_predictor_spec_conditional_ledger
+        opening_graph = self.code_predictor_conditional_runtime.opening_graph
+        controller = self.code_predictor_conditional_runtime.controller
+        host_state = self.code_predictor_conditional_runtime.host_state
+        host_ledger = self.code_predictor_conditional_runtime.host_ledger
+        completion_event = self.code_predictor_conditional_runtime.completion_event
+        conditional_state = self.code_predictor_conditional_runtime.device_state
+        conditional_ledger = self.code_predictor_conditional_runtime.device_ledger
+        host_packet = self.code_predictor_conditional_runtime.host_packet
+        device_packet = self.code_predictor_conditional_runtime.device_packet
         if any(
             value is None
             for value in (
@@ -1548,22 +1481,20 @@ class PredictorSpeculativeMixin:
                 completion_event,
                 conditional_state,
                 conditional_ledger,
+                host_packet,
+                device_packet,
                 workspace.rng_pool,
             )
         ):
             raise RuntimeError("conditional CodePredictor graph resources are missing")
-        else:
-            pass
-        normalized_positions = self.normalize_semantic_positions(
-            semantic_positions,
-            batch_size=1,
-            seq_len=1,
-            device=layer0_codes.device,
-        )[:, 0]
+        normalized_positions = self.code_predictor_p16_single_position(
+            semantic_positions
+        )
         opening_graph.stage(layer0_codes, talker_hidden, normalized_positions)
         pending_frame = ConditionalPendingSpeculativeFrame(
             output_codes=self.output_codes[:batch_size].unsqueeze(-1),
             summed_embeddings=self.output_embeds[:batch_size].unsqueeze(1),
+            host_packet=host_packet,
             host_state=host_state,
             host_ledger=host_ledger,
             completion_event=completion_event,
@@ -1571,22 +1502,13 @@ class PredictorSpeculativeMixin:
         try:
             controller.launch()
             self.code_predictor_spec_conditional_graph_launch_count += 1
-            self.code_predictor_spec_conditional_pending_frame = pending_frame
-            host_state.copy_(conditional_state, non_blocking=True)
-            host_ledger.copy_(conditional_ledger, non_blocking=True)
+            self.code_predictor_conditional_runtime.pending_frame = pending_frame
+            host_packet.copy_(device_packet, non_blocking=True)
             completion_event.record()
             pending_frame.completion_recorded = True
         except Exception:
-            self.code_predictor_spec_conditional_failed = True
-            self.code_predictor_spec_cuda_errors += 1
-            if self.code_predictor_spec_conditional_pending_frame is pending_frame:
-                completion_event.record()
-                pending_frame.completion_recorded = True
-            else:
-                pass
+            self.code_predictor_conditional_runtime.failed = True
             raise
-        else:
-            pass
         return pending_frame
 
     @torch.no_grad()
@@ -1595,19 +1517,15 @@ class PredictorSpeculativeMixin:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if pending_frame.resolved:
             raise RuntimeError("conditional CodePredictor frame was already resolved")
-        elif self.code_predictor_spec_conditional_pending_frame is not pending_frame:
+        elif self.code_predictor_conditional_runtime.pending_frame is not pending_frame:
             raise RuntimeError("conditional CodePredictor frame ownership changed")
         elif not pending_frame.completion_recorded:
             raise RuntimeError(
                 "conditional CodePredictor completion event was not recorded"
             )
-        else:
-            pass
         try:
             if not pending_frame.completion_event.query():
                 pending_frame.completion_event.synchronize()
-            else:
-                pass
             final_depth, round_count, status = pending_frame.host_state.tolist()
             ledger_rows = pending_frame.host_ledger.tolist()
             invalid_probability_rows = sum(
@@ -1628,8 +1546,6 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "conditional CodePredictor receipt contains extra round records"
                 )
-            else:
-                pass
             current_depth = 1
             accepted_total = 0
             proposed_total = 0
@@ -1638,7 +1554,6 @@ class PredictorSpeculativeMixin:
             rejection_total = 0
             valid_target_total = 0
             width_histogram: dict[int, int] = {}
-            has_rejection = False
             for row in ledger_rows[:round_count]:
                 (
                     accepted_count,
@@ -1670,19 +1585,14 @@ class PredictorSpeculativeMixin:
                     raise RuntimeError(
                         "conditional CodePredictor receipt violates round invariants"
                     )
-                else:
-                    pass
                 accepted_total += accepted_count
                 proposed_total += proposed_count
                 committed_total += committed_count
                 bonus_total += bonus_count
                 rejection_total += rejection_count
                 valid_target_total += valid_target_count
-                has_rejection = has_rejection or rejection_count != 0
                 width_histogram[verify_width] = width_histogram.get(verify_width, 0) + 1
                 current_depth = next_depth
-            else:
-                pass
             if (
                 current_depth != 15
                 or round_count + accepted_total != 14
@@ -1691,8 +1601,6 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "conditional CodePredictor receipt does not commit the complete frame"
                 )
-            else:
-                pass
             self.code_predictor_spec_round_count += round_count
             self.code_predictor_spec_full_round_graph_replay_count += round_count
             self.code_predictor_spec_opening_graph_replay_count += 1
@@ -1716,24 +1624,22 @@ class PredictorSpeculativeMixin:
                     )
                     + count
                 )
-            else:
-                pass
             self.code_predictor_spec_probability_backend_execution_counts[
                 "split_top_k"
             ] += (round_count + proposed_total)
             self.code_predictor_spec_acceptance_backend_execution_counts[
                 "compact"
             ] += round_count
-            self.code_predictor_spec_correction_forward_watch = has_rejection
+            self.code_predictor_spec_correction_forward_watch = False
             self.code_predictor_spec_frame_count += 1
             result = (pending_frame.output_codes, pending_frame.summed_embeddings)
         except Exception:
-            self.code_predictor_spec_conditional_failed = True
+            self.code_predictor_conditional_runtime.failed = True
             self.code_predictor_spec_cuda_errors += 1
             raise
         finally:
             pending_frame.resolved = True
-            self.code_predictor_spec_conditional_pending_frame = None
+            self.code_predictor_conditional_runtime.pending_frame = None
         self.publish_conditional_audit_snapshots(ledger_rows[:round_count])
         return result
 
@@ -1755,14 +1661,14 @@ class PredictorSpeculativeMixin:
         packed_head_weights = self.code_predictor_spec_lm_head_weights
         if packed_head_weights is None:
             raise RuntimeError("grouped Predictor head weights are unavailable")
-        else:
-            pass
         committed_depths = workspace.committed_depths[:batch_size]
         logical_kv_lengths = workspace.logical_kv_lengths[:batch_size]
         pending_tokens = workspace.pending_tokens[:batch_size]
         preceding_hidden = workspace.preceding_hidden[:batch_size]
         active_rows = workspace.active_rows[:batch_size]
-        code_outputs = self.output_codes[:batch_size, :, 0]
+        code_outputs = speculative_opening_code_output_view(
+            self.output_codes, batch_size
+        )
         summed_embeddings = self.output_embeds[:batch_size].unsqueeze(1)
         temperatures = self.sub_temperature_tensor[:batch_size]
         top_ks = self.sub_top_k_tensor[:batch_size]
@@ -1836,8 +1742,6 @@ class PredictorSpeculativeMixin:
                 )
             if not round_metadata_prepared:
                 raise RuntimeError("speculative round metadata kernel is unavailable")
-            else:
-                pass
             proposal_uniforms = round_uniforms[:, 0, :proposal_width]
             acceptance_uniforms = round_uniforms[:, 1, :proposal_width]
             correction_uniforms = round_uniforms[:, 2, :verify_width]
@@ -1847,8 +1751,6 @@ class PredictorSpeculativeMixin:
                 draft_runtime = self.code_predictor_p16_draft
                 if draft_runtime is None:
                     raise RuntimeError("P16 draft runtime was not loaded")
-                else:
-                    pass
                 round_workspace.proposal_tokens[:batch_size].zero_()
                 draft_hidden = preceding_hidden
                 for proposal_index in range(proposal_width):
@@ -1859,8 +1761,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "P16 proposal depth exceeded the final codebook"
                         )
-                    else:
-                        pass
                     if proposal_index == 0:
                         proposal_input_tokens = pending_tokens
                     else:
@@ -1914,8 +1814,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "P16 proposal probability kernel rejected a supported shape"
                         )
-                    else:
-                        pass
                     _, _ = proposal_candidates
                     if not uses_split_top_k(
                         proposal_logits, max_top_k, candidate_count
@@ -1923,8 +1821,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "P16 probability builder did not execute split Top-K"
                         )
-                    else:
-                        pass
                     proposal_probability_backend = "split_top_k"
                     with self.code_predictor_spec_nvtx_range("proposal sampling"):
                         sample_compact_probability_rows_fused(
@@ -1939,8 +1835,6 @@ class PredictorSpeculativeMixin:
                                 proposal_index : proposal_index + 1,
                             ],
                         )
-                else:
-                    pass
                 proposal_probabilities_compact = proposal_probability_buffer
                 proposal_ids_compact = proposal_token_id_buffer
             else:
@@ -1967,8 +1861,6 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "speculative verifier preparation kernel is unavailable"
                 )
-            else:
-                pass
             query_embeddings = input_buffer.token_embeddings[:batch_size]
             packed_positions = input_buffer.positions[: batch_size * verify_width]
             query_depths = input_buffer.target_head_indices[:batch_size]
@@ -1987,8 +1879,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "P16 target head exceeded the final codebook"
                         )
-                    else:
-                        pass
                     query_hidden = verified_hiddens[
                         :batch_size, query_index : query_index + 1, :
                     ].contiguous()
@@ -2005,11 +1895,7 @@ class PredictorSpeculativeMixin:
                     raise RuntimeError(
                         "speculative audit hidden-state storage is missing"
                     )
-                else:
-                    pass
                 audit_hidden_states[:batch_size, :verify_width].copy_(verified_hiddens)
-            else:
-                pass
             with self.code_predictor_spec_nvtx_range("target probabilities"):
                 target_probability_buffer = compact_candidate_view(
                     round_workspace.target_probabilities,
@@ -2038,8 +1924,6 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "speculative target probability kernel rejected a preflighted shape"
                 )
-            else:
-                pass
             target_probabilities_compact, target_ids_compact = target_candidates
             target_probabilities_compact = target_probability_buffer
             target_ids_compact = target_token_id_buffer
@@ -2047,8 +1931,6 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "P16 probability builder did not execute split Top-K"
                 )
-            else:
-                pass
             target_probability_backend = "split_top_k"
             acceptance_outputs = round_workspace.acceptance_outputs
             live_acceptance_outputs = SpeculativeAcceptanceBatch(
@@ -2125,43 +2007,23 @@ class PredictorSpeculativeMixin:
         """Execute one complete Predictor frame with packed speculative rounds."""
         batch_size = int(layer0_codes.shape[0])
         self.code_predictor_spec_frame_ineligibility_reason = None
-        if (
-            layer0_codes.shape[1] != 1
-            or talker_hidden.shape[0] != batch_size
-            or talker_hidden.shape[1] != 1
-        ):
-            self.code_predictor_spec_frame_ineligibility_reason = (
-                "unsupported_sequence_shape"
-            )
-            return None
-        else:
-            pass
         ineligibility_reason = self.code_predictor_p16_frame_ineligibility_reason(
             layer0_codes, talker_hidden, semantic_positions
         )
         self.code_predictor_spec_frame_ineligibility_reason = ineligibility_reason
         if ineligibility_reason is not None:
             return None
-        else:
-            pass
         maximum_frame_width = _P16_VERIFY_WIDTH
         workspace = self.ensure_code_predictor_speculative_workspace()
         packed_head_weights = self.code_predictor_spec_lm_head_weights
         if packed_head_weights is None:
             raise RuntimeError("grouped Predictor head weights are unavailable")
-        else:
-            pass
         num_groups = int(self.config.num_code_groups)
         vocab_size = int(self.config.code_predictor_config.vocab_size)
         codec_tables = self.code_predictor.model.codec_embedding.weight
         projected_tables = self.predictor_projected_embeddings
         predictor_dtype = self.predictor_k_cache.dtype
-        semantic_positions = self.normalize_semantic_positions(
-            semantic_positions,
-            batch_size=batch_size,
-            seq_len=1,
-            device=layer0_codes.device,
-        )[:, 0]
+        semantic_positions = self.code_predictor_p16_single_position(semantic_positions)
         workspace.semantic_positions[:batch_size].copy_(semantic_positions)
         semantic_positions = workspace.semantic_positions[:batch_size]
 
@@ -2183,8 +2045,6 @@ class PredictorSpeculativeMixin:
             )
         if not opening_graph_replayed:
             raise RuntimeError("P16 opening-pair graph did not replay")
-        else:
-            pass
         audit_observer = self.code_predictor_spec_audit_observer
         if audit_observer is not None:
             audit_observer(
@@ -2209,8 +2069,6 @@ class PredictorSpeculativeMixin:
                     "value_cache": self.predictor_v_cache[:, :batch_size, :2],
                 },
             )
-        else:
-            pass
         self.code_predictor_spec_fused_predictor_forward_count += 1
         metadata_device = workspace.metadata_device
         metadata_host = workspace.metadata_host
@@ -2226,8 +2084,6 @@ class PredictorSpeculativeMixin:
         speculative_seeds = workspace.seed_rows[:batch_size]
         if workspace.rng_pool is None or workspace.uniforms is None:
             raise RuntimeError("P16 persistent RNG buffers are unavailable")
-        else:
-            pass
         frame_rng_pool = speculative_uniforms_frame_pool(
             speculative_seeds,
             semantic_positions,
@@ -2240,8 +2096,6 @@ class PredictorSpeculativeMixin:
         candidate_count = fused_raw_logit_block_k(max_top_k)
         if candidate_count is None:
             raise RuntimeError("speculative Top-K candidate width is unavailable")
-        else:
-            pass
         has_top_p = bool(self.sub_sampled_has_top_p)
         round_index = 0
         local_round_count = 0
@@ -2272,15 +2126,25 @@ class PredictorSpeculativeMixin:
                 round_uniforms.copy_(frame_rng_pool[:, :, round_index, :])
 
                 current_round_depth = round_depth
-                current_round_operation = self.prepare_speculative_round_operation(
-                    batch_size,
-                    verify_width,
-                    round_depth,
-                    workspace,
-                    candidate_count,
-                    max_top_k,
-                    has_top_p,
-                )
+
+                current_round_operation: SpeculativeGraphCaptureOperation | None = None
+
+                def run_current_round() -> SpeculativeGraphCaptureOutputs:
+                    nonlocal current_round_operation
+                    if current_round_operation is None:
+                        current_round_operation = (
+                            self.prepare_speculative_round_operation(
+                                batch_size,
+                                verify_width,
+                                current_round_depth,
+                                workspace,
+                                candidate_count,
+                                max_top_k,
+                                has_top_p,
+                            )
+                        )
+                    return current_round_operation()
+
                 if audit_observer is None:
                     audit_pending_tokens = None
                 else:
@@ -2291,12 +2155,10 @@ class PredictorSpeculativeMixin:
                     round_depth,
                     verify_width,
                     workspace,
-                    current_round_operation,
+                    run_current_round,
                 )
                 if actual_backends is None:
                     raise RuntimeError("P16 full-round graph replay was unavailable")
-                else:
-                    pass
                 (
                     actual_proposal_backend,
                     actual_target_backend,
@@ -2306,8 +2168,6 @@ class PredictorSpeculativeMixin:
                     local_probability_backend_counts[
                         actual_proposal_backend
                     ] += proposal_width
-                else:
-                    pass
                 local_probability_backend_counts[actual_target_backend] += 1
                 local_acceptance_backend_counts[actual_acceptance_backend] += 1
                 with self.code_predictor_spec_nvtx_range("metadata D2H"):
@@ -2334,8 +2194,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "compact speculative acceptance produced invalid probability mass"
                         )
-                    else:
-                        pass
                 self.code_predictor_spec_correction_forward_watch = rejection_count != 0
                 local_round_count += 1
                 local_proposed_count += proposed_count
@@ -2383,8 +2241,6 @@ class PredictorSpeculativeMixin:
                         raise RuntimeError(
                             "speculative audit frame state is incomplete"
                         )
-                    else:
-                        pass
                     audit_observer(
                         "round",
                         {
@@ -2466,12 +2322,8 @@ class PredictorSpeculativeMixin:
                             ],
                         },
                     )
-                else:
-                    pass
                 if active_count == 0:
                     break
-                else:
-                    pass
                 staged_round_width = max(0, num_groups - 1 - round_depth)
         finally:
             self.code_predictor_spec_round_count += local_round_count
@@ -2497,20 +2349,14 @@ class PredictorSpeculativeMixin:
                     self.code_predictor_spec_effective_width_histogram.get(width, 0)
                     + count
                 )
-            else:
-                pass
             for backend, count in local_probability_backend_counts.items():
                 self.code_predictor_spec_probability_backend_execution_counts[
                     backend
                 ] += count
-            else:
-                pass
             for backend, count in local_acceptance_backend_counts.items():
                 self.code_predictor_spec_acceptance_backend_execution_counts[
                     backend
                 ] += count
-            else:
-                pass
 
         self.code_predictor_spec_correction_forward_watch = False
         self.code_predictor_spec_frame_count += batch_size
@@ -2524,8 +2370,6 @@ class PredictorSpeculativeMixin:
             raise TypeError("P16 enable flag must be boolean")
         elif backend not in ("host", "conditional"):
             raise ValueError("P16 backend must be host or conditional")
-        else:
-            pass
         configuration_started = time.perf_counter()
         self.close_code_predictor_speculative_backend()
         self.code_predictor_p16_backend = backend
@@ -2546,15 +2390,13 @@ class PredictorSpeculativeMixin:
         self.sub_speculative_seed_tensor = None
         self.sub_speculative_uniforms_tensor = None
         self.sub_speculative_rng_pool_tensor = None
-        self.code_predictor_spec_conditional_failed = False
+        self.code_predictor_conditional_runtime.failed = False
         self.code_predictor_spec_frame_ineligibility_reason = None
         if not enabled:
             self.code_predictor_spec_configuration_time_ms = (
                 time.perf_counter() - configuration_started
             ) * 1000.0
             return
-        else:
-            pass
 
         fallback_reason = self.code_predictor_p16_runtime_fallback_reason()
         if fallback_reason is not None:
@@ -2566,11 +2408,7 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     f"P16 conditional backend is unsupported: {fallback_reason}"
                 )
-            else:
-                pass
             return
-        else:
-            pass
 
         self.ensure_code_predictor_p16_fused_capacity()
 
@@ -2635,61 +2473,59 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "P16 conditional backend requires pinned receipt memory"
                 )
-            else:
-                pass
-            self.code_predictor_spec_conditional_state = torch.zeros(
-                3, device=self.predictor_device, dtype=torch.int32
+            device_packet = torch.zeros(
+                _CONDITIONAL_RECEIPT_PACKET_WORDS,
+                device=self.predictor_device,
+                dtype=torch.long,
             )
-            self.code_predictor_spec_conditional_ledger = torch.empty(
-                (14, 9), device=self.predictor_device, dtype=torch.long
+            host_packet = torch.empty(
+                _CONDITIONAL_RECEIPT_PACKET_WORDS,
+                dtype=torch.long,
+                pin_memory=True,
             )
-            self.code_predictor_spec_conditional_host_state = torch.empty(
-                3, dtype=torch.int32, pin_memory=True
+            device_state, device_ledger = conditional_receipt_packet_views(
+                device_packet
             )
-            self.code_predictor_spec_conditional_host_ledger = torch.empty(
-                (14, 9), dtype=torch.long, pin_memory=True
+            host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+            self.code_predictor_conditional_runtime = ConditionalPredictorRuntime(
+                device_packet=device_packet,
+                host_packet=host_packet,
+                device_state=device_state,
+                device_ledger=device_ledger,
+                host_state=host_state,
+                host_ledger=host_ledger,
+                completion_event=torch.cuda.Event(),
             )
-            self.code_predictor_spec_conditional_event = torch.cuda.Event()
             self.ensure_code_predictor_speculative_workspace()
-        else:
-            pass
         self.code_predictor_spec_configuration_time_ms = (
             time.perf_counter() - configuration_started
         ) * 1000.0
 
     def close_code_predictor_speculative_backend(self) -> None:
-        pending_frame = self.code_predictor_spec_conditional_pending_frame
+        runtime = self.code_predictor_conditional_runtime
+        pending_frame = runtime.pending_frame
         try:
-            if pending_frame is not None:
+            if pending_frame is not None and not runtime.failed:
                 self.resolve_code_predictor_conditional_frame(pending_frame)
-            else:
-                pass
-        finally:
-            controller = self.code_predictor_spec_conditional_controller
-            if controller is not None:
-                controller.close()
-            else:
-                pass
-            self.code_predictor_spec_conditional_pending_frame = None
-            self.code_predictor_spec_conditional_controller = None
-            self.code_predictor_spec_conditional_round_graphs.clear()
-            self.code_predictor_spec_conditional_opening = None
-            self.code_predictor_spec_conditional_state = None
-            self.code_predictor_spec_conditional_ledger = None
-            self.code_predictor_spec_conditional_host_state = None
-            self.code_predictor_spec_conditional_host_ledger = None
-            self.code_predictor_spec_conditional_event = None
+        except Exception:
+            if runtime.controller is not None:
+                runtime.controller.close()
+            self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
             self.code_predictor_spec_conditional_graph_launch_count = 0
-            self.code_predictor_spec_conditional_opening_audit = None
-            self.code_predictor_spec_conditional_round_audits.clear()
+            raise
+        if runtime.controller is not None:
+            runtime.controller.close()
+        self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
+        self.code_predictor_spec_conditional_graph_launch_count = 0
 
     def copy_code_predictor_spec_lm_head_weights(self) -> None:
         """Refresh the persistent grouped-head layout after checkpoint loading."""
+        self.code_predictor_p16_head_layout_fallback_reason = (
+            self.validate_code_predictor_p16_head_layout()
+        )
         packed_weights = self.code_predictor_spec_lm_head_weights
         if packed_weights is None:
             return
-        else:
-            pass
         for head_index, lm_head in enumerate(self.code_predictor.lm_head):
             packed_weights[head_index].copy_(lm_head.weight)
 
@@ -2725,6 +2561,15 @@ class PredictorSpeculativeMixin:
             "graph_capture_memory_reserved_growth_bytes": (
                 self.code_predictor_spec_graph_memory_reserved_growth_bytes
             ),
+            "graph_capture_memory_device_used_baseline_bytes": (
+                self.code_predictor_spec_graph_memory_device_used_baseline_bytes or 0
+            ),
+            "graph_capture_memory_device_used_current_bytes": (
+                self.code_predictor_spec_graph_memory_device_used_current_bytes
+            ),
+            "graph_capture_memory_device_used_growth_bytes": (
+                self.code_predictor_spec_graph_memory_device_used_growth_bytes
+            ),
             "graph_capture_memory_budget_bytes": (
                 _PREDICTOR_SPECULATIVE_GRAPH_MEMORY_BUDGET_BYTES
             ),
@@ -2746,8 +2591,6 @@ class PredictorSpeculativeMixin:
             for tensor in workspace.tensor_storage:
                 if tensor.numel() > 0:
                     workspace_tensors[tensor.data_ptr()] = tensor
-                else:
-                    pass
         for verifier_inputs in self.code_predictor_spec_input_buffers.values():
             for tensor in (
                 verifier_inputs.token_embeddings,
@@ -2757,8 +2600,6 @@ class PredictorSpeculativeMixin:
             ):
                 if tensor.numel() > 0:
                     workspace_tensors[tensor.data_ptr()] = tensor
-                else:
-                    pass
         for opening_graph in self.code_predictor_spec_opening_graphs.values():
             for tensor in (
                 opening_graph.layer0_codes,
@@ -2767,9 +2608,7 @@ class PredictorSpeculativeMixin:
             ):
                 if tensor.numel() > 0:
                     workspace_tensors[tensor.data_ptr()] = tensor
-                else:
-                    pass
-        conditional_opening = self.code_predictor_spec_conditional_opening
+        conditional_opening = self.code_predictor_conditional_runtime.opening_graph
         if conditional_opening is not None:
             for tensor in (
                 conditional_opening.layer0_codes,
@@ -2778,40 +2617,26 @@ class PredictorSpeculativeMixin:
             ):
                 if tensor.numel() > 0:
                     workspace_tensors[tensor.data_ptr()] = tensor
-                else:
-                    pass
-        else:
-            pass
         for tensor in (
             self.sub_speculative_seed_tensor,
             self.sub_speculative_uniforms_tensor,
             self.sub_speculative_rng_pool_tensor,
             self.code_predictor_spec_metadata_device,
             self.code_predictor_spec_metadata_host,
-            self.code_predictor_spec_conditional_state,
-            self.code_predictor_spec_conditional_ledger,
-            self.code_predictor_spec_conditional_host_state,
-            self.code_predictor_spec_conditional_host_ledger,
+            self.code_predictor_conditional_runtime.device_packet,
+            self.code_predictor_conditional_runtime.host_packet,
         ):
             if tensor is not None and tensor.numel() > 0:
                 workspace_tensors[tensor.data_ptr()] = tensor
-            else:
-                pass
         audit_snapshots = [
-            self.code_predictor_spec_conditional_opening_audit,
-            *self.code_predictor_spec_conditional_round_audits.values(),
+            self.code_predictor_conditional_runtime.opening_audit,
+            *self.code_predictor_conditional_runtime.round_audits.values(),
         ]
         for snapshot in audit_snapshots:
             if snapshot is not None:
                 for value in snapshot.values():
                     if isinstance(value, torch.Tensor) and value.numel() > 0:
                         workspace_tensors[value.data_ptr()] = value
-                    else:
-                        pass
-            else:
-                pass
-        else:
-            pass
         workspace_bytes = sum(
             tensor.numel() * tensor.element_size()
             for tensor in workspace_tensors.values()

@@ -3,22 +3,21 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 
 import torch
-from torch.utils.cpp_extension import load
 
 
 def load_conditional_graph_extension() -> ModuleType:
+    cpp_extension = import_module("torch.utils.cpp_extension")
     source_path = Path(__file__).with_name("conditional_graph.cu")
     if not source_path.is_file():
         raise FileNotFoundError(
             f"conditional CodePredictor graph source is missing: {source_path}"
         )
-    else:
-        pass
-    extension = load(
+    extension = cpp_extension.load(
         name="sglang_omni_qwen3_tts_conditional_graph",
         sources=[str(source_path)],
         extra_cuda_cflags=["-std=c++17"],
@@ -42,8 +41,6 @@ class ConditionalGraphController:
             raise ValueError(
                 "conditional CodePredictor controller resources are invalid"
             )
-        else:
-            pass
         self.extension = extension
         self.graphs = tuple(graphs)
         self.state = state
@@ -53,8 +50,6 @@ class ConditionalGraphController:
     def launch(self) -> None:
         if self.handle == 0:
             raise RuntimeError("conditional CodePredictor controller is closed")
-        else:
-            pass
         with torch.cuda.device(self.state.device):
             current_stream = torch.cuda.current_stream(self.state.device)
             self.extension.launch(self.handle, int(current_stream.cuda_stream))
@@ -62,8 +57,6 @@ class ConditionalGraphController:
     def close(self) -> None:
         if self.handle == 0:
             return
-        else:
-            pass
         with torch.cuda.device(self.state.device):
             torch.cuda.synchronize(self.state.device)
             self.extension.destroy(self.handle)

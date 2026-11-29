@@ -275,6 +275,9 @@ def test_graph_diagnostics_track_capture_deltas_without_changing_counter_schema(
         "graph_capture_memory_reserved_baseline_bytes": 4096,
         "graph_capture_memory_reserved_current_bytes": 8192,
         "graph_capture_memory_reserved_growth_bytes": 4096,
+        "graph_capture_memory_device_used_baseline_bytes": 8192,
+        "graph_capture_memory_device_used_current_bytes": 16384,
+        "graph_capture_memory_device_used_growth_bytes": 8192,
         "graph_capture_memory_budget_bytes": 512 * 1024 * 1024,
         "graph_capture_memory_budget_exceeded": False,
     }
@@ -288,8 +291,6 @@ def test_graph_diagnostics_track_capture_deltas_without_changing_counter_schema(
             ),
         )
         telemetry.complete_request(request_id, graph_diagnostics=diagnostics)
-    else:
-        pass
     telemetry.close()
 
     _, first, second = read_records(path)

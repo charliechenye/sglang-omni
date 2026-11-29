@@ -77,6 +77,9 @@ class P16GraphDiagnostics(TypedDict):
     graph_capture_memory_reserved_baseline_bytes: int
     graph_capture_memory_reserved_current_bytes: int
     graph_capture_memory_reserved_growth_bytes: int
+    graph_capture_memory_device_used_baseline_bytes: int
+    graph_capture_memory_device_used_current_bytes: int
+    graph_capture_memory_device_used_growth_bytes: int
     graph_capture_memory_budget_bytes: int
     graph_capture_memory_budget_exceeded: bool
 
@@ -162,8 +165,6 @@ class P16WorkerTelemetry:
             raise ValueError("disabled P16 telemetry must not report a loaded draft")
         elif enabled and execution_backend == "native":
             raise ValueError("enabled P16 telemetry requires a speculative backend")
-        else:
-            pass
         descriptor = os.open(
             self.path,
             os.O_CREAT | os.O_EXCL | os.O_WRONLY,
@@ -209,8 +210,6 @@ class P16WorkerTelemetry:
             raise ValueError("a speculative frame cannot have a native fallback reason")
         elif not frame.speculative and not frame.native_reason:
             raise ValueError("a native frame must have an explicit fallback reason")
-        else:
-            pass
         frame_counts = (
             frame.spec_openings,
             frame.spec_rounds,
@@ -237,8 +236,6 @@ class P16WorkerTelemetry:
             raise ValueError("P16 speculative frame counters violate round invariants")
         elif not frame.speculative and any(frame_counts):
             raise ValueError("native frames cannot contribute speculative counters")
-        else:
-            pass
 
         request = self.requests.setdefault(request_id, RequestTelemetry())
         request.frames += 1
@@ -265,15 +262,11 @@ class P16WorkerTelemetry:
             request.native_reason_counts[reason] = (
                 request.native_reason_counts.get(reason, 0) + 1
             )
-        else:
-            pass
 
     def note_worker_counters(self, deltas: dict[str, int]) -> None:
         """Retain real failure/capture counters from requests that do not complete."""
         if set(deltas) - set(self.pending_worker_counters):
             raise ValueError("P16 worker counter delta contains unsupported fields")
-        else:
-            pass
         for name, value in deltas.items():
             if type(value) is not int or value < 0:
                 raise ValueError(
@@ -281,8 +274,6 @@ class P16WorkerTelemetry:
                 )
             else:
                 self.pending_worker_counters[name] += value
-        else:
-            pass
 
     def complete_request(
         self,
@@ -304,8 +295,6 @@ class P16WorkerTelemetry:
             raise RuntimeError("P16 conditional graph launch count is inconsistent")
         elif request.spec_rounds + request.accepted != request.committed:
             raise RuntimeError("P16 telemetry committed-token count is inconsistent")
-        else:
-            pass
 
         self.sequence += 1
         deltas: P16TelemetryCounters = {
@@ -329,8 +318,6 @@ class P16WorkerTelemetry:
         }
         for name, value in self.pending_worker_counters.items():
             deltas[name] += value
-        else:
-            pass
         if deltas["accepted"] > deltas["proposed"]:
             raise RuntimeError("P16 accepted proposals exceed the proposal count")
         elif self.enabled and deltas["eligible_frames"] != deltas["spec_frames"]:
@@ -353,8 +340,6 @@ class P16WorkerTelemetry:
             )
         ):
             raise RuntimeError("P16 telemetry recorded a serving-path failure")
-        else:
-            pass
         native_reason_total = sum(self.native_reason_counts.values()) + sum(
             request.native_reason_counts.values()
         )
@@ -363,20 +348,14 @@ class P16WorkerTelemetry:
             != self.counters["native_frames"] + deltas["native_frames"]
         ):
             raise RuntimeError("P16 native reason counts do not cover native frames")
-        else:
-            pass
         for name in P16_COUNTER_NAMES:
             self.counters[name] += deltas[name]
         for name in self.pending_worker_counters:
             self.pending_worker_counters[name] = 0
-        else:
-            pass
         for reason, count in request.native_reason_counts.items():
             self.native_reason_counts[reason] = (
                 self.native_reason_counts.get(reason, 0) + count
             )
-        else:
-            pass
         if graph_diagnostics is None:
             request_graph_diagnostics = None
         else:
@@ -385,8 +364,6 @@ class P16WorkerTelemetry:
             )
             if captures_since_previous_request < 0:
                 raise RuntimeError("P16 graph capture count decreased")
-            else:
-                pass
             request_graph_diagnostics: P16CompletionGraphDiagnostics = {
                 **graph_diagnostics,
                 "captures_since_previous_request": captures_since_previous_request,

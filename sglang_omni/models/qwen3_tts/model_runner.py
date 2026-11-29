@@ -46,8 +46,6 @@ if TYPE_CHECKING:
     from sglang_omni.scheduling.sglang_backend.output_processor import (
         SGLangOutputProcessor,
     )
-else:
-    pass
 
 # note (ratish): official qwen-tts generates the talker with min_new_tokens=2; an EOS on the first frame ended a request with no audio.
 QWEN3_TTS_MIN_NEW_FRAMES = 2
@@ -116,8 +114,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None or counters_before is None:
             return
-        else:
-            pass
         counters_after = self.model.p16_telemetry_counters()
         telemetry.note_worker_counters(
             {
@@ -130,6 +126,50 @@ class Qwen3TTSModelRunner(ModelRunner):
                     "cuda_errors",
                 )
             }
+        )
+
+    def make_p16_frame_telemetry(
+        self,
+        counters_before: dict[str, int] | None,
+        eligibility_reason: str | None,
+    ) -> P16FrameTelemetry | None:
+        if counters_before is None:
+            return None
+        counters_after = self.model.p16_telemetry_counters()
+        counter_delta = {
+            name: counters_after[name] - value
+            for name, value in counters_before.items()
+        }
+        if counter_delta["frames"] > 0:
+            return P16FrameTelemetry(
+                eligible=eligibility_reason is None,
+                speculative=True,
+                native_reason=None,
+                spec_openings=counter_delta["spec_openings"],
+                spec_rounds=counter_delta["rounds"],
+                spec_graph_replays=counter_delta["spec_graph_replays"],
+                conditional_graph_launches=counter_delta["conditional_graph_launches"],
+                proposed=counter_delta["proposed"],
+                accepted=counter_delta["accepted"],
+                committed=counter_delta["committed"],
+                graph_capture_failures=counter_delta["graph_capture_failures"],
+                eager_spec_rounds=counter_delta["eager_spec_rounds"],
+                invalid_probability_rows=counter_delta["invalid_probability_rows"],
+                cuda_errors=counter_delta["cuda_errors"],
+            )
+        if not self.model.code_predictor_p16_enabled and eligibility_reason is None:
+            native_reason = "feature_off"
+        else:
+            native_reason = (
+                eligibility_reason
+                or self.model.code_predictor_spec_fallback_reason
+                or self.model.code_predictor_p16_static_fallback_reason
+                or "unsupported_runtime"
+            )
+        return P16FrameTelemetry(
+            eligible=eligibility_reason is None,
+            speculative=False,
+            native_reason=native_reason,
         )
 
     def before_prefill(
@@ -215,8 +255,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         logits = logits_output.next_token_logits
         if logits is None or logits.ndim != 2 or not requests:
             return
-        else:
-            pass
 
         # Qwen3-TTS reserves the final 1024 configured token IDs for codec
         # control and suppresses that range except for codec EOS.
@@ -225,8 +263,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         suppress_stop = min(configured_vocab, logits.shape[1])
         if suppress_start >= suppress_stop:
             return
-        else:
-            pass
 
         active_logits = logits[: len(requests)]
         codec_eos = int(self.model.config.codec_eos_token_id)
@@ -239,8 +275,6 @@ class Qwen3TTSModelRunner(ModelRunner):
             if len(scheduled_request.data.output_codes) < QWEN3_TTS_MIN_NEW_FRAMES:
                 # note (ratish): a slice fills on the device; assigning one element copies a host scalar and waits for the stream.
                 active_logits[row_index, codec_eos : codec_eos + 1] = float("-inf")
-            else:
-                pass
 
         # note (luojiaxuan): a cold-start clone that samples a silence id first
         # tends to stay silent for several frames, so silence ids are excluded
@@ -255,10 +289,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                     active_logits[row_index].index_fill_(
                         0, self.silence_codec_ids, float("-inf")
                     )
-                else:
-                    pass
-        else:
-            pass
 
     def install_sampling_seeds(
         self,
@@ -273,8 +303,6 @@ class Qwen3TTSModelRunner(ModelRunner):
             for scheduled_request in requests
         ):
             return
-        else:
-            pass
         self.validate_seeded_sampling_supported(sampling_info)
         sampling_info.sampling_seed = self.model.semantic_sampling_seed_tensor[
             : len(requests)
@@ -289,18 +317,12 @@ class Qwen3TTSModelRunner(ModelRunner):
     ) -> None:
         if self.pending_conditional_frame_publication is not None:
             raise RuntimeError("a conditional Predictor frame is still pending")
-        else:
-            pass
         self.has_pending_code_step = False
         if result.next_token_ids is None:
             return
-        else:
-            pass
         layer0_codes = result.next_token_ids
         if layer0_codes.ndim == 1:
             layer0_codes = layer0_codes.unsqueeze(1)
-        else:
-            pass
         # note(ratish): the layer 0 id is the step's only host read, staged ahead
         # of the predictor so the finalize wait covers the sample, not the predictor.
         self.stage_token_ids(result, result.next_token_ids)
@@ -308,8 +330,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         hidden = result.logits_output.hidden_states
         if isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
             hidden = hidden.unsqueeze(1)
-        else:
-            pass
         semantic_positions = self.sample_positions(forward_batch, layer0_codes.device)
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None:
@@ -336,15 +356,11 @@ class Qwen3TTSModelRunner(ModelRunner):
         except Exception:
             self.record_p16_failed_frame_counters(counters_before)
             raise
-        else:
-            pass
         if isinstance(predictor_result, ConditionalPendingSpeculativeFrame):
             if len(requests) != 1:
                 raise RuntimeError(
                     "conditional Predictor returned a pending multi-request frame"
                 )
-            else:
-                pass
             owner_request = requests[0]
             self.pending_conditional_frame_publication = (
                 PendingConditionalFramePublication(
@@ -359,67 +375,20 @@ class Qwen3TTSModelRunner(ModelRunner):
             )
             self.has_pending_code_step = True
             return
-        else:
-            pass
-        if telemetry is not None and counters_before is not None:
+        if telemetry is not None:
             eligibility_reason = (
                 self.model.code_predictor_spec_frame_ineligibility_reason
             )
-            counters_after = self.model.p16_telemetry_counters()
-            counter_delta = {
-                name: counters_after[name] - counters_before[name]
-                for name in counters_before
-            }
-            speculative = counter_delta["frames"] > 0
-            if speculative:
-                frame_telemetry = P16FrameTelemetry(
-                    eligible=eligibility_reason is None,
-                    speculative=True,
-                    native_reason=None,
-                    spec_openings=counter_delta["spec_openings"],
-                    spec_rounds=counter_delta["rounds"],
-                    spec_graph_replays=counter_delta["spec_graph_replays"],
-                    conditional_graph_launches=counter_delta[
-                        "conditional_graph_launches"
-                    ],
-                    proposed=counter_delta["proposed"],
-                    accepted=counter_delta["accepted"],
-                    committed=counter_delta["committed"],
-                    graph_capture_failures=counter_delta["graph_capture_failures"],
-                    eager_spec_rounds=counter_delta["eager_spec_rounds"],
-                    invalid_probability_rows=counter_delta["invalid_probability_rows"],
-                    cuda_errors=counter_delta["cuda_errors"],
-                )
-            else:
-                if (
-                    not self.model.code_predictor_p16_enabled
-                    and eligibility_reason is None
-                ):
-                    native_reason = "feature_off"
-                else:
-                    native_reason = (
-                        eligibility_reason
-                        or self.model.code_predictor_spec_fallback_reason
-                        or self.model.code_predictor_p16_static_fallback_reason
-                        or "unsupported_runtime"
-                    )
-                frame_telemetry = P16FrameTelemetry(
-                    eligible=eligibility_reason is None,
-                    speculative=False,
-                    native_reason=native_reason,
-                )
+            frame_telemetry = self.make_p16_frame_telemetry(
+                counters_before, eligibility_reason
+            )
             if len(requests) != layer0_codes.shape[0]:
                 raise RuntimeError(
                     "Qwen3-TTS telemetry request rows do not match Predictor rows"
                 )
-            else:
-                pass
+            assert frame_telemetry is not None
             for sched_req in requests:
                 self.pending_p16_frame_telemetry[sched_req.request_id] = frame_telemetry
-            else:
-                pass
-        else:
-            pass
         self.has_pending_code_step = True
 
     def post_process_outputs(
@@ -431,8 +400,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         del result
         if not self.has_pending_code_step:
             return
-        else:
-            pass
         self.has_pending_code_step = False
         pending_frame = self.pending_conditional_frame_publication
         if pending_frame is not None:
@@ -450,8 +417,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                 raise RuntimeError(
                     "conditional Predictor frame lost its one-request output owner"
                 )
-            else:
-                pass
             if (
                 scheduler_output.requests[0] is not pending_frame.owner_request
                 or scheduler_output.requests[0].request_id
@@ -461,48 +426,19 @@ class Qwen3TTSModelRunner(ModelRunner):
                 raise RuntimeError(
                     "conditional Predictor frame output owner changed before resolve"
                 )
-            else:
-                pass
             telemetry = self.model.code_predictor_p16_telemetry
             if telemetry is not None:
-                counters_before = pending_frame.counters_before
-                if counters_before is None:
+                frame_telemetry = self.make_p16_frame_telemetry(
+                    pending_frame.counters_before,
+                    pending_frame.eligibility_reason,
+                )
+                if frame_telemetry is None:
                     raise RuntimeError(
                         "conditional Predictor telemetry lost its launch counters"
                     )
-                else:
-                    pass
-                counters_after = self.model.p16_telemetry_counters()
-                counter_delta = {
-                    name: counters_after[name] - counters_before[name]
-                    for name in counters_before
-                }
                 self.pending_p16_frame_telemetry[pending_frame.owner_request_id] = (
-                    P16FrameTelemetry(
-                        eligible=pending_frame.eligibility_reason is None,
-                        speculative=True,
-                        native_reason=None,
-                        spec_openings=counter_delta["spec_openings"],
-                        spec_rounds=counter_delta["rounds"],
-                        spec_graph_replays=counter_delta["spec_graph_replays"],
-                        conditional_graph_launches=counter_delta[
-                            "conditional_graph_launches"
-                        ],
-                        proposed=counter_delta["proposed"],
-                        accepted=counter_delta["accepted"],
-                        committed=counter_delta["committed"],
-                        graph_capture_failures=counter_delta["graph_capture_failures"],
-                        eager_spec_rounds=counter_delta["eager_spec_rounds"],
-                        invalid_probability_rows=counter_delta[
-                            "invalid_probability_rows"
-                        ],
-                        cuda_errors=counter_delta["cuda_errors"],
-                    )
+                    frame_telemetry
                 )
-            else:
-                pass
-        else:
-            pass
         eos_id = int(self.model.config.codec_eos_token_id)
         # Note: (Jiaxin Deng) per-row clones were a c32 decode-loop hot spot;
         # rows must stay views of a snapshot, never of the reused graph buffers.
@@ -513,28 +449,20 @@ class Qwen3TTSModelRunner(ModelRunner):
         if self.codes_event_module is not None:
             codes_ready = self.codes_event_module.Event()
             codes_ready.record()
-        else:
-            pass
         telemetry = self.model.code_predictor_p16_telemetry
         for row_idx, sched_req in enumerate(scheduler_output.requests):
             req_output = outputs[sched_req.request_id]
-            frame_telemetry = (
-                self.pending_p16_frame_telemetry.pop(sched_req.request_id, None)
-                if telemetry is not None
-                else None
-            )
             # note (ratish): a middle prefill chunk samples at a prompt row; SGLang drops
             # that token, so it gives no frame, feedback or stream chunk either.
             if sched_req.data.req.inflight_middle_chunks > 0 or req_output.data is None:
                 continue
-            else:
-                pass
             sched_req.data.speech_output_tokens += 1
             if int(req_output.data) == eos_id:
                 continue
-            else:
-                pass
             if telemetry is not None:
+                frame_telemetry = self.pending_p16_frame_telemetry.pop(
+                    sched_req.request_id, None
+                )
                 if frame_telemetry is None:
                     logger.error(
                         f"Qwen3-TTS frame {sched_req.request_id} has no P16 telemetry attribution"
@@ -560,8 +488,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                         logger.exception(
                             f"Failed to record P16 frame telemetry for request {sched_req.request_id}"
                         )
-            else:
-                pass
             code_chunk = codes_snap[row_idx]
             sched_req.data.output_codes.append(code_chunk)
             sched_req.data.latest_stream_code_chunk = code_chunk
@@ -573,8 +499,6 @@ class Qwen3TTSModelRunner(ModelRunner):
     ) -> None:
         if self.model.code_predictor_p16_telemetry is None:
             return
-        else:
-            pass
         self.pending_p16_frame_telemetry.pop(request_id, None)
         self.pending_p16_finish_reasons[request_id] = (
             None
@@ -592,13 +516,9 @@ class Qwen3TTSModelRunner(ModelRunner):
             finally:
                 self.pending_conditional_frame_publication = None
                 self.has_pending_code_step = False
-        else:
-            pass
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None:
             return
-        else:
-            pass
         self.pending_p16_frame_telemetry.pop(request_id, None)
         finish_reason = self.pending_p16_finish_reasons.pop(request_id, None)
         if succeeded and finish_reason not in ("abort", "error"):
@@ -638,22 +558,16 @@ class Qwen3TTSModelRunner(ModelRunner):
         batch_size = len(requests)
         if batch_size == 0:
             return
-        else:
-            pass
         decode_feedback_embedding = self.model.decode_feedback_embedding
         input_ids = forward_batch.input_ids
         if input_ids.numel() < batch_size:
             raise RuntimeError(
                 "Qwen3-TTS decode input_ids must contain one row id per request"
             )
-        else:
-            pass
         if batch_size > decode_feedback_embedding.num_embeddings:
             raise RuntimeError(
                 "Qwen3-TTS decode batch exceeds staged feedback embedding rows"
             )
-        else:
-            pass
         row_ids = self.decode_row_ids(batch_size, input_ids)
         weight = decode_feedback_embedding.weight
         device = weight.device
@@ -668,8 +582,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                     f"Qwen3-TTS decode for {sched_req.request_id} has no queued "
                     "feedback embedding"
                 )
-            else:
-                pass
             feedback, text = inputs
             feedback_rows.append(
                 QwenTalkerModelRunner.decode_row(feedback, device=device, dtype=dtype)
@@ -707,8 +619,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                 dtype=input_ids.dtype,
             )
             self.row_ids_cache = cached
-        else:
-            pass
         return cached[:batch_size]
 
     def build_prefill_input_embeds(
@@ -724,12 +634,8 @@ class Qwen3TTSModelRunner(ModelRunner):
             prefix_len = req.prefix_len
             if data.prefill_input_embeds is None:
                 data.prefill_input_embeds = data.prompt_input_embeds
-            else:
-                pass
             if data.prefill_input_embeds is None:
                 raise RuntimeError("Qwen3-TTS prefill requires prompt_input_embeds")
-            else:
-                pass
             piece = QwenTalkerModelRunner.projected_prefill_slice(
                 sched_req=sched_req,
                 prefix_len=prefix_len,
@@ -742,8 +648,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                     f"Qwen3-TTS prefill embed mismatch for {req.rid}: "
                     f"have {have} rows, need {req_len}"
                 )
-            else:
-                pass
             pieces.append(piece)
         return torch.cat(pieces, dim=0).to(
             device=forward_batch.input_ids.device,

@@ -20,6 +20,7 @@ from sglang_omni.models.qwen3_tts.model_runner import Qwen3TTSModelRunner
 from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalPendingSpeculativeFrame,
+    conditional_receipt_packet_views,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16FrameTelemetry
 from sglang_omni.scheduling.types import RequestOutput
@@ -61,6 +62,22 @@ def make_runner(code_predictor_forward, device: torch.device) -> Qwen3TTSModelRu
         output_embeds=torch.zeros((4, 2), device=device),
     )
     return runner
+
+
+def make_pending_frame(
+    output_codes: torch.Tensor,
+    summed_embeddings: torch.Tensor,
+) -> ConditionalPendingSpeculativeFrame:
+    host_packet = torch.zeros((128,), dtype=torch.long)
+    host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+    return ConditionalPendingSpeculativeFrame(
+        output_codes=output_codes,
+        summed_embeddings=summed_embeddings,
+        host_packet=host_packet,
+        host_state=host_state,
+        host_ledger=host_ledger,
+        completion_event=FakeCompletionEvent(),
+    )
 
 
 def step(ids: torch.Tensor):
@@ -127,29 +144,11 @@ def test_conditional_frame_resolves_once_before_outputs_are_published():
     result, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
     output_codes = torch.tensor([[[7], [8], [9]]], dtype=torch.long)
     output_embeds = torch.tensor([[0.7, 0.8]])
-    pending_frame = ConditionalPendingSpeculativeFrame(
-        output_codes=output_codes,
-        summed_embeddings=output_embeds.unsqueeze(1),
-        host_state=torch.zeros(3, dtype=torch.int32),
-        host_ledger=torch.zeros((14, 9), dtype=torch.long),
-        completion_event=FakeCompletionEvent(),
-    )
+    pending_frame = make_pending_frame(output_codes, output_embeds.unsqueeze(1))
     pending_frames = [
         pending_frame,
-        ConditionalPendingSpeculativeFrame(
-            output_codes=output_codes,
-            summed_embeddings=output_embeds.unsqueeze(1),
-            host_state=torch.zeros(3, dtype=torch.int32),
-            host_ledger=torch.zeros((14, 9), dtype=torch.long),
-            completion_event=FakeCompletionEvent(),
-        ),
-        ConditionalPendingSpeculativeFrame(
-            output_codes=output_codes,
-            summed_embeddings=output_embeds.unsqueeze(1),
-            host_state=torch.zeros(3, dtype=torch.int32),
-            host_ledger=torch.zeros((14, 9), dtype=torch.long),
-            completion_event=FakeCompletionEvent(),
-        ),
+        make_pending_frame(output_codes, output_embeds.unsqueeze(1)),
+        make_pending_frame(output_codes, output_embeds.unsqueeze(1)),
     ]
     expected_pending_frames = tuple(pending_frames)
     resolved_frames = []
@@ -251,12 +250,9 @@ def test_conditional_frame_resolves_once_before_outputs_are_published():
 
 def test_conditional_completion_error_prevents_code_and_feedback_publication():
     result, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
-    pending_frame = ConditionalPendingSpeculativeFrame(
-        output_codes=torch.tensor([[[7], [8], [9]]], dtype=torch.long),
-        summed_embeddings=torch.tensor([[[0.7, 0.8]]]),
-        host_state=torch.zeros(3, dtype=torch.int32),
-        host_ledger=torch.zeros((14, 9), dtype=torch.long),
-        completion_event=FakeCompletionEvent(),
+    pending_frame = make_pending_frame(
+        torch.tensor([[[7], [8], [9]]], dtype=torch.long),
+        torch.tensor([[[0.7, 0.8]]]),
     )
 
     def launch_async(
@@ -314,12 +310,9 @@ def test_discarded_conditional_frames_resolve_without_publication(
 ) -> None:
     result, forward_batch, requests = step(torch.tensor([token_id], dtype=torch.long))
     requests[0].data.req.inflight_middle_chunks = middle_chunks
-    pending_frame = ConditionalPendingSpeculativeFrame(
-        output_codes=torch.tensor([[[7], [8], [9]]], dtype=torch.long),
-        summed_embeddings=torch.tensor([[[0.7, 0.8]]]),
-        host_state=torch.zeros(3, dtype=torch.int32),
-        host_ledger=torch.zeros((14, 9), dtype=torch.long),
-        completion_event=FakeCompletionEvent(),
+    pending_frame = make_pending_frame(
+        torch.tensor([[[7], [8], [9]]], dtype=torch.long),
+        torch.tensor([[[0.7, 0.8]]]),
     )
     resolved_frames: list[ConditionalPendingSpeculativeFrame] = []
 

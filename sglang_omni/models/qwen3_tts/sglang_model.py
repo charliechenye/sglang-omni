@@ -69,8 +69,8 @@ from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
 )
 from sglang_omni.models.qwen3_tts.speculative_draft import P16DraftRuntime
 from sglang_omni.models.qwen3_tts.speculative_execution import (
-    ConditionalGraphController,
     ConditionalPendingSpeculativeFrame,
+    ConditionalPredictorRuntime,
     PredictorSpeculativeAuditObserver,
     PredictorSpeculativeMixin,
     PredictorSpeculativeOpeningGraph,
@@ -114,8 +114,6 @@ if TYPE_CHECKING:
     )
 
     from sglang_omni.models.qwen3_tts.request_builders import VoicePrompt
-else:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -128,8 +126,6 @@ if QTTS_BACKEND == "cutedsl":
         sample_sorted,
     )
     from sglang_omni.models.qwen3_tts.cutedsl_backend import build_cutedsl_layers
-else:
-    pass
 
 PredictorGraphKey: TypeAlias = tuple[
     int, Literal["argmax", "sampled"], int, bool, bool, bool
@@ -148,8 +144,6 @@ def predictor_graph_env_override() -> bool | None:
     value = os.environ.get(QTTS_PREDICTOR_GRAPH_ENV)
     if value is None:
         return None
-    else:
-        pass
     return value.strip().lower() not in ("0", "false", "off", "no")
 
 
@@ -167,8 +161,6 @@ def predictor_gqa_attention(
         output = short_cache_gqa_npu(q, key, value)
         if output is not None:
             return output
-        else:
-            pass
         fused_attention = getattr(
             getattr(torch.ops, "npu", None),
             "npu_fused_infer_attention_score",
@@ -185,10 +177,6 @@ def predictor_gqa_attention(
                 scale=1.0 / math.sqrt(q.shape[-1]),
             )
             return output.transpose(1, 2)
-        else:
-            pass
-    else:
-        pass
 
     return torch.nn.functional.scaled_dot_product_attention(
         q,
@@ -204,8 +192,6 @@ def quantize_predictor_top_k(max_top_k: int, vocab_size: int) -> int | None:
     for step in _PREDICTOR_TOP_K_LADDER:
         if step >= max_top_k:
             return step if step < vocab_size else None
-        else:
-            pass
     return None
 
 
@@ -230,8 +216,6 @@ def predictor_signature_terms(
             has_unbounded_top_k = True
         else:
             max_top_k = quantized
-    else:
-        pass
     return max_top_k, has_top_p, has_unbounded_top_k
 
 
@@ -242,8 +226,6 @@ def sample_seeded_categorical(
 ) -> torch.Tensor:
     if logprobs.device.type == "npu":
         return sample_from_logprobs_with_seed_npu(logprobs, seeds, positions)
-    else:
-        pass
     return multinomial_with_seed(logprobs, seeds, positions).view(-1)
 
 
@@ -306,8 +288,6 @@ class PredictorDecodeGraph:
                 "Qwen3-TTS predictor graph bucket is too small: "
                 f"bucket={self.batch_size}, live={live}"
             )
-        else:
-            pass
         with self.device_module.device(self.device):
             self.layer0_codes[:live].copy_(layer0_codes)
             self.talker_hidden[:live].copy_(talker_hidden)
@@ -320,10 +300,6 @@ class PredictorDecodeGraph:
                 self.talker_hidden[live:].zero_()
                 if semantic_positions is not None:
                     self.semantic_positions[live:].zero_()
-                else:
-                    pass
-            else:
-                pass
             self.graph.replay()
         assert self.result_codes is not None
         assert self.summed_embeddings is not None
@@ -484,10 +460,6 @@ class Qwen3TTSTalkerTextModel(nn.Module):
                     return self.norm(hidden_states, residual)[0]
                 else:
                     return self.norm(hidden_states)
-            else:
-                pass
-        else:
-            pass
 
         residual = None
         layers = self.layers
@@ -500,8 +472,6 @@ class Qwen3TTSTalkerTextModel(nn.Module):
             )
         if residual is None:
             return self.norm(hidden_states)
-        else:
-            pass
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
@@ -586,8 +556,6 @@ class Qwen3TTSCodePredictor(nn.Module):
     def project_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.small_to_mtp_projection is None:
             return hidden_states
-        else:
-            pass
         return self.small_to_mtp_projection(hidden_states)
 
 
@@ -645,12 +613,8 @@ class Qwen3TTSPromptBuilderMixin:
             raise ValueError(
                 f"Expected {self.speaker_encoder_sample_rate}Hz reference audio"
             )
-        else:
-            pass
         if self.speaker_encoder_graph_runner is None:
             raise RuntimeError("Qwen3-TTS speaker encoder is not loaded")
-        else:
-            pass
         return self.speaker_encoder_graph_runner.embed(audio)
 
     @torch.inference_mode()
@@ -668,8 +632,6 @@ class Qwen3TTSPromptBuilderMixin:
     ) -> torch.Tensor | None:
         if instruct_id is None:
             return None
-        else:
-            pass
         return self.text_projection(self.get_text_embeddings()(instruct_id))
 
     def build_prompt_constants(self) -> Qwen3TTSPromptConstants:
@@ -755,18 +717,12 @@ class Qwen3TTSPromptBuilderMixin:
         # Chinese requests do not switch to a dialect when using Eric or Dylan.
         if language.lower() != "auto":
             return self.config.codec_language_id[language.lower()]
-        else:
-            pass
         if voice is None:
             return None
-        else:
-            pass
         spk_is_dialect = self.config.spk_is_dialect or {}
         dialect = spk_is_dialect.get(voice.lower())
         if isinstance(dialect, str) and dialect:
             return self.config.codec_language_id.get(dialect)
-        else:
-            pass
         return None
 
     def finish_text_prompt(
@@ -794,8 +750,6 @@ class Qwen3TTSPromptBuilderMixin:
                 dim=1,
             )
             return talker_input_embed, prompt_constants.tts_pad_embed
-        else:
-            pass
 
         first_text = (
             self.text_projection(self.get_text_embeddings()(input_id[:, 3:4]))
@@ -819,8 +773,6 @@ class Qwen3TTSPromptBuilderMixin:
         instruct_embed = self.build_instruct_embed(instruct_id)
         if instruct_embed is None:
             return talker_input_embed
-        else:
-            pass
         return torch.cat([instruct_embed, talker_input_embed], dim=1)
 
     def build_conditioned_prompt_prefix(
@@ -879,14 +831,10 @@ class Qwen3TTSPromptBuilderMixin:
         ref_codes = voice_clone_prompt.get("ref_code")
         if ref_codes is not None:
             ref_code = ref_codes[0]
-        else:
-            pass
 
         if ref_code is not None and voice_clone_prompt["icl_mode"][0]:
             if ref_id is None:
                 raise ValueError("Qwen3-TTS ICL mode requires ref_text tokens")
-            else:
-                pass
             icl_embed, trailing_text_hidden = self.generate_icl_prompt(
                 text_id=input_id[:, 3:-5],
                 ref_id=ref_id[:, 3:-2],
@@ -928,8 +876,6 @@ class Qwen3TTSPromptBuilderMixin:
             raise ValueError(
                 "Qwen3-TTS CustomVoice requires a checkpoint with configured spk_id"
             )
-        else:
-            pass
         speaker_key = voice.lower()
         if speaker_key not in speaker_embeds:
             supported = ", ".join(sorted(str(key) for key in self.config.spk_id))
@@ -937,8 +883,6 @@ class Qwen3TTSPromptBuilderMixin:
                 f"Unsupported Qwen3-TTS CustomVoice speaker {voice!r}. "
                 f"Supported speakers: {supported}"
             )
-        else:
-            pass
 
         codec_input = torch.cat(
             [
@@ -982,8 +926,6 @@ class Qwen3TTSPromptBuilderMixin:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
         if instruct_id is None:
             raise ValueError("Qwen3-TTS VoiceDesign requires instructions")
-        else:
-            pass
 
         codec_input = torch.cat(
             [
@@ -1050,12 +992,8 @@ class Qwen3TTSPromptBuilderMixin:
                 [icl_input_embed, codec_embed + tts_pad_embed], dim=1
             )
             return icl_input_embed, tts_pad_embed
-        else:
-            pass
         if text_lens > codec_lens:
             return text_embed[:, :codec_lens] + codec_embed, text_embed[:, codec_lens:]
-        else:
-            pass
         text_embed = torch.cat(
             [text_embed] + [tts_pad_embed] * (codec_lens - text_lens), dim=1
         )
@@ -1285,36 +1223,14 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         ] = set()
         self.code_predictor_spec_graph_pool = None
         self.code_predictor_p16_backend: Literal["host", "conditional"] = "host"
-        self.code_predictor_spec_conditional_opening: (
-            PredictorSpeculativeOpeningGraph | None
-        ) = None
-        self.code_predictor_spec_conditional_round_graphs: list[
-            torch.cuda.CUDAGraph
-        ] = []
-        self.code_predictor_spec_conditional_controller: (
-            ConditionalGraphController | None
-        ) = None
-        self.code_predictor_spec_conditional_state: torch.Tensor | None = None
-        self.code_predictor_spec_conditional_ledger: torch.Tensor | None = None
-        self.code_predictor_spec_conditional_host_state: torch.Tensor | None = None
-        self.code_predictor_spec_conditional_host_ledger: torch.Tensor | None = None
-        self.code_predictor_spec_conditional_event: torch.cuda.Event | None = None
-        self.code_predictor_spec_conditional_pending_frame: (
-            ConditionalPendingSpeculativeFrame | None
-        ) = None
+        self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
         self.code_predictor_spec_conditional_graph_launch_count = 0
-        self.code_predictor_spec_conditional_failed = False
-        self.code_predictor_spec_conditional_opening_audit: (
-            dict[str, torch.Tensor | int] | None
-        ) = None
-        self.code_predictor_spec_conditional_round_audits: dict[
-            int, dict[str, torch.Tensor | int]
-        ] = {}
         self.code_predictor_spec_lm_head_weights: torch.Tensor | None = None
         self.code_predictor_p16_draft: P16DraftRuntime | None = None
         self.code_predictor_p16_draft_sha256: str | None = None
         self.code_predictor_p16_enabled = False
         self.code_predictor_p16_static_fallback_reason: str | None = None
+        self.code_predictor_p16_head_layout_fallback_reason: str | None = None
         self.code_predictor_p16_telemetry: P16WorkerTelemetry | None = None
         self.code_predictor_spec_audit_observer: (
             PredictorSpeculativeAuditObserver | None
@@ -1343,6 +1259,11 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         self.code_predictor_spec_graph_memory_reserved_baseline_bytes: int | None = None
         self.code_predictor_spec_graph_memory_reserved_current_bytes = 0
         self.code_predictor_spec_graph_memory_reserved_growth_bytes = 0
+        self.code_predictor_spec_graph_memory_device_used_baseline_bytes: int | None = (
+            None
+        )
+        self.code_predictor_spec_graph_memory_device_used_current_bytes = 0
+        self.code_predictor_spec_graph_memory_device_used_growth_bytes = 0
         self.code_predictor_spec_graph_memory_budget_exceeded = False
         self.code_predictor_spec_graph_capture_time_ms = 0.0
         self.code_predictor_spec_configuration_time_ms = 0.0
@@ -1386,8 +1307,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         batch_size = len(requests)
         if batch_size > self.sub_temperature_tensor.shape[0]:
             raise RuntimeError("Qwen3-TTS sampling buffers are too small")
-        else:
-            pass
 
         # Note: (Jiaxin Deng) every staged value here is static per request, so
         # an unchanged batch composition can reuse the previous staging wholesale.
@@ -1399,19 +1318,13 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             if rid is None:
                 rids = None
                 break
-            else:
-                pass
             data = sched_req.data
             if data.decode_prep_epoch is None:
                 self.decode_prep_epoch += 1
                 data.decode_prep_epoch = self.decode_prep_epoch
-            else:
-                pass
             rids.append((rid, data.decode_prep_epoch))
         if rids is not None and rids == self.decode_prep_rids:
             return
-        else:
-            pass
         self.decode_prep_rids = None
 
         semantic_seeds: list[int] = []
@@ -1458,13 +1371,9 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                         do_sample,
                     )
                 )
-            else:
-                pass
             request_id = sched_req.request_id
             if request_ids is not None:
                 request_ids.append(request_id)
-            else:
-                pass
             sub_do_samples.append(do_sample)
             # note(ratish): the sampler divides by the temperature, staged clamped
             # so the sub-steps read it without a kernel.
@@ -1478,8 +1387,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             sub_seeds.append(subtalker_seed)
             if do_sample:
                 sample_rows.append(row_idx)
-            else:
-                pass
 
         predictor_vocab_size = int(self.config.code_predictor_config.vocab_size)
         max_top_k, has_top_p, has_unbounded_top_k = predictor_signature_terms(
@@ -1500,8 +1407,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         if batch_size == 0:
             self.decode_prep_rids = rids
             return
-        else:
-            pass
 
         # note(ratish): a pageable source waits for the last step's predictor.
         pin_memory = is_pin_memory_available(self.sub_temperature_tensor.device)
@@ -1522,8 +1427,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 torch.tensor(sub_seeds, dtype=torch.long, pin_memory=pin_memory),
                 non_blocking=True,
             )
-        else:
-            pass
         self.decode_prep_rids = rids
         self.prepare_code_predictor_speculative_workspace()
 
@@ -1547,8 +1450,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         if forward_batch.forward_mode.is_extend():
             last_index = self.extend_last_index(forward_batch, hidden_states.device)
             hidden_states = hidden_states[last_index]
-        else:
-            pass
         logits, _ = self.codec_head(hidden_states)
         # note (ratish): the sampler divides and softmaxes in the logits' own dtype, and
         # FlashInfer's draw needs probabilities that sum to 1; a bf16 row that falls short
@@ -1567,8 +1468,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         extend_seq_lens = forward_batch.extend_seq_lens
         if extend_seq_lens is None:
             return torch.tensor([forward_batch.input_ids.shape[0] - 1], device=device)
-        else:
-            pass
         return torch.cumsum(extend_seq_lens.to(device=device), dim=0) - 1
 
     @torch.no_grad()
@@ -1578,14 +1477,36 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.code_predictor_spec_requested_width == 0
+            and not self.code_predictor_p16_enabled
+            and self.code_predictor_p16_telemetry is None
+        ):
+            if layer0_codes.ndim == 1:
+                layer0_codes = layer0_codes.unsqueeze(1)
+            if talker_hidden.ndim == 2:
+                talker_hidden = talker_hidden.unsqueeze(1)
+            return self.code_predictor_forward_native(
+                layer0_codes, talker_hidden, semantic_positions
+            )
+        result = self.dispatch_code_predictor(
+            layer0_codes, talker_hidden, semantic_positions
+        )
+        if isinstance(result, ConditionalPendingSpeculativeFrame):
+            return self.resolve_code_predictor_conditional_frame(result)
+        return result
+
+    @torch.no_grad()
+    def dispatch_code_predictor(
+        self,
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
         if layer0_codes.ndim == 1:
             layer0_codes = layer0_codes.unsqueeze(1)
-        else:
-            pass
         if talker_hidden.ndim == 2:
             talker_hidden = talker_hidden.unsqueeze(1)
-        else:
-            pass
         if (
             self.code_predictor_spec_requested_width > 0
             or self.code_predictor_p16_telemetry is not None
@@ -1594,59 +1515,45 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             self.code_predictor_output_frame_count += int(
                 layer0_codes.shape[0] * layer0_codes.shape[1]
             )
-        else:
-            pass
         if self.code_predictor_spec_requested_width > 0:
             if self.code_predictor_p16_backend == "conditional":
-                pending_frame = self.launch_code_predictor_conditional_frame(
-                    layer0_codes,
-                    talker_hidden,
-                    semantic_positions,
-                )
-                if pending_frame is not None:
-                    return self.resolve_code_predictor_conditional_frame(pending_frame)
-                else:
-                    pass
-            else:
-                try:
-                    speculative_result = self.code_predictor_forward_speculative(
-                        layer0_codes,
-                        talker_hidden,
-                        semantic_positions,
+                conditional_runtime = self.code_predictor_conditional_runtime
+                if conditional_runtime.pending_frame is not None:
+                    raise RuntimeError("a conditional Predictor frame is still pending")
+                if conditional_runtime.failed:
+                    raise RuntimeError("conditional CodePredictor backend is poisoned")
+            try:
+                if self.code_predictor_p16_backend == "conditional":
+                    speculative_result = self.launch_code_predictor_conditional_frame(
+                        layer0_codes, talker_hidden, semantic_positions
                     )
-                except Exception as error:
-                    if self.code_predictor_p16_enabled:
-                        error_cursor: BaseException | None = error
-                        while error_cursor is not None:
-                            error_text = (
-                                f"{type(error_cursor).__module__}."
-                                f"{type(error_cursor).__name__}: {error_cursor}"
-                            ).lower()
-                            if any(
-                                marker in error_text
-                                for marker in (
-                                    "cuda",
-                                    "device-side assert",
-                                    "illegal memory access",
-                                    "unspecified launch failure",
-                                )
-                            ):
-                                self.code_predictor_spec_cuda_errors += 1
-                                break
-                            else:
-                                pass
-                            error_cursor = error_cursor.__cause__
-                        else:
-                            pass
-                    else:
-                        pass
-                    raise
                 else:
-                    pass
-                if speculative_result is not None:
-                    return speculative_result
-                else:
-                    pass
+                    speculative_result = self.code_predictor_forward_speculative(
+                        layer0_codes, talker_hidden, semantic_positions
+                    )
+            except Exception as error:
+                if self.code_predictor_p16_enabled:
+                    error_cursor: BaseException | None = error
+                    while error_cursor is not None:
+                        error_text = (
+                            f"{type(error_cursor).__module__}."
+                            f"{type(error_cursor).__name__}: {error_cursor}"
+                        ).lower()
+                        if any(
+                            marker in error_text
+                            for marker in (
+                                "cuda",
+                                "device-side assert",
+                                "illegal memory access",
+                                "unspecified launch failure",
+                            )
+                        ):
+                            self.code_predictor_spec_cuda_errors += 1
+                            break
+                        error_cursor = error_cursor.__cause__
+                raise
+            if speculative_result is not None:
+                return speculative_result
             self.code_predictor_spec_native_fallback_count += int(layer0_codes.shape[0])
             self.code_predictor_spec_fallback_reason = (
                 self.code_predictor_spec_fallback_reason
@@ -1657,13 +1564,9 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         elif self.code_predictor_p16_telemetry is not None:
             self.code_predictor_spec_frame_ineligibility_reason = (
                 self.code_predictor_p16_frame_ineligibility_reason(
-                    layer0_codes,
-                    talker_hidden,
-                    semantic_positions,
+                    layer0_codes, talker_hidden, semantic_positions
                 )
             )
-        else:
-            pass
         return self.code_predictor_forward_native(
             layer0_codes, talker_hidden, semantic_positions
         )
@@ -1680,8 +1583,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         if graph_result is not None:
             self.predictor_graph_replay_count += 1
             return graph_result
-        else:
-            pass
         self.predictor_eager_count += 1
         return self.code_predictor_forward_incremental(
             layer0_codes=layer0_codes,
@@ -1697,61 +1598,16 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         semantic_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
         if (
-            self.code_predictor_p16_backend != "conditional"
-            or self.code_predictor_spec_requested_width == 0
+            self.code_predictor_spec_requested_width == 0
+            and not self.code_predictor_p16_enabled
+            and self.code_predictor_p16_telemetry is None
         ):
             return self.code_predictor_forward(
-                layer0_codes,
-                talker_hidden,
-                semantic_positions,
-            )
-        else:
-            pass
-        self.code_predictor_spec_frame_ineligibility_reason = None
-        if layer0_codes.ndim == 1:
-            layer0_codes = layer0_codes.unsqueeze(1)
-        else:
-            pass
-        if talker_hidden.ndim == 2:
-            talker_hidden = talker_hidden.unsqueeze(1)
-        else:
-            pass
-        pending_frame = self.launch_code_predictor_conditional_frame(
-            layer0_codes,
-            talker_hidden,
-            semantic_positions,
-        )
-        if pending_frame is not None:
-            if (
-                self.code_predictor_spec_requested_width > 0
-                or self.code_predictor_p16_telemetry is not None
-            ):
-                self.code_predictor_output_frame_count += int(
-                    layer0_codes.shape[0] * layer0_codes.shape[1]
-                )
-            else:
-                pass
-            return pending_frame
-        else:
-            if (
-                self.code_predictor_spec_requested_width > 0
-                or self.code_predictor_p16_telemetry is not None
-            ):
-                self.code_predictor_output_frame_count += int(
-                    layer0_codes.shape[0] * layer0_codes.shape[1]
-                )
-            else:
-                pass
-            self.code_predictor_spec_native_fallback_count += int(layer0_codes.shape[0])
-            self.code_predictor_spec_fallback_reason = (
-                self.code_predictor_spec_fallback_reason
-                or self.code_predictor_spec_frame_ineligibility_reason
-                or self.code_predictor_p16_static_fallback_reason
-                or "unsupported-predictor-capability"
-            )
-            return self.code_predictor_forward_native(
                 layer0_codes, talker_hidden, semantic_positions
             )
+        return self.dispatch_code_predictor(
+            layer0_codes, talker_hidden, semantic_positions
+        )
 
     def predictor_graph_stats(self) -> PredictorGraphStats:
         return {
@@ -1780,8 +1636,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             # Note: (Jiaxin Deng) mirrors the backbone's default capture list
             # ([1, 2, 4, 8, 12, 16] at max_running_requests=16).
             raw_batch_sizes = (1, 2, 4, *range(8, int(max_batch_size) + 1, 4))
-        else:
-            pass
         normalized = sorted(
             {
                 int(batch_size)
@@ -1791,16 +1645,12 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         )
         if not normalized or normalized[-1] < int(max_batch_size):
             normalized.append(int(max_batch_size))
-        else:
-            pass
         return tuple(normalized)
 
     def predictor_graph_bucket_size(self, batch_size: int) -> int | None:
         for bucket_size in self.predictor_graph_batch_sizes:
             if bucket_size >= batch_size:
                 return bucket_size
-            else:
-                pass
         return None
 
     def predictor_graph_signature(
@@ -1811,29 +1661,17 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         if semantic_positions is not None:
             if semantic_positions.device != self.predictor_device:
                 return None
-            else:
-                pass
             if (
                 semantic_positions.ndim not in (1, 2)
                 or semantic_positions.shape[0] != batch_size
             ):
                 return None
-            else:
-                pass
             if semantic_positions.ndim == 2 and semantic_positions.shape[1] != 1:
                 return None
-            else:
-                pass
-        else:
-            pass
         if not self.sub_has_sampled_rows:
             return ("argmax", 0, False, False, False)
-        else:
-            pass
         if semantic_positions is None:
             return None
-        else:
-            pass
         return (
             "sampled",
             int(self.sub_sampled_max_top_k),
@@ -1844,7 +1682,10 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
 
     @contextmanager
     def predictor_graph_capture_state(
-        self, bucket_size: int, signature: PredictorGraphSignature
+        self,
+        bucket_size: int,
+        signature: PredictorGraphSignature,
+        sampling_state: tuple[float, float, int, bool, int] | None = None,
     ) -> Generator[None, None, None]:
         saved = (
             self.sub_batch_size,
@@ -1854,6 +1695,23 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             self.sub_sampled_has_unbounded_top_k,
             self.sub_has_argmax_rows,
         )
+        if sampling_state is None:
+            saved_sampling_tensors = None
+            saved_speculative_seed = None
+        else:
+            if self.sub_speculative_seed_tensor is None:
+                raise RuntimeError("speculative capture seed storage is unavailable")
+            saved_sampling_tensors = tuple(
+                tensor[:bucket_size].clone()
+                for tensor in (
+                    self.sub_temperature_tensor,
+                    self.sub_top_p_tensor,
+                    self.sub_top_k_tensor,
+                    self.sub_sampling_seed_tensor,
+                    self.sub_do_sample_tensor,
+                )
+            )
+            saved_speculative_seed = self.sub_speculative_seed_tensor.clone()
         try:
             self.sub_batch_size = bucket_size
             self.sub_has_sampled_rows = signature[0] == "sampled"
@@ -1864,6 +1722,15 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 self.sub_sampled_has_unbounded_top_k,
                 self.sub_has_argmax_rows,
             ) = signature
+            if sampling_state is not None:
+                temperature, top_p, top_k, do_sample, seed = sampling_state
+                self.sub_temperature_tensor[:bucket_size].fill_(temperature)
+                self.sub_top_p_tensor[:bucket_size].fill_(top_p)
+                self.sub_top_k_tensor[:bucket_size].fill_(top_k)
+                self.sub_sampling_seed_tensor[:bucket_size].fill_(seed)
+                self.sub_do_sample_tensor[:bucket_size].fill_(do_sample)
+                assert self.sub_speculative_seed_tensor is not None
+                self.sub_speculative_seed_tensor.fill_(seed)
             yield
         finally:
             (
@@ -1874,28 +1741,38 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 self.sub_sampled_has_unbounded_top_k,
                 self.sub_has_argmax_rows,
             ) = saved
+            if saved_sampling_tensors is not None:
+                for tensor, saved_tensor in zip(
+                    (
+                        self.sub_temperature_tensor,
+                        self.sub_top_p_tensor,
+                        self.sub_top_k_tensor,
+                        self.sub_sampling_seed_tensor,
+                        self.sub_do_sample_tensor,
+                    ),
+                    saved_sampling_tensors,
+                    strict=True,
+                ):
+                    tensor[:bucket_size].copy_(saved_tensor)
+                assert saved_speculative_seed is not None
+                assert self.sub_speculative_seed_tensor is not None
+                self.sub_speculative_seed_tensor.copy_(saved_speculative_seed)
 
     def predictor_graph_memory_pool(self):
         # Note: (Jiaxin Deng) one shared pool across keys; private per-graph
         # pools would retain intermediates per key and scale with diversity.
         if self.predictor_graph_pool is None:
             self.predictor_graph_pool = self.predictor_device_module.graph_pool_handle()
-        else:
-            pass
         return self.predictor_graph_pool
 
     def resolve_predictor_graph_enabled(self) -> bool:
         # Device first: a device that cannot record answers without published config.
         if current_platform.get_device_graph_backend(self.predictor_device) is None:
             return False
-        else:
-            pass
         # Note: (Jiaxin Deng) capture under TP would record collectives; the
         # graphed chain is only validated single-rank, so TP stays eager.
         if int(get_parallel().tp_size) != 1:
             return False
-        else:
-            pass
         override = predictor_graph_env_override()
         if override is None:
             should_capture = current_platform.enable_tts_predictor_graph()
@@ -1903,8 +1780,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             should_capture = override
         if not should_capture:
             return False
-        else:
-            pass
         return not bool(get_exec().graph.disable_cuda_graph)
 
     def capture_predictor_graphs(
@@ -1922,12 +1797,8 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         a sampled row and an argmax row."""
         if self.predictor_graph_enabled is None:
             self.predictor_graph_enabled = self.resolve_predictor_graph_enabled()
-        else:
-            pass
         if not self.predictor_graph_enabled:
             return 0
-        else:
-            pass
         signatures: list[PredictorGraphSignature]
         if do_sample:
             max_top_k, has_top_p, has_unbounded_top_k = predictor_signature_terms(
@@ -1947,13 +1818,9 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             for bucket_size in reversed(self.predictor_graph_batch_sizes):
                 if signature[4] and bucket_size < 2:
                     continue
-                else:
-                    pass
                 key = (bucket_size, *signature)
                 if key in self.predictor_graphs:
                     continue
-                else:
-                    pass
                 self.predictor_graphs[key] = self.capture_predictor_graph(
                     bucket_size, signature
                 )
@@ -1983,8 +1850,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         backend = current_platform.get_device_graph_backend(device)
         if self.predictor_capture_stream is None:
             self.predictor_capture_stream = module.Stream(device=device)
-        else:
-            pass
         capture_stream = self.predictor_capture_stream
         current_stream = module.current_stream(device)
         graph = PredictorDecodeGraph(
@@ -2034,20 +1899,14 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                     captured.reset()
                 except Exception:
                     pass
-            else:
-                pass
             raise
         finally:
             current_stream.wait_stream(capture_stream)
             if gc_was_enabled:
                 gc.enable()
-            else:
-                pass
         graph.graph = captured
         if graph.result_codes is None or graph.summed_embeddings is None:
             raise RuntimeError("Qwen3-TTS predictor graph captured no outputs")
-        else:
-            pass
         return graph
 
     def predictor_forward_graphed(
@@ -2058,49 +1917,29 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
     ) -> Tuple[torch.Tensor, torch.Tensor] | None:
         if self.predictor_graph_enabled is None:
             self.predictor_graph_enabled = self.resolve_predictor_graph_enabled()
-        else:
-            pass
         if not self.predictor_graph_enabled:
             return None
-        else:
-            pass
         batch_size, seq_len = layer0_codes.shape
         if seq_len != 1 or batch_size == 0:
             return None
-        else:
-            pass
         if layer0_codes.dtype not in (torch.int, torch.long):
             return None
-        else:
-            pass
         graph_device = self.predictor_device
         if layer0_codes.device != graph_device or talker_hidden.device != graph_device:
             return None
-        else:
-            pass
         if batch_size != self.sub_batch_size:
             return None
-        else:
-            pass
         if self.predictor_device_module.is_current_stream_capturing():
             return None
-        else:
-            pass
         signature = self.predictor_graph_signature(batch_size, semantic_positions)
         if signature is None:
             return None
-        else:
-            pass
         bucket_size = self.predictor_graph_bucket_size(batch_size)
         if bucket_size is None:
             return None
-        else:
-            pass
         key = (bucket_size, *signature)
         if key in self.predictor_graph_disabled:
             return None
-        else:
-            pass
         graph = self.predictor_graphs.get(key)
         if graph is None:
             lazy_keys = len(self.predictor_graphs) - self.predictor_graph_startup_count
@@ -2115,11 +1954,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                         lazy_keys,
                         key,
                     )
-                else:
-                    pass
                 return None
-            else:
-                pass
             try:
                 graph = self.capture_predictor_graph(bucket_size, signature)
             except Exception:
@@ -2137,14 +1972,10 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                         "after %d capture failures",
                         self.predictor_graph_failure_count,
                     )
-                else:
-                    pass
                 return None
             self.predictor_graphs[key] = graph
             self.predictor_graph_capture_count += 1
             logger.info("Captured Qwen3-TTS predictor graph for key=%s", key)
-        else:
-            pass
         result = graph.replay(layer0_codes, talker_hidden, semantic_positions)
         return result
 
@@ -2156,12 +1987,8 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if layer0_codes.ndim == 1:
             layer0_codes = layer0_codes.unsqueeze(1)
-        else:
-            pass
         if talker_hidden.ndim == 2:
             talker_hidden = talker_hidden.unsqueeze(1)
-        else:
-            pass
 
         batch_size, seq_len = layer0_codes.shape
         semantic_positions = self.normalize_semantic_positions(
@@ -2178,8 +2005,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         embedding_buffer = getattr(self, "predictor_embedding_buffer", None)
         if embedding_buffer is not None:
             embedding_buffer = embedding_buffer[:batch_size]
-        else:
-            pass
         projected_tables = self.predictor_projected_embeddings
         if projected_tables is None:
             projected_buffer = None
@@ -2256,8 +2081,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                         cache_len=cache_len,
                     )
                     cache_len += 1
-                else:
-                    pass
         return result_codes, summed_embeddings
 
     def sample_subtalker_embedding(
@@ -2377,15 +2200,9 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             if base.ndim == 2:
                 if base.shape != (batch_size, seq_len):
                     raise ValueError("Qwen3-TTS subtalker positions shape mismatch")
-                else:
-                    pass
                 return base
-            else:
-                pass
             if base.ndim != 1 or base.shape[0] != batch_size:
                 raise ValueError("Qwen3-TTS subtalker positions shape mismatch")
-            else:
-                pass
         offsets = torch.arange(seq_len, device=device, dtype=torch.long)
         return base.unsqueeze(1) + offsets.unsqueeze(0)
 
@@ -2407,18 +2224,12 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
     ) -> torch.Tensor:
         if logits.shape[0] == 0:
             return torch.empty((0,), device=logits.device, dtype=torch.long)
-        else:
-            pass
         batch_size = int(logits.shape[0])
         if batch_size > self.sub_batch_size:
             raise RuntimeError("Qwen3-TTS subtalker sampling buffers are too small")
-        else:
-            pass
 
         if not self.sub_has_sampled_rows:
             return torch.argmax(logits, dim=-1).to(dtype=torch.long)
-        else:
-            pass
 
         sampled_tokens = self.sample_subtalker_token_seeded(
             logits,
@@ -2426,8 +2237,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         )
         if not self.sub_has_argmax_rows:
             return sampled_tokens
-        else:
-            pass
         argmax_tokens = torch.argmax(logits, dim=-1).to(dtype=torch.long)
         return torch.where(
             self.sub_do_sample_tensor[:batch_size],
@@ -2457,8 +2266,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             or batch_size > self.sub_batch_size
         ):
             return False
-        else:
-            pass
         return sample_codes_and_gather_codec_embedding(
             logits,
             self.sub_temperature_tensor[:batch_size],
@@ -2504,10 +2311,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             )
             if fused_sampled is not None:
                 return fused_sampled.to(torch.long)
-            else:
-                pass
-        else:
-            pass
 
         scores = logits.float() / temperatures.unsqueeze(1)
         if max_top_k > 0 and max_top_k < vocab_size and not has_unbounded_top_k:
@@ -2518,10 +2321,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 )
                 if sampled is not None:
                     return sampled
-                else:
-                    pass
-            else:
-                pass
             rank = torch.arange(max_top_k, device=logits.device).unsqueeze(0)
             keep_top_k = rank < top_ks.unsqueeze(1)
             sorted_scores = sorted_scores.masked_fill(~keep_top_k, -float("inf"))
@@ -2541,8 +2340,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             ) & active_top_p.unsqueeze(1)
             remove[:, 0] = False
             sorted_probs = sorted_probs.masked_fill(remove, -float("inf"))
-        else:
-            pass
         sorted_probs = sorted_probs.masked_fill(~keep_top_k, -float("inf"))
         sorted_logprobs = torch.where(
             sorted_probs > 0,
@@ -2556,8 +2353,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             and sorted_logprobs.shape[1] <= 2048
         ):
             return sample_sorted(sorted_logprobs, sorted_idx, seeds, sub_positions)
-        else:
-            pass
         sampled = sample_from_sorted_logprobs_with_seed_small_k(
             sorted_logprobs,
             sorted_idx,
@@ -2566,8 +2361,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         )
         if sampled is not None:
             return sampled.to(torch.long)
-        else:
-            pass
 
         sampled_rank = sample_seeded_categorical(
             sorted_logprobs,
@@ -2589,13 +2382,9 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             raise ValueError(
                 "Predictor embeddings must have shape [batch, tokens, hidden]"
             )
-        else:
-            pass
         if self.code_predictor_spec_correction_forward_watch:
             self.code_predictor_spec_standalone_correction_forward_count += 1
             self.code_predictor_spec_correction_forward_watch = False
-        else:
-            pass
         num_tokens, hidden_size = token_embeds.shape[1:]
         expected_hidden_size = int(
             self.code_predictor.model.layers[0].input_layernorm.weight.shape[0]
@@ -2604,8 +2393,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             raise ValueError(
                 "Predictor embedding hidden size does not match model layer weights"
             )
-        else:
-            pass
         if num_tokens == 1:
             positions = self.predictor_position_rows[cache_len, :batch_size]
             cache_slots = self.predictor_cache_slots[cache_len, :batch_size]
@@ -2646,8 +2433,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             return self.code_predictor.model.norm(hidden_states).view(
                 batch_size, num_tokens, hidden_size
             )
-        else:
-            pass
         fused = self.predictor_fused_layers
         if fused is not None and fused.covers(num_rows):
             return fused.forward(
@@ -2660,8 +2445,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 k_cache=self.predictor_k_cache,
                 v_cache=self.predictor_v_cache,
             )
-        else:
-            pass
         self.code_predictor_generic_forward_count += 1
         # note(ratish): 2D rows for the fused add and norm, which every
         # backend's kernel expects and which writes both operands in place.
@@ -2707,33 +2490,23 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             raise ValueError(
                 "packed Predictor embeddings must have shape [batch, width, hidden]"
             )
-        else:
-            pass
         if positions.shape != (batch_size * token_embeds.shape[1],):
             raise ValueError("packed Predictor positions must align with query rows")
         elif positions.dtype not in (torch.int32, torch.int64):
             raise ValueError("packed Predictor positions must use an integer dtype")
-        else:
-            pass
         if (
             token_embeds.device != self.predictor_device
             or positions.device != self.predictor_device
         ):
             raise ValueError("packed Predictor tensors must use the Predictor device")
-        else:
-            pass
         fused = self.predictor_fused_layers
         packed_rows = batch_size * token_embeds.shape[1]
         if fused is None or not fused.covers(packed_rows):
             raise RuntimeError("packed Predictor fused scratch capacity is unavailable")
-        else:
-            pass
         if token_embeds.shape[2] != fused.shape.hidden_size:
             raise ValueError(
                 "packed Predictor hidden size does not match fused layer weights"
             )
-        else:
-            pass
         attention = self.code_predictor.model.layers[0].self_attn
         if (
             token_embeds.shape[1]
@@ -2741,8 +2514,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             > ATTENTION_ROWS
         ):
             raise RuntimeError("packed Predictor exceeds fused attention tile capacity")
-        else:
-            pass
         return fused.forward_packed(
             layers=self.code_predictor.model.layers,
             final_norm=self.code_predictor.model.norm,
@@ -2799,8 +2570,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 out=residual_2d,
             )
             return residual
-        else:
-            pass
 
         attn_output, _ = o_proj(attn_input)
         return residual + attn_output.reshape(
@@ -2868,8 +2637,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             self.predictor_v_cache[layer_idx, :batch_size, cache_len:end].copy_(
                 v.view(batch_size, num_tokens, attn.num_kv_heads, attn.head_dim)
             )
-        else:
-            pass
         q = q.reshape(batch_size, num_tokens, attn.num_heads, attn.head_dim).transpose(
             1, 2
         )
@@ -2927,8 +2694,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 param = params_dict[param_name]
                 param.weight_loader(param, loaded_weight, codebook_index)
                 continue
-            else:
-                pass
 
             handled = False
             for param_name, weight_name, shard_id in stacked_params:
@@ -2938,19 +2703,11 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                         param.weight_loader(param, loaded_weight, shard_id)
                         handled = True
                         break
-                    else:
-                        pass
-                else:
-                    pass
             if handled:
                 continue
-            else:
-                pass
             param = params_dict.get(target)
             if param is not None:
                 param.weight_loader(param, loaded_weight)
-            else:
-                pass
         self.post_load_weights()
 
     @torch.no_grad()
@@ -2958,9 +2715,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         """Rebuild the projected codec tables; the loaders call this after every
         weight load."""
         self.copy_code_predictor_spec_lm_head_weights()
-        if self.predictor_projected_embeddings is None:
-            pass
-        else:
+        if self.predictor_projected_embeddings is not None:
             for table, codec_table in zip(
                 self.predictor_projected_embeddings,
                 self.code_predictor.model.codec_embedding.weight,
@@ -2984,8 +2739,6 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                     f"Qwen3-TTS CuTeDSL decode: talker={self.model.cutedsl_layers is not None}, "
                     f"predictor={self.predictor_cutedsl_layers is not None}; token rows <=32"
                 )
-        else:
-            pass
 
 
 EntryClass = Qwen3TTSTalker

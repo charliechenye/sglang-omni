@@ -17,7 +17,13 @@ PredictorGraphSignature: TypeAlias = tuple[
     Literal["argmax", "sampled"], int, bool, bool, bool
 ]
 PredictorSpeculativeRoundGraphKey: TypeAlias = tuple[
-    int, int, int, PredictorGraphSignature
+    int,
+    int,
+    int,
+    PredictorGraphSignature,
+    Literal["split_top_k"] | None,
+    Literal["split_top_k"],
+    Literal["compact"],
 ]
 
 
@@ -29,8 +35,6 @@ def compact_candidate_view(
         raise ValueError("candidate storage and requested view dimensions are invalid")
     elif candidate_count > storage.shape[1] or row_count > storage.shape[0]:
         raise ValueError("candidate view exceeds its reserved capacity")
-    else:
-        pass
     return storage.view(-1)[: row_count * candidate_count].view(
         row_count, candidate_count
     )
@@ -44,8 +48,6 @@ def compact_scratch_view(
         raise ValueError("scratch storage and requested view dimensions are invalid")
     elif row_count > storage.shape[0] or columns_per_row > storage.shape[1]:
         raise ValueError("scratch view exceeds its reserved capacity")
-    else:
-        pass
     return storage.view(-1)[: row_count * columns_per_row].view(
         row_count, columns_per_row
     )
@@ -105,12 +107,8 @@ class PredictorSpeculativeWorkspace:
             raise ValueError("P16 speculative workspace supports batch size one")
         elif candidate_width <= 0 or split_top_k_chunks <= 0:
             raise ValueError("workspace candidate dimensions must be positive")
-        else:
-            pass
         if not 1 <= max_verify_width <= 4:
             raise ValueError("workspace verification width must be in [1, 4]")
-        else:
-            pass
         self.max_batch_size = max_batch_size
         self.max_verify_width = max_verify_width
         self.vocab_size = vocab_size
@@ -241,8 +239,6 @@ class PredictorSpeculativeWorkspace:
                     device=device,
                     dtype=torch.int64,
                 )
-            else:
-                pass
             self.rounds[verify_width] = PredictorSpeculativeRoundWorkspace(
                 verify_width=verify_width,
                 proposal_width=proposal_width,
@@ -292,12 +288,8 @@ class PredictorSpeculativeWorkspace:
         ]
         if self.uniforms is not None:
             tensors.append(self.uniforms)
-        else:
-            pass
         if self.rng_pool is not None:
             tensors.append(self.rng_pool)
-        else:
-            pass
         for round_workspace in self.rounds.values():
             tensors.extend(
                 (
@@ -334,8 +326,6 @@ class PredictorSpeculativeWorkspace:
             )
             if round_workspace.split_candidate_keys is not None:
                 tensors.append(round_workspace.split_candidate_keys)
-            else:
-                pass
         return tensors
 
     @property

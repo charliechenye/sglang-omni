@@ -49,6 +49,7 @@ from sglang_omni.models.qwen3_tts.speculative_draft import (
     load_p16_draft_checkpoint,
 )
 from sglang_omni.models.qwen3_tts.speculative_execution import (
+    P16_CAPTURE_SEED,
     PredictorSpeculativeAuditObserver,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16WorkerTelemetry
@@ -74,8 +75,6 @@ if current_platform.is_npu():
         NPUPagedTokenToKVPoolAllocator,
     )
     from sglang.srt.layers.sampler import multinomial_with_seed
-else:
-    pass
 
 if TYPE_CHECKING:
     from qwen_tts import Qwen3TTSModel
@@ -83,8 +82,6 @@ if TYPE_CHECKING:
     from sglang_omni.models.qwen3_tts.prompt_frontend import Qwen3TTSPromptFrontend
     from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
     from sglang_omni.scheduling.omni_scheduler import OmniScheduler
-else:
-    pass
 
 
 logger = logging.getLogger(__name__)
@@ -131,13 +128,9 @@ def p16_model_fallback_reason(
 def p16_conditional_cuda_fallback_reason(cuda_version: str | None) -> str | None:
     if cuda_version is None:
         return P16_CONDITIONAL_CUDA_VERSION_FALLBACK
-    else:
-        pass
     version_parts = cuda_version.split(".")
     if len(version_parts) < 2 or not all(part.isdigit() for part in version_parts[:2]):
         return P16_CONDITIONAL_CUDA_VERSION_FALLBACK
-    else:
-        pass
     if (
         tuple(int(part) for part in version_parts[:2])
         < P16_CONDITIONAL_MIN_CUDA_VERSION
@@ -150,16 +143,10 @@ def p16_conditional_cuda_fallback_reason(cuda_version: str | None) -> str | None
 def is_truthy(value: object) -> bool:
     if isinstance(value, bool):
         return value
-    else:
-        pass
     if isinstance(value, int):
         return value != 0
-    else:
-        pass
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "y", "on"}
-    else:
-        pass
     return False
 
 
@@ -169,8 +156,6 @@ def prepare_npu_kernels(
     """Warm allocation and seeded sampling with the resolved pool and vocabulary."""
     if not isinstance(allocator, NPUPagedTokenToKVPoolAllocator):
         return
-    else:
-        pass
     assert max_running_requests > 0
     assert vocab_size > 0
     started = time.perf_counter()
@@ -193,8 +178,6 @@ def prepare_npu_kernels(
             do_not_specialize=["free_page_ptr", "max_num_extend_tokens"],
         )
         allocator_kernels.alloc_extend_kernel = kernel
-    else:
-        pass
 
     device = allocator.free_pages.device
     page_size = allocator.page_size
@@ -340,8 +323,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         qwen_tts = importlib.import_module("qwen_tts")
         if not hasattr(qwen_tts, "Qwen3TTSModel"):
             raise ImportError("qwen_tts does not expose Qwen3TTSModel")
-        else:
-            pass
 
         return super().resolve_checkpoint(model_path)
 
@@ -388,8 +369,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         if model_type in {"base", "custom_voice"}:
             # note (Zhuofeng-Li): full prefill avoids host launches between layers.
             defaults["cuda_graph_backend_prefill"] = CudaGraphBackend.FULL
-        else:
-            pass
         return defaults
 
     def customize_server_args(self, server_args: ServerArgs) -> None:
@@ -400,8 +379,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             or not prefill.bs
         ):
             return
-        else:
-            pass
         prefill_fields: dict[str, list[int] | int] = {}
         # note (luojiaxuan): ladders deferred to SGLang can still omit bucket 1 and force cached single-token prefills to run eagerly.
         if (
@@ -410,8 +387,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             and "bs" not in nested_prefill_overrides(self.server_args_overrides)
         ):
             prefill_fields["bs"] = [1, *prefill.bs]
-        else:
-            pass
         # note (ratish): fa3 runs a split KV combine over every request slot, so only
         # fa4 holds every running request; fa3 keeps SGLang's slot count.
         if (
@@ -420,8 +395,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             and attention_backends_of(cfg)[0] == "fa4"
         ):
             prefill_fields["full_prefill_max_req"] = cfg.max_running_requests
-        else:
-            pass
         if prefill_fields:
             override_server_args(
                 server_args,
@@ -430,8 +403,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                     cfg.cuda_graph_config, Phase.PREFILL, **prefill_fields
                 ),
             )
-        else:
-            pass
 
     def before_memory_pool(
         self,
@@ -453,8 +424,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         p16_enable_value = os.environ.get(P16_ENABLE_ENV)
         if p16_enable_value not in (None, "0", "1"):
             raise ValueError(f"{P16_ENABLE_ENV} must be 0 or 1")
-        else:
-            pass
         p16_enabled = p16_enable_value == "1"
         p16_backend_value = os.environ.get(P16_BACKEND_ENV, "host")
         if p16_backend_value == "host":
@@ -478,8 +447,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 num_code_groups=int(model.config.num_code_groups),
                 vocab_size=int(model.config.code_predictor_config.vocab_size),
             )
-        else:
-            pass
         if p16_static_fallback_reason is None and (
             p16_enabled or telemetry_path is not None
         ):
@@ -501,10 +468,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 p16_static_fallback_reason = "cuda-graph-unavailable"
             elif model.predictor_cutedsl_layers is not None:
                 p16_static_fallback_reason = "unsupported-predictor-backend"
-            else:
-                pass
-        else:
-            pass
         if (
             p16_enabled
             and p16_backend == "conditional"
@@ -513,8 +476,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             p16_static_fallback_reason = p16_conditional_cuda_fallback_reason(
                 torch.version.cuda
             )
-        else:
-            pass
         model.code_predictor_p16_static_fallback_reason = p16_static_fallback_reason
         draft_loaded = False
         loaded_draft_sha256: str | None = None
@@ -526,16 +487,10 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 or p16_model_config.get("tts_model_size") != "1b7"
             ):
                 p16_fallback_reason = "unsupported-model"
-            else:
-                pass
-        else:
-            pass
         if p16_enabled and p16_backend == "conditional" and p16_fallback_reason:
             raise RuntimeError(
                 f"P16 conditional backend is unsupported: {p16_fallback_reason}"
             )
-        else:
-            pass
         if p16_enabled and p16_fallback_reason is None:
             draft_path = os.environ.get(P16_DRAFT_PATH_ENV)
             draft_sha256 = os.environ.get(P16_DRAFT_SHA256_ENV)
@@ -543,8 +498,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 raise ValueError(
                     f"{P16_DRAFT_PATH_ENV} and {P16_DRAFT_SHA256_ENV} are required when P16 is eligible"
                 )
-            else:
-                pass
             draft_checkpoint = load_p16_draft_checkpoint(draft_path, draft_sha256)
             draft_loaded = True
             loaded_draft_sha256 = draft_checkpoint.sha256
@@ -552,8 +505,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             projected_tables = model.predictor_projected_embeddings
             if projected_tables is None:
                 raise RuntimeError("P16 requires projected codec embedding tables")
-            else:
-                pass
             model.code_predictor_p16_draft = P16DraftRuntime.create(
                 draft_checkpoint,
                 projected_tables,
@@ -569,8 +520,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                     model.code_predictor_spec_fallback_reason
                     or "unsupported-predictor-capability"
                 )
-            else:
-                pass
         else:
             model.code_predictor_p16_draft = None
             model.code_predictor_p16_enabled = False
@@ -581,8 +530,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 logger.warning(
                     f"P16 enabled but this Qwen3-TTS worker will use native Predictor decoding: {p16_fallback_reason}"
                 )
-            else:
-                pass
         if telemetry_path is not None:
             model.code_predictor_p16_telemetry = P16WorkerTelemetry(
                 telemetry_path,
@@ -609,8 +556,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             # note (ratish): the probe runs this thread's first GEMM on the device, and a cuBLAS workspace made inside its float32 activations keeps them reserved when the KV pool is sized.
             if current_platform.is_cuda():
                 torch.cuda.current_blas_handle()
-            else:
-                pass
             self.silence_codec_ids = derive_silence_codec_ids(speech_tokenizer, device)
             logger.info(
                 f"Qwen3-TTS masks {self.silence_codec_ids.numel()} silence codec ids "
@@ -644,15 +589,11 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         )
         if disable_cuda_graph:
             return
-        else:
-            pass
         if model.speaker_encoder_graph_runner is not None:
             model.speaker_encoder_graph_runner.capture(
                 self.reference_encoder_cuda_graph_bucket_frames,
                 speech_tokenizer.model.encode_downsample_rate,
             )
-        else:
-            pass
         # note(ratish): the bucket warmups also build cuDNN's attention plans,
         # which otherwise land inside the first serving step of each batch size.
         subtalker = request_builders.resolve_subtalker_sampling(
@@ -662,17 +603,18 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             model.set_code_predictor_speculative_audit_observer(
                 self.speculative_audit_observer
             )
-        else:
-            pass
         model.capture_predictor_graphs(
             do_sample=subtalker.do_sample,
             top_k=subtalker.top_k,
             top_p=subtalker.top_p,
         )
         if model.code_predictor_p16_enabled and p16_backend == "conditional":
-            model.capture_code_predictor_conditional_graphs()
-        else:
-            pass
+            with model.predictor_graph_capture_state(
+                1,
+                ("sampled", 50, False, False, False),
+                sampling_state=(0.9, 1.0, 50, True, P16_CAPTURE_SEED),
+            ):
+                model.capture_code_predictor_conditional_graphs()
 
     def setup_model(
         self,
@@ -690,8 +632,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
     def adjust_overrides(self, overrides: dict[str, object]) -> None:
         if is_truthy(overrides.get("enable_torch_compile", False)):
             raise ValueError("Qwen3-TTS torch.compile is not supported")
-        else:
-            pass
         if (
             current_platform.is_xpu()
             and self.device.split(":")[0] == "xpu"
@@ -700,8 +640,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             and overrides.get("decode_attention_backend") is None
         ):
             overrides["attention_backend"] = "intel_xpu"
-        else:
-            pass
         # note (ratish): fa4 avoids fa3's per-slot split KV combine but runs FP8 KV only
         # on SM100, so a quantized KV cache keeps the default backend.
         prefill_backend = nested_prefill_overrides(overrides).get(
@@ -715,8 +653,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             and get_platform().is_sm90
         ):
             overrides["prefill_attention_backend"] = "fa4"
-        else:
-            pass
 
     def post_scheduler_setup(
         self, scheduler: OmniScheduler[Qwen3TTSSGLangRequestData], model_runner: object
@@ -731,8 +667,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 running,
                 scheduler.tp_worker.model_runner.model.vocab_size,
             )
-        else:
-            pass
         pool = scheduler.tp_worker.model_runner.token_to_kv_pool
         k_bytes, v_bytes = pool.get_kv_size_bytes()
         logger.info(
@@ -798,10 +732,6 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             if telemetry is not None:
                 telemetry.close()
                 talker_model.code_predictor_p16_telemetry = None
-            else:
-                pass
-        else:
-            pass
 
     def cleanup_build_failure(self) -> None:
         self.close_predictor_backend()
@@ -814,9 +744,5 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 telemetry = talker_model.code_predictor_p16_telemetry
                 if telemetry is not None:
                     telemetry.discard_request(request_id)
-                else:
-                    pass
-            else:
-                pass
 
         return abort_request
