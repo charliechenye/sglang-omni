@@ -11,6 +11,7 @@ frames resolve at output finalization.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestD
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalPendingSpeculativeFrame,
 )
+from sglang_omni.models.qwen3_tts.speculative_telemetry import P16FrameTelemetry
 from sglang_omni.scheduling.types import RequestOutput
 
 EOS = 42
@@ -183,6 +185,13 @@ def test_conditional_frame_resolves_once_before_outputs_are_published():
     assert resolved_frames == []
     assert requests[0].data.output_codes == []
 
+    with pytest.raises(RuntimeError, match="frame is still pending"):
+        runner.collect_codes(
+            SimpleNamespace(next_token_ids=None), forward_batch, object(), requests
+        )
+    assert runner.pending_conditional_frame_publication is not None
+    assert runner.has_pending_code_step is True
+
     runner.post_process_outputs(
         result,
         SimpleNamespace(requests=requests),
@@ -255,6 +264,9 @@ def test_conditional_completion_error_prevents_code_and_feedback_publication():
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None = None,
     ) -> ConditionalPendingSpeculativeFrame:
+        assert layer0_codes.shape == (1, 1)
+        assert talker_hidden.shape == (1, 1, 2)
+        assert semantic_positions is not None
         return pending_frame
 
     def fail_receipt(frame: ConditionalPendingSpeculativeFrame) -> None:
@@ -289,6 +301,137 @@ def test_conditional_completion_error_prevents_code_and_feedback_publication():
     assert requests[0].data.output_codes == []
     assert requests[0].data.pending_feedback_queue == []
     assert runner.pending_conditional_frame_publication is None
+
+
+@pytest.mark.parametrize(
+    ("completion", "token_id", "middle_chunks"),
+    [("middle", 7, 1), ("eos", EOS, 0), ("cancel", 7, 0)],
+)
+def test_discarded_conditional_frames_resolve_without_publication(
+    completion: Literal["middle", "eos", "cancel"],
+    token_id: int,
+    middle_chunks: int,
+) -> None:
+    result, forward_batch, requests = step(torch.tensor([token_id], dtype=torch.long))
+    requests[0].data.req.inflight_middle_chunks = middle_chunks
+    pending_frame = ConditionalPendingSpeculativeFrame(
+        output_codes=torch.tensor([[[7], [8], [9]]], dtype=torch.long),
+        summed_embeddings=torch.tensor([[[0.7, 0.8]]]),
+        host_state=torch.zeros(3, dtype=torch.int32),
+        host_ledger=torch.zeros((14, 9), dtype=torch.long),
+        completion_event=FakeCompletionEvent(),
+    )
+    resolved_frames: list[ConditionalPendingSpeculativeFrame] = []
+
+    def launch_async(
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None = None,
+    ) -> ConditionalPendingSpeculativeFrame:
+        assert layer0_codes.shape == (1, 1)
+        assert talker_hidden.shape == (1, 1, 2)
+        assert semantic_positions is not None
+        return pending_frame
+
+    def resolve_frame(frame: ConditionalPendingSpeculativeFrame) -> None:
+        resolved_frames.append(frame)
+
+    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
+    runner.has_pending_code_step = False
+    runner.token_id_host_bufs = None
+    runner.token_id_host_slot = 0
+    runner.token_id_events = []
+    runner.token_id_event_slot = 0
+    runner.codes_event_module = None
+    runner.model = SimpleNamespace(
+        config=SimpleNamespace(codec_eos_token_id=EOS),
+        code_predictor_p16_enabled=True,
+        code_predictor_p16_backend="conditional",
+        code_predictor_p16_telemetry=None,
+        code_predictor_forward_async=launch_async,
+        resolve_code_predictor_conditional_frame=resolve_frame,
+        output_codes=pending_frame.output_codes,
+        output_embeds=pending_frame.summed_embeddings[:, 0],
+    )
+
+    runner.collect_codes(result, forward_batch, object(), requests)
+    if completion == "cancel":
+        runner.on_request_terminal(requests[0].request_id, succeeded=False)
+    else:
+        outputs = {
+            requests[0].request_id: RequestOutput(requests[0].request_id, data=token_id)
+        }
+        runner.post_process_outputs(result, SimpleNamespace(requests=requests), outputs)
+
+    assert resolved_frames == [pending_frame]
+    assert requests[0].data.output_codes == []
+    assert requests[0].data.pending_feedback_queue == []
+    assert requests[0].data.latest_stream_code_chunk is None
+    assert runner.pending_conditional_frame_publication is None
+    assert runner.has_pending_code_step is False
+    if completion == "middle" or completion == "cancel":
+        assert requests[0].data.speech_output_tokens == 0
+    else:
+        assert requests[0].data.speech_output_tokens == 1
+
+
+def test_runner_uses_dispatch_eligibility_for_frame_telemetry() -> None:
+    ids = torch.tensor([7], dtype=torch.long)
+    result, forward_batch, requests = step(ids)
+    recorded_frames: list[tuple[str, P16FrameTelemetry]] = []
+
+    class Telemetry:
+        def record_frame(
+            self, request_id: str, frame_telemetry: P16FrameTelemetry
+        ) -> None:
+            recorded_frames.append((request_id, frame_telemetry))
+
+    reason = "unsupported_sampling"
+    counters = {
+        "frames": 0,
+        "rounds": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "committed": 0,
+        "spec_graph_replays": 0,
+        "conditional_graph_launches": 0,
+        "spec_openings": 0,
+        "graph_capture_failures": 0,
+        "eager_spec_rounds": 0,
+        "invalid_probability_rows": 0,
+        "cuda_errors": 0,
+    }
+
+    def code_predictor_forward(
+        layer0_codes: torch.Tensor,
+        hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None = None,
+    ) -> None:
+        assert layer0_codes.shape == (1, 1)
+        assert hidden.shape == (1, 1, 2)
+        assert semantic_positions is not None
+        runner.model.code_predictor_spec_frame_ineligibility_reason = reason
+        runner.model.output_codes[:1].fill_(7)
+
+    runner = make_runner(code_predictor_forward, torch.device("cpu"))
+    runner.codes_event_module = None
+    runner.pending_p16_frame_telemetry = {}
+    runner.model.code_predictor_p16_enabled = False
+    runner.model.code_predictor_p16_telemetry = Telemetry()
+    runner.model.code_predictor_spec_frame_ineligibility_reason = None
+    runner.model.p16_telemetry_counters = lambda: counters.copy()
+
+    runner.collect_codes(result, forward_batch, object(), requests)
+    frame_telemetry = runner.pending_p16_frame_telemetry[requests[0].request_id]
+    assert frame_telemetry.eligible is False
+    assert frame_telemetry.native_reason == reason
+
+    runner.post_process_outputs(
+        result,
+        SimpleNamespace(requests=requests),
+        {requests[0].request_id: RequestOutput(requests[0].request_id, data=7)},
+    )
+    assert recorded_frames == [(requests[0].request_id, frame_telemetry)]
 
 
 def test_a_middle_prefill_chunk_adds_no_frame_feedback_or_stream_chunk():

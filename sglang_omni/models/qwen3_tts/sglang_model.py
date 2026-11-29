@@ -1355,6 +1355,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         self.code_predictor_spec_requested_width = 0
         self.code_predictor_spec_effective_width = 0
         self.code_predictor_spec_fallback_reason: str | None = None
+        self.code_predictor_spec_frame_ineligibility_reason: str | None = None
         self.code_predictor_spec_native_fallback_count = 0
         self.code_predictor_output_frame_count = 0
         self.code_predictor_spec_frame_count = 0
@@ -1589,6 +1590,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             self.code_predictor_spec_requested_width > 0
             or self.code_predictor_p16_telemetry is not None
         ):
+            self.code_predictor_spec_frame_ineligibility_reason = None
             self.code_predictor_output_frame_count += int(
                 layer0_codes.shape[0] * layer0_codes.shape[1]
             )
@@ -1648,31 +1650,44 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             self.code_predictor_spec_native_fallback_count += int(layer0_codes.shape[0])
             self.code_predictor_spec_fallback_reason = (
                 self.code_predictor_spec_fallback_reason
-                or self.code_predictor_p16_frame_ineligibility_reason(
+                or self.code_predictor_spec_frame_ineligibility_reason
+                or self.code_predictor_p16_static_fallback_reason
+                or "unsupported-predictor-capability"
+            )
+        elif self.code_predictor_p16_telemetry is not None:
+            self.code_predictor_spec_frame_ineligibility_reason = (
+                self.code_predictor_p16_frame_ineligibility_reason(
                     layer0_codes,
                     talker_hidden,
                     semantic_positions,
                 )
-                or "unsupported-predictor-capability"
             )
         else:
             pass
+        return self.code_predictor_forward_native(
+            layer0_codes, talker_hidden, semantic_positions
+        )
+
+    def code_predictor_forward_native(
+        self,
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         graph_result = self.predictor_forward_graphed(
-            layer0_codes,
-            talker_hidden,
-            semantic_positions,
+            layer0_codes, talker_hidden, semantic_positions
         )
         if graph_result is not None:
             self.predictor_graph_replay_count += 1
             return graph_result
         else:
-            self.predictor_eager_count += 1
-        result_codes, summed_embeddings = self.code_predictor_forward_incremental(
+            pass
+        self.predictor_eager_count += 1
+        return self.code_predictor_forward_incremental(
             layer0_codes=layer0_codes,
             talker_hidden=talker_hidden,
             semantic_positions=semantic_positions,
         )
-        return result_codes, summed_embeddings
 
     @torch.no_grad()
     def code_predictor_forward_async(
@@ -1692,6 +1707,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             )
         else:
             pass
+        self.code_predictor_spec_frame_ineligibility_reason = None
         if layer0_codes.ndim == 1:
             layer0_codes = layer0_codes.unsqueeze(1)
         else:
@@ -1717,10 +1733,24 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 pass
             return pending_frame
         else:
-            return self.code_predictor_forward(
-                layer0_codes,
-                talker_hidden,
-                semantic_positions,
+            if (
+                self.code_predictor_spec_requested_width > 0
+                or self.code_predictor_p16_telemetry is not None
+            ):
+                self.code_predictor_output_frame_count += int(
+                    layer0_codes.shape[0] * layer0_codes.shape[1]
+                )
+            else:
+                pass
+            self.code_predictor_spec_native_fallback_count += int(layer0_codes.shape[0])
+            self.code_predictor_spec_fallback_reason = (
+                self.code_predictor_spec_fallback_reason
+                or self.code_predictor_spec_frame_ineligibility_reason
+                or self.code_predictor_p16_static_fallback_reason
+                or "unsupported-predictor-capability"
+            )
+            return self.code_predictor_forward_native(
+                layer0_codes, talker_hidden, semantic_positions
             )
 
     def predictor_graph_stats(self) -> PredictorGraphStats:

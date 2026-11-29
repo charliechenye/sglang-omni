@@ -1500,17 +1500,22 @@ class PredictorSpeculativeMixin:
         semantic_positions: torch.Tensor | None,
     ) -> ConditionalPendingSpeculativeFrame | None:
         batch_size = int(layer0_codes.shape[0])
+        self.code_predictor_spec_frame_ineligibility_reason = None
         if (
             layer0_codes.shape[1] != 1
             or talker_hidden.shape[0] != batch_size
             or talker_hidden.shape[1] != 1
         ):
+            self.code_predictor_spec_frame_ineligibility_reason = (
+                "unsupported_sequence_shape"
+            )
             return None
         else:
             pass
         ineligibility_reason = self.code_predictor_p16_frame_ineligibility_reason(
             layer0_codes, talker_hidden, semantic_positions
         )
+        self.code_predictor_spec_frame_ineligibility_reason = ineligibility_reason
         if ineligibility_reason is not None:
             return None
         elif self.code_predictor_p16_backend != "conditional":
@@ -2119,17 +2124,22 @@ class PredictorSpeculativeMixin:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Execute one complete Predictor frame with packed speculative rounds."""
         batch_size = int(layer0_codes.shape[0])
+        self.code_predictor_spec_frame_ineligibility_reason = None
         if (
             layer0_codes.shape[1] != 1
             or talker_hidden.shape[0] != batch_size
             or talker_hidden.shape[1] != 1
         ):
+            self.code_predictor_spec_frame_ineligibility_reason = (
+                "unsupported_sequence_shape"
+            )
             return None
         else:
             pass
         ineligibility_reason = self.code_predictor_p16_frame_ineligibility_reason(
             layer0_codes, talker_hidden, semantic_positions
         )
+        self.code_predictor_spec_frame_ineligibility_reason = ineligibility_reason
         if ineligibility_reason is not None:
             return None
         else:
@@ -2537,6 +2547,7 @@ class PredictorSpeculativeMixin:
         self.sub_speculative_uniforms_tensor = None
         self.sub_speculative_rng_pool_tensor = None
         self.code_predictor_spec_conditional_failed = False
+        self.code_predictor_spec_frame_ineligibility_reason = None
         if not enabled:
             self.code_predictor_spec_configuration_time_ms = (
                 time.perf_counter() - configuration_started

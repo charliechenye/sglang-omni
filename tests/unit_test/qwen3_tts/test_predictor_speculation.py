@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -227,6 +228,87 @@ def test_conditional_device_error_is_fatal_without_telemetry() -> None:
     assert talker.code_predictor_spec_cuda_errors == 1
     assert talker.code_predictor_spec_invalid_probability_rows == 1
     assert talker.code_predictor_spec_conditional_pending_frame is None
+
+
+@pytest.mark.parametrize("backend", ["host", "conditional"])
+def test_unsupported_speculative_dispatch_checks_eligibility_once(
+    backend: Literal["host", "conditional"],
+) -> None:
+    from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
+
+    layer0_codes = torch.tensor([[7]], dtype=torch.long)
+    talker_hidden = torch.ones((1, 1, 8))
+    expected_result = (torch.tensor([1]), torch.tensor([2]))
+    dispatch_calls = 0
+    native_calls = 0
+    talker = SimpleNamespace(
+        code_predictor_spec_requested_width=4,
+        code_predictor_p16_backend=backend,
+        code_predictor_p16_telemetry=None,
+        code_predictor_spec_frame_ineligibility_reason=None,
+        code_predictor_output_frame_count=0,
+        code_predictor_spec_native_fallback_count=0,
+        code_predictor_spec_fallback_reason=None,
+        code_predictor_p16_static_fallback_reason=None,
+        code_predictor_p16_enabled=False,
+    )
+
+    def native_forward(
+        codes: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal native_calls
+        assert codes is layer0_codes
+        assert hidden is talker_hidden
+        assert positions is None
+        native_calls += 1
+        return expected_result
+
+    def reject_host_speculation(
+        codes: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        nonlocal dispatch_calls
+        assert codes is layer0_codes
+        assert hidden is talker_hidden
+        assert positions is None
+        dispatch_calls += 1
+        talker.code_predictor_spec_frame_ineligibility_reason = "unsupported_batch"
+        return None
+
+    def reject_conditional_speculation(
+        codes: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor | None,
+    ) -> ConditionalPendingSpeculativeFrame | None:
+        nonlocal dispatch_calls
+        assert codes is layer0_codes
+        assert hidden is talker_hidden
+        assert positions is None
+        dispatch_calls += 1
+        talker.code_predictor_spec_frame_ineligibility_reason = "unsupported_batch"
+        return None
+
+    talker.code_predictor_forward_native = native_forward
+    if backend == "host":
+        talker.code_predictor_forward_speculative = reject_host_speculation
+        result = Qwen3TTSTalker.code_predictor_forward(
+            talker, layer0_codes, talker_hidden
+        )
+    else:
+        talker.launch_code_predictor_conditional_frame = reject_conditional_speculation
+        result = Qwen3TTSTalker.code_predictor_forward_async(
+            talker, layer0_codes, talker_hidden
+        )
+
+    assert result is expected_result
+    assert dispatch_calls == 1
+    assert native_calls == 1
+    assert talker.code_predictor_output_frame_count == 1
+    assert talker.code_predictor_spec_native_fallback_count == 1
+    assert talker.code_predictor_spec_frame_ineligibility_reason == "unsupported_batch"
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

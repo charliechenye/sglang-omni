@@ -287,6 +287,10 @@ class Qwen3TTSModelRunner(ModelRunner):
         schedule_batch: ScheduleBatch | None,
         requests: list[SchedulerRequest],
     ) -> None:
+        if self.pending_conditional_frame_publication is not None:
+            raise RuntimeError("a conditional Predictor frame is still pending")
+        else:
+            pass
         self.has_pending_code_step = False
         if result.next_token_ids is None:
             return
@@ -309,21 +313,9 @@ class Qwen3TTSModelRunner(ModelRunner):
         semantic_positions = self.sample_positions(forward_batch, layer0_codes.device)
         telemetry = self.model.code_predictor_p16_telemetry
         if telemetry is None:
-            eligibility_reason = None
             counters_before = None
         else:
-            eligibility_reason = (
-                self.model.code_predictor_p16_frame_ineligibility_reason(
-                    layer0_codes,
-                    hidden,
-                    semantic_positions,
-                )
-            )
             counters_before = self.model.p16_telemetry_counters()
-        if self.pending_conditional_frame_publication is not None:
-            raise RuntimeError("a conditional Predictor frame is still pending")
-        else:
-            pass
         conditional_async = (
             self.model.code_predictor_p16_enabled
             and self.model.code_predictor_p16_backend == "conditional"
@@ -359,7 +351,9 @@ class Qwen3TTSModelRunner(ModelRunner):
                     owner_request=owner_request,
                     owner_request_id=owner_request.request_id,
                     speculative_frame=predictor_result,
-                    eligibility_reason=eligibility_reason,
+                    eligibility_reason=(
+                        self.model.code_predictor_spec_frame_ineligibility_reason
+                    ),
                     counters_before=counters_before,
                 )
             )
@@ -368,6 +362,9 @@ class Qwen3TTSModelRunner(ModelRunner):
         else:
             pass
         if telemetry is not None and counters_before is not None:
+            eligibility_reason = (
+                self.model.code_predictor_spec_frame_ineligibility_reason
+            )
             counters_after = self.model.p16_telemetry_counters()
             counter_delta = {
                 name: counters_after[name] - counters_before[name]
@@ -594,6 +591,7 @@ class Qwen3TTSModelRunner(ModelRunner):
                 )
             finally:
                 self.pending_conditional_frame_publication = None
+                self.has_pending_code_step = False
         else:
             pass
         telemetry = self.model.code_predictor_p16_telemetry
