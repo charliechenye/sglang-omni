@@ -702,7 +702,7 @@ class Qwen3ASREngineBuilder(AsrEngineBuilder[Qwen3ASRRequestData]):
             )
         elif (
             model_worker.model_runner.is_hybrid_swa
-            or model_worker.model_runner.is_hybrid_ssm_cache
+            or tree_cache.supports_mamba()
         ):
             raise ValueError(
                 "Qwen3-ASR temporal final verification does not support hybrid KV"

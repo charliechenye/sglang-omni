@@ -379,7 +379,6 @@ def test_engine_builder_selects_temporal_runner_and_scheduler_only_when_enabled(
     model_worker = SimpleNamespace(
         model_runner=SimpleNamespace(
             is_hybrid_swa=False,
-            is_hybrid_ssm_cache=False,
         )
     )
     encoder_service = SimpleNamespace(close=lambda: None)
@@ -420,7 +419,7 @@ def test_engine_builder_selects_temporal_runner_and_scheduler_only_when_enabled(
     monkeypatch.setattr(
         Qwen3ASRTemporalScheduler, "__init__", capture_temporal_scheduler
     )
-    tree_cache = object()
+    tree_cache = SimpleNamespace(supports_mamba=lambda: False)
     req_to_token_pool = object()
     allocator = NativeAllocator()
     server_args = object()
