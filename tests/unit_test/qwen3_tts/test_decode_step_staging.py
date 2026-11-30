@@ -799,6 +799,7 @@ def test_deferred_frame_drains_before_request_lifecycle_changes(
     )
     runner.codes_event_module = None
     runner.codes_snapshot_stream = None
+    runner.pending_p23_stream_dispatch_times_ns = {}
     runner.pending_p16_frame_telemetry = {}
     runner.pending_p16_finish_reasons = {}
     runner.model = SimpleNamespace(
