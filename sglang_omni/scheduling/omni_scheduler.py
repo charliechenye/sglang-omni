@@ -55,7 +55,6 @@ from sglang.srt.managers.scheduler import (
 )
 from sglang.srt.managers.scheduler import Scheduler as _Upstream
 from sglang.srt.managers.scheduler import validate_input_length
-from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.utils import allocate_distinct_stream
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -1400,7 +1399,15 @@ class OmniScheduler(Generic[RequestDataT]):
                         IncomingMessage(request_id=timeout_abort.rid, type="abort")
                     )
                 else:
-                    self.abort(timeout_abort.rid)
+                    model_runner = self.model_runner
+                    self.abort(
+                        timeout_abort.rid,
+                        defer_running_cleanup=(
+                            self.enable_overlap
+                            or model_runner is None
+                            or not model_runner.requires_scheduler_thread_ownership()
+                        ),
+                    )
         else:
             pass
         recv_msgs = self.recv_scheduler_messages()
@@ -1410,7 +1417,15 @@ class OmniScheduler(Generic[RequestDataT]):
                 self.running = False
                 break
             elif msg.type == "abort":
-                self.abort(msg.request_id)
+                model_runner = self.model_runner
+                self.abort(
+                    msg.request_id,
+                    defer_running_cleanup=(
+                        self.enable_overlap
+                        or model_runner is None
+                        or not model_runner.requires_scheduler_thread_ownership()
+                    ),
+                )
                 continue
             elif msg.type == "admin":
                 self.tp_admin_results.append(self.run_admin_action_safely(*msg.data))
@@ -2739,11 +2754,9 @@ class OmniScheduler(Generic[RequestDataT]):
         """Resolve pending model work only when SGLang chooses to retract a batch."""
         original_retract_decode = batch.retract_decode
 
-        def guarded_retract_decode(
-            request_retirer: RequestRetirer,
-        ) -> tuple[list[Req], float, list[Req]]:
+        def guarded_retract_decode() -> tuple[list[Req], float, list[Req]]:
             self.prepare_requests_for_kv_release(batch.reqs)
-            return original_retract_decode(request_retirer)
+            return original_retract_decode()
 
         batch.retract_decode = guarded_retract_decode
         try:
@@ -3949,7 +3962,8 @@ class OmniScheduler(Generic[RequestDataT]):
                 runner_owns_scheduler_thread or self.session_bridge is not None
             )
             if not retain_scheduler_thread:
-                self.scheduler_thread_id = None
+                with self.shutdown_lock:
+                    self.scheduler_thread_id = None
             else:
                 pass
             try:
@@ -3983,7 +3997,8 @@ class OmniScheduler(Generic[RequestDataT]):
                                     self.shutdown_resources()
             finally:
                 if retain_scheduler_thread:
-                    self.scheduler_thread_id = None
+                    with self.shutdown_lock:
+                        self.scheduler_thread_id = None
                 else:
                     pass
 
@@ -4013,7 +4028,6 @@ class OmniScheduler(Generic[RequestDataT]):
                 logger.exception("Speculative worker cleanup could not synchronize")
                 terminate_gpu_worker()
         else:
-            scheduler_thread_id = self.scheduler_thread_id
             model_runner = self.model_runner
             if (
                 model_runner is not None
@@ -4025,6 +4039,7 @@ class OmniScheduler(Generic[RequestDataT]):
                     else:
                         pass
                     self.stop_requested = True
+                    scheduler_thread_id = self.scheduler_thread_id
                 if (
                     scheduler_thread_id is not None
                     and threading.get_ident() != scheduler_thread_id
@@ -4118,10 +4133,15 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         model_runner = self.model_runner
-        precleaned_request_id = None
-        if model_runner is not None and not model_runner.can_flush_cache():
+        model_work_pending = (
+            model_runner is not None and not model_runner.can_flush_cache()
+        )
+        if (
+            model_runner is not None
+            and model_work_pending
+            and not defer_running_cleanup
+        ):
             model_runner.before_request_cleanup(request_id, succeeded=False)
-            precleaned_request_id = request_id
         else:
             pass
         if bridge is not None:
@@ -4200,28 +4220,28 @@ class OmniScheduler(Generic[RequestDataT]):
                 else:
                     waiting_queue.append(req)
             self.waiting_queue = waiting_queue
-        if not running_abort and immediate_reqs and model_runner is not None:
-            if not model_runner.can_flush_cache():
-                for req in immediate_reqs:
-                    if req.rid is not None:
-                        if req.rid != request_id:
-                            model_runner.before_request_cleanup(
-                                req.rid, succeeded=False
-                            )
-                        else:
-                            pass
-                        model_runner.on_request_terminal(req.rid, succeeded=False)
-                    else:
-                        pass
-            else:
-                for req in immediate_reqs:
-                    if (
-                        precleaned_request_id is not None
-                        and req.rid == precleaned_request_id
-                    ):
-                        model_runner.on_request_terminal(req.rid, succeeded=False)
-                    else:
-                        pass
+        if (
+            model_runner is not None
+            and model_work_pending
+            and defer_running_cleanup
+            and not running_abort
+        ):
+            model_runner.before_request_cleanup(request_id, succeeded=False)
+        else:
+            pass
+        if (
+            not running_abort
+            and immediate_reqs
+            and model_runner is not None
+            and model_work_pending
+        ):
+            for req in immediate_reqs:
+                if req.rid is not None:
+                    model_runner.on_request_terminal(req.rid, succeeded=False)
+                else:
+                    pass
+        else:
+            pass
         if not running_abort:
             self.run_abort_callback(request_id)
         else:
@@ -4262,10 +4282,16 @@ class OmniScheduler(Generic[RequestDataT]):
 
     def should_enqueue_admin(self) -> bool:
         scheduler_thread_id = self.scheduler_thread_id
+        model_runner = self.model_runner
         return (
             self.running
             and scheduler_thread_id is not None
             and threading.get_ident() != scheduler_thread_id
+            and not (
+                self.stop_requested
+                and model_runner is not None
+                and model_runner.requires_scheduler_thread_ownership()
+            )
         )
 
     def enqueue_admin(
@@ -4344,6 +4370,21 @@ class OmniScheduler(Generic[RequestDataT]):
         payload = dict(payload or {})
         if action == ADMIN_MODEL_INFO:
             return self.admin_model_info()
+        model_runner = self.model_runner
+        if (
+            model_runner is not None
+            and model_runner.requires_scheduler_thread_ownership()
+            and (
+                self.stop_requested
+                or (not self.running and self.scheduler_thread_id is not None)
+            )
+        ):
+            message = (
+                "cannot mutate scheduler state while the owned runner is shutting down"
+            )
+            return {"success": False, "message": message, "error": message}
+        else:
+            pass
         pending_work_mutation = action in (
             ADMIN_INIT_WEIGHTS_UPDATE_GROUP,
             ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP,

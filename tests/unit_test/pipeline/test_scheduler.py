@@ -854,22 +854,21 @@ def test_kv_pressure_retraction_resolves_model_work_before_releasing_kv(
         ),
         on_request_retracted=lambda request_id: events.append(f"requeued {request_id}"),
     )
-    batch = SimpleNamespace(
-        reqs=[request],
-        check_decode_mem=lambda: False,
-    )
+    batch = ScheduleBatch(reqs=[request], batch_is_full=False)
+    batch.check_decode_mem = lambda: False
 
-    def release_request(_request_retirer: object) -> None:
+    def release_request(_batch: ScheduleBatch) -> tuple[list[Req], float, list[Req]]:
         events.append("release kv")
         OmniScheduler._add_request_to_queue(
             scheduler, request, is_retracted=True
         )  # noqa: leading-underscore  # production name
+        return [], 0.0, []
 
-    batch.retract_decode = release_request
+    monkeypatch.setattr(ScheduleBatch, "retract_decode", release_request)
 
-    def release_and_requeue(_scheduler: OmniScheduler, _batch: SimpleNamespace) -> None:
+    def release_and_requeue(_scheduler: OmniScheduler, _batch: ScheduleBatch) -> None:
         assert not _batch.check_decode_mem()
-        _batch.retract_decode(object())
+        _batch.retract_decode()
         return None
 
     monkeypatch.setattr(
@@ -899,7 +898,7 @@ def test_forced_retraction_resolves_model_work_before_kv_release(
         ),
     )
     memory_checks: list[None] = []
-    batch = SimpleNamespace(reqs=[retractable_request("owner")])
+    batch = ScheduleBatch(reqs=[retractable_request("owner")], batch_is_full=False)
 
     def check_decode_mem() -> bool:
         memory_checks.append(None)
@@ -907,17 +906,18 @@ def test_forced_retraction_resolves_model_work_before_kv_release(
 
     batch.check_decode_mem = check_decode_mem
 
-    def release_request(_request_retirer: object) -> None:
+    def release_request(_batch: ScheduleBatch) -> tuple[list[Req], float, list[Req]]:
         events.append("release kv")
+        return [], 0.0, []
 
-    batch.retract_decode = release_request
+    monkeypatch.setattr(ScheduleBatch, "retract_decode", release_request)
     monkeypatch.setattr(omni_scheduler_module, "TEST_RETRACT", True)
 
-    def force_retract(_scheduler: OmniScheduler, _batch: SimpleNamespace):
+    def force_retract(_scheduler: OmniScheduler, _batch: ScheduleBatch):
         assert omni_scheduler_module.TEST_RETRACT
         assert _scheduler.forward_ct == 1
         assert _batch.check_decode_mem()
-        _batch.retract_decode(object())
+        _batch.retract_decode()
         return batch
 
     monkeypatch.setattr(
@@ -1839,7 +1839,13 @@ def test_mutating_admin_operations_reject_pending_model_work(
     action: str, payload: dict[str, str]
 ) -> None:
     scheduler = object.__new__(OmniScheduler)
-    scheduler.model_runner = SimpleNamespace(can_flush_cache=lambda: False)
+    scheduler.running = True
+    scheduler.scheduler_thread_id = None
+    scheduler.stop_requested = False
+    scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: False,
+        requires_scheduler_thread_ownership=lambda: False,
+    )
 
     result = scheduler.run_admin_action(action, payload)
 
@@ -1916,6 +1922,8 @@ def test_immediate_abort_frees_a_beam_group_before_the_leader_kv(
 def test_omni_scheduler_abort_marks_running_request_for_finish(monkeypatch) -> None:
     """Running aborts follow upstream SGLang's deferred KV cleanup path."""
     cleaned: list[str] = []
+    model_cleanups: list[tuple[str, bool]] = []
+    terminal_calls: list[tuple[str, bool]] = []
     release_calls: list[str] = []
     monkeypatch.setattr(
         omni_scheduler_module,
@@ -1928,9 +1936,22 @@ def test_omni_scheduler_abort_marks_running_request_for_finish(monkeypatch) -> N
         "_emit_model_path_end",
         lambda rid, *, status: model_path_ends.append((rid, status)),
     )
+    pending_model_requests = {"req-run"}
+
+    def before_request_cleanup(request_id: str, succeeded: bool) -> None:
+        model_cleanups.append((request_id, succeeded))
+        pending_model_requests.discard(request_id)
+
     scheduler = object.__new__(OmniScheduler)
     scheduler.abort_callback = cleaned.append
     scheduler.request_finished_callback = None
+    scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: not pending_model_requests,
+        before_request_cleanup=before_request_cleanup,
+        on_request_terminal=lambda request_id, succeeded: terminal_calls.append(
+            (request_id, succeeded)
+        ),
+    )
     scheduler.aborted_request_ids = set()
     scheduler.aborted_request_id_order = deque()
     scheduler.completed_request_ids = {}
@@ -1962,6 +1983,8 @@ def test_omni_scheduler_abort_marks_running_request_for_finish(monkeypatch) -> N
 
     assert req in batch.reqs
     assert req.to_finish.to_json()["type"] == "abort"
+    assert pending_model_requests == {"req-run"}
+    assert model_cleanups == []
     assert cleaned == []
     assert release_calls == []
     assert scheduler.aborted_request_ids == {"req-run"}
@@ -1975,9 +1998,113 @@ def test_omni_scheduler_abort_marks_running_request_for_finish(monkeypatch) -> N
     assert model_path_ends == [("req-run", "aborted")]
     req.finished = lambda: True
     scheduler.stream_output([req])
+    assert pending_model_requests == set()
+    assert model_cleanups == [("req-run", False)]
+    assert terminal_calls == [("req-run", False)]
     assert cleaned == ["req-run"]
     assert scheduler.prefill_start_done == set()
     assert model_path_ends == [("req-run", "aborted")]
+
+
+def test_owned_runner_abort_at_batch_boundary_retires_pending_frame_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An inbox abort drains its owner before native selection can decode it again."""
+    pending_frame = {"owner": "req-a"}
+    feedback = {"req-a": object(), "req-b": object()}
+    req_b_feedback = feedback["req-b"]
+    cleanup_events: list[tuple[str, bool]] = []
+    terminal_events: list[tuple[str, bool]] = []
+
+    def before_request_cleanup(request_id: str, succeeded: bool) -> None:
+        cleanup_events.append((request_id, succeeded))
+        if pending_frame["owner"] == request_id:
+            pending_frame["owner"] = None
+            feedback.pop(request_id)
+        else:
+            pass
+
+    model_runner = SimpleNamespace(
+        requires_scheduler_thread_ownership=lambda: True,
+        can_flush_cache=lambda: pending_frame["owner"] is None,
+        before_request_cleanup=before_request_cleanup,
+        on_request_terminal=lambda request_id, succeeded: terminal_events.append(
+            (request_id, succeeded)
+        ),
+    )
+    req_a = make_abortable_req("req-a", kv=ReqKvInfo())
+    req_b = make_abortable_req("req-b", kv=ReqKvInfo())
+
+    class ActiveBatch:
+        def __init__(self) -> None:
+            self.reqs = [req_a, req_b]
+            self.batch_is_full = False
+
+        def is_empty(self) -> bool:
+            return not self.reqs
+
+        def filter_batch(self) -> None:
+            self.reqs = [req for req in self.reqs if not req.finished()]
+
+    batch = ActiveBatch()
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.running = True
+    scheduler.enable_overlap = False
+    scheduler.enable_plain_fallback = False
+    scheduler.model_runner = model_runner
+    scheduler.scheduler_thread_id = threading.get_ident()
+    scheduler.is_entry_rank = True
+    scheduler.tp_size = 1
+    scheduler.session_bridge = None
+    scheduler.running_batch = batch
+    scheduler.cur_batch = batch
+    scheduler.last_batch = None
+    scheduler.chunked_req = None
+    scheduler.waiting_queue = []
+    scheduler.inbox = Queue()
+    scheduler.outbox = Queue()
+    scheduler.recv_scheduler_messages = lambda: [
+        IncomingMessage(request_id="req-a", type="abort")
+    ]
+    scheduler.poll_request_timeout_aborts = lambda: []
+    scheduler.abort_callback = None
+    scheduler.aborted_request_ids = set()
+    scheduler.aborted_request_id_order = deque()
+    scheduler.pending_stream_ingress = {}
+    scheduler.deferred_request_payloads = {}
+    scheduler.dirty_deferred_request_ids = set()
+    scheduler.first_emit_done = set()
+    scheduler.prefill_start_done = set()
+    scheduler.prefill_end_done = set()
+    scheduler.early_request_builds = False
+    scheduler.early_request_build_futures = {}
+    scheduler.early_request_build_declined_ids = set()
+    scheduler.tree_cache = None
+    scheduler.pending_batches = lambda: []
+    init_sync_request_build_state(scheduler)
+
+    assert OmniScheduler.recv_requests(scheduler) == []
+    assert req_a.finished()
+    assert not req_b.finished()
+    assert pending_frame["owner"] is None
+    assert feedback == {"req-b": req_b_feedback}
+    assert cleanup_events == [("req-a", False)]
+    assert terminal_events == [("req-a", False)]
+
+    def select_batch(_scheduler, running_batch, _last_batch):
+        running_batch.filter_batch()
+        assert [req.rid for req in running_batch.reqs] == ["req-b"]
+        assert all(req.rid in feedback for req in running_batch.reqs)
+        return NextBatchPlan(batch_to_run=running_batch, running_batch=running_batch)
+
+    monkeypatch.setattr(
+        sglang_scheduler_module.Scheduler, "get_next_batch_to_run", select_batch
+    )
+    selected = scheduler.get_next_batch_to_run()
+
+    assert [req.rid for req in selected.reqs] == ["req-b"]
+    assert scheduler.aborted_request_ids == {"req-a"}
+    assert scheduler.outbox.empty()
 
 
 def test_omni_scheduler_abort_cleans_queued_request_immediately(monkeypatch) -> None:
@@ -3958,6 +4085,9 @@ def tp_rank_scheduler(tp_rank: int, tp_size: int, placement: str) -> OmniSchedul
     scheduler.first_emit_done = set()
     scheduler.prefill_start_done = set()
     scheduler.prefill_end_done = set()
+    scheduler.enable_overlap = False
+    scheduler.model_runner = None
+    scheduler.session_bridge = None
     init_sync_request_build_state(scheduler)
 
     long_ago = time.perf_counter() - 60.0
@@ -5922,9 +6052,21 @@ def test_omni_scheduler_stop_queues_active_worker_cleanup_on_its_thread() -> Non
     scheduler.inbox = Queue()
     scheduler.shutdown_lock = threading.Lock()
     scheduler.stop_requested = False
+    scheduler.tp_size = 1
+    scheduler.admin_queue = Queue()
+    flush_checks: list[None] = []
     scheduler.model_runner = SimpleNamespace(
-        can_flush_cache=lambda: True,
+        can_flush_cache=lambda: flush_checks.append(None) or True,
         requires_scheduler_thread_ownership=lambda: True,
+    )
+    scheduler.admin_model_info = lambda: {"success": True, "message": "model info"}
+    mutations: list[dict[str, object]] = []
+    scheduler.admin_update_weights_from_disk = lambda payload: (
+        mutations.append(payload) or {"success": True, "message": "updated"}
+    )
+    queued_response = Queue(maxsize=1)
+    scheduler.admin_queue.put(
+        (omni_scheduler_module.ADMIN_UPDATE_WEIGHTS_FROM_DISK, {}, queued_response)
     )
     shutdowns: list[None] = []
     scheduler.shutdown_callback = lambda: shutdowns.append(None)
@@ -5938,6 +6080,21 @@ def test_omni_scheduler_stop_queues_active_worker_cleanup_on_its_thread() -> Non
     assert scheduler.inbox.empty()
     assert scheduler.running is True
     assert shutdowns == []
+
+    direct_result = scheduler.admin(
+        omni_scheduler_module.ADMIN_UPDATE_WEIGHTS_FROM_DISK
+    )
+    model_info_result = scheduler.admin(omni_scheduler_module.ADMIN_MODEL_INFO)
+    scheduler.process_admin_requests()
+    queued_result = queued_response.get_nowait()
+
+    assert direct_result["success"] is False
+    assert queued_result["success"] is False
+    assert "shutting down" in direct_result["message"]
+    assert "shutting down" in queued_result["message"]
+    assert mutations == []
+    assert model_info_result == {"success": True, "message": "model info"}
+    assert flush_checks == []
 
 
 def test_scheduler_thread_stop_defers_conditional_cleanup_until_loop_exit() -> None:
