@@ -559,7 +559,7 @@ class Qwen3TTSModelRunner(ModelRunner):
             ):
                 self.model.complete_code_predictor_conditional_frame(
                     speculative_frame,
-                    guard_feedback=False,
+                    guard_feedback=queue_feedback,
                 )
             self.model.resolve_code_predictor_conditional_frame(speculative_frame)
             if not speculative_frame.resolved:
@@ -662,6 +662,12 @@ class Qwen3TTSModelRunner(ModelRunner):
             self.pending_conditional_frame_publication is None
             and self.provisional_talker_owner is None
             and self.model.code_predictor_conditional_runtime.pending_frame is None
+        )
+
+    def requires_scheduler_thread_ownership(self) -> bool:
+        return (
+            self.model.code_predictor_p16_enabled
+            and self.model.code_predictor_p16_backend == "conditional"
         )
 
     def post_prefill(

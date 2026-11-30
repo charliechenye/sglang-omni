@@ -55,6 +55,7 @@ from sglang.srt.managers.scheduler import (
 )
 from sglang.srt.managers.scheduler import Scheduler as _Upstream
 from sglang.srt.managers.scheduler import validate_input_length
+from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.utils import allocate_distinct_stream
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -1407,7 +1408,7 @@ class OmniScheduler(Generic[RequestDataT]):
         for msg in recv_msgs:
             if msg.type == "stop":
                 self.running = False
-                continue
+                break
             elif msg.type == "abort":
                 self.abort(msg.request_id)
                 continue
@@ -2652,13 +2653,9 @@ class OmniScheduler(Generic[RequestDataT]):
         if not self.enable_plain_fallback:
             model_runner = self.model_runner
             if model_runner is not None and not model_runner.can_flush_cache():
-                if not batch.check_decode_mem():
-                    self.prepare_requests_for_kv_release(batch.reqs)
-                else:
-                    pass
+                return self.update_running_batch_with_release_guard(batch)
             else:
-                pass
-            return _Upstream.update_running_batch(self, batch)
+                return _Upstream.update_running_batch(self, batch)
         else:
             pass
 
@@ -2672,17 +2669,18 @@ class OmniScheduler(Generic[RequestDataT]):
             not any(request.kv.holds_kv for request in parked_requests.values())
             or batch.check_decode_mem()
         ):
-            return _Upstream.update_running_batch(self, batch)
+            model_runner = self.model_runner
+            if model_runner is not None and not model_runner.can_flush_cache():
+                return self.update_running_batch_with_release_guard(batch)
+            else:
+                return _Upstream.update_running_batch(self, batch)
         else:
             pass
 
         with self.request_admission_lock:
-            if not batch.check_decode_mem():
-                self.prepare_requests_for_kv_release(
-                    (*batch.reqs, *parked_requests.values())
-                )
-            else:
-                pass
+            self.prepare_requests_for_kv_release(
+                (*batch.reqs, *parked_requests.values())
+            )
             # Note (Akazaakane): Native retraction aborts the last row if its
             # next step cannot fit. Give it access to the parked KV first.
             remaining_indices = batch._get_decode_retraction_order(  # noqa: leading-underscore  # native retraction order
@@ -2734,6 +2732,24 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 pass
             return updated_batch
+
+    def update_running_batch_with_release_guard(
+        self, batch: ScheduleBatch
+    ) -> ScheduleBatch | None:
+        """Resolve pending model work only when SGLang chooses to retract a batch."""
+        original_retract_decode = batch.retract_decode
+
+        def guarded_retract_decode(
+            request_retirer: RequestRetirer,
+        ) -> tuple[list[Req], float, list[Req]]:
+            self.prepare_requests_for_kv_release(batch.reqs)
+            return original_retract_decode(request_retirer)
+
+        batch.retract_decode = guarded_retract_decode
+        try:
+            return _Upstream.update_running_batch(self, batch)
+        finally:
+            del batch.retract_decode
 
     def retract_parked_decode_requests(self, requests: list[Req]) -> None:
         retract_all(
@@ -3837,12 +3853,17 @@ class OmniScheduler(Generic[RequestDataT]):
 
     def start(self) -> None:
         with self.shutdown_lock:
-            if self.enable_overlap and self.stop_requested:
+            runner = self.model_runner
+            if self.stop_requested and (
+                self.enable_overlap
+                or (runner is not None and runner.requires_scheduler_thread_ownership())
+            ):
                 return
             else:
                 self.scheduler_thread_id = threading.get_ident()
                 self.running = True
         model_path_status = "error"
+        cleanup_stream = None
         try:
             if self.enable_overlap:
                 if self.model_runner is None:
@@ -3878,11 +3899,13 @@ class OmniScheduler(Generic[RequestDataT]):
                         pass
                 else:
                     raise RuntimeError("Unable to allocate a distinct schedule stream")
+                cleanup_stream = self.schedule_stream
                 loop_stream_context = self.device_module.stream(self.schedule_stream)
             elif self.should_run_top_priority_stream:
                 loop_stream = self.device_module.Stream(
                     priority=self.device_module.Stream.priority_range()[1]
                 )
+                cleanup_stream = loop_stream
                 # note (ratish): a new stream does not wait for the default stream, so
                 # the loop's stream waits once for the work it holds.
                 loop_stream.wait_stream(self.device_module.current_stream())
@@ -3892,6 +3915,15 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 loop_stream_context = contextlib.nullcontext()
             with loop_stream_context:
+                runner = self.model_runner
+                if (
+                    cleanup_stream is None
+                    and runner is not None
+                    and runner.requires_scheduler_thread_ownership()
+                ):
+                    cleanup_stream = self.device_module.current_stream(self.gpu_id)
+                else:
+                    pass
                 if self.enable_async_decode or self.enable_overlap:
                     self.event_loop_async_decode()
                 else:
@@ -3909,35 +3941,51 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 raise
         finally:
+            runner = self.model_runner
+            runner_owns_scheduler_thread = (
+                runner is not None and runner.requires_scheduler_thread_ownership()
+            )
+            retain_scheduler_thread = (
+                runner_owns_scheduler_thread or self.session_bridge is not None
+            )
+            if not retain_scheduler_thread:
+                self.scheduler_thread_id = None
+            else:
+                pass
             try:
-                if self.session_bridge is not None:
-                    self.resolve_pending_async()
-                    self.session_bridge.close_open_sessions()
-                else:
-                    pass
-            finally:
-                try:
-                    self.emit_remaining_model_path_ends(status=model_path_status)
-                finally:
-                    retain_scheduler_thread = (
-                        self.model_runner is not None
-                        and not self.model_runner.can_flush_cache()
-                    )
-                    if not retain_scheduler_thread:
-                        self.scheduler_thread_id = None
-                    else:
-                        pass
+                cleanup_context = (
+                    self.device_module.stream(cleanup_stream)
+                    if runner_owns_scheduler_thread and cleanup_stream is not None
+                    else contextlib.nullcontext()
+                )
+                with cleanup_context:
                     try:
-                        self.shutdown_request_build_executor()
+                        if retain_scheduler_thread:
+                            self.resolve_pending_async()
+                        else:
+                            pass
+                        if self.session_bridge is not None:
+                            self.session_bridge.close_open_sessions()
+                        else:
+                            pass
                     finally:
                         try:
-                            self.discard_pending_request_admissions()
-                            self.shutdown_resources()
+                            self.emit_remaining_model_path_ends(
+                                status=model_path_status
+                            )
                         finally:
-                            if retain_scheduler_thread:
-                                self.scheduler_thread_id = None
-                            else:
-                                pass
+                            try:
+                                self.shutdown_request_build_executor()
+                            finally:
+                                try:
+                                    self.discard_pending_request_admissions()
+                                finally:
+                                    self.shutdown_resources()
+            finally:
+                if retain_scheduler_thread:
+                    self.scheduler_thread_id = None
+                else:
+                    pass
 
     def event_loop(self) -> None:
         self.start()
@@ -3945,6 +3993,10 @@ class OmniScheduler(Generic[RequestDataT]):
     def stop(self) -> None:
         if self.enable_overlap:
             with self.shutdown_lock:
+                if self.stop_requested:
+                    return
+                else:
+                    pass
                 self.stop_requested = True
                 has_scheduler_thread = self.scheduler_thread_id is not None
             if has_scheduler_thread:
@@ -3964,21 +4016,35 @@ class OmniScheduler(Generic[RequestDataT]):
             scheduler_thread_id = self.scheduler_thread_id
             model_runner = self.model_runner
             if (
-                scheduler_thread_id is not None
-                and threading.get_ident() != scheduler_thread_id
-                and model_runner is not None
-                and not model_runner.can_flush_cache()
+                model_runner is not None
+                and model_runner.requires_scheduler_thread_ownership()
             ):
-                if self.is_entry_rank:
-                    self.inbox.put(IncomingMessage(request_id="", type="stop"))
+                with self.shutdown_lock:
+                    if self.stop_requested:
+                        return
+                    else:
+                        pass
+                    self.stop_requested = True
+                if (
+                    scheduler_thread_id is not None
+                    and threading.get_ident() != scheduler_thread_id
+                ):
+                    if self.is_entry_rank:
+                        self.inbox.put(IncomingMessage(request_id="", type="stop"))
+                    else:
+                        pass
+                    return
                 else:
                     pass
-                return
             else:
                 pass
         self.running = False
-        retains_scheduler_thread = (
-            self.session_bridge is not None and self.scheduler_thread_id is not None
+        retains_scheduler_thread = self.scheduler_thread_id is not None and (
+            self.session_bridge is not None
+            or (
+                self.model_runner is not None
+                and self.model_runner.requires_scheduler_thread_ownership()
+            )
         )
         if retains_scheduler_thread:
             # note (Junnan Li): Cleanup runs on the scheduler thread after it drains GPU work.
@@ -4035,7 +4101,7 @@ class OmniScheduler(Generic[RequestDataT]):
                 and (
                     (
                         self.model_runner is not None
-                        and not self.model_runner.can_flush_cache()
+                        and self.model_runner.requires_scheduler_thread_ownership()
                     )
                     or bridge is not None
                     or self.tp_size > 1
@@ -4049,6 +4115,13 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 pass
             return
+        else:
+            pass
+        model_runner = self.model_runner
+        precleaned_request_id = None
+        if model_runner is not None and not model_runner.can_flush_cache():
+            model_runner.before_request_cleanup(request_id, succeeded=False)
+            precleaned_request_id = request_id
         else:
             pass
         if bridge is not None:
@@ -4127,18 +4200,28 @@ class OmniScheduler(Generic[RequestDataT]):
                 else:
                     waiting_queue.append(req)
             self.waiting_queue = waiting_queue
-        if not running_abort and immediate_reqs and self.model_runner is not None:
-            if not self.model_runner.can_flush_cache():
+        if not running_abort and immediate_reqs and model_runner is not None:
+            if not model_runner.can_flush_cache():
                 for req in immediate_reqs:
                     if req.rid is not None:
-                        self.model_runner.before_request_cleanup(
-                            req.rid, succeeded=False
-                        )
-                        self.model_runner.on_request_terminal(req.rid, succeeded=False)
+                        if req.rid != request_id:
+                            model_runner.before_request_cleanup(
+                                req.rid, succeeded=False
+                            )
+                        else:
+                            pass
+                        model_runner.on_request_terminal(req.rid, succeeded=False)
                     else:
                         pass
             else:
-                pass
+                for req in immediate_reqs:
+                    if (
+                        precleaned_request_id is not None
+                        and req.rid == precleaned_request_id
+                    ):
+                        model_runner.on_request_terminal(req.rid, succeeded=False)
+                    else:
+                        pass
         if not running_abort:
             self.run_abort_callback(request_id)
         else:
@@ -4264,6 +4347,9 @@ class OmniScheduler(Generic[RequestDataT]):
         pending_work_mutation = action in (
             ADMIN_INIT_WEIGHTS_UPDATE_GROUP,
             ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP,
+            ADMIN_UPDATE_WEIGHTS_FROM_DISK,
+            ADMIN_UPDATE_WEIGHTS_FROM_TENSOR,
+            ADMIN_UPDATE_WEIGHTS_FROM_DISTRIBUTED,
         ) or (action == ADMIN_PAUSE_GENERATION and payload.get("mode") == "in_place")
         if (
             pending_work_mutation
@@ -4900,6 +4986,10 @@ class OmniScheduler(Generic[RequestDataT]):
         while self.running:
             self.process_admin_requests()
             recv_reqs = self.recv_requests()
+            if not self.running:
+                break
+            else:
+                pass
             recv_reqs.extend(self.take_deferred_request_payloads())
             self.process_input_requests(recv_reqs)
             if self._engine_paused:  # noqa: leading-underscore
@@ -5355,6 +5445,10 @@ class OmniScheduler(Generic[RequestDataT]):
         while self.running:
             self.process_admin_requests()
             recv_reqs = self.recv_requests()
+            if not self.running:
+                break
+            else:
+                pass
             recv_reqs.extend(self.take_deferred_request_payloads())
             self.process_input_requests(recv_reqs)
             if self._engine_paused:  # noqa: leading-underscore

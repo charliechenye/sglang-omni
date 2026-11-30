@@ -919,18 +919,20 @@ def test_committed_stream_frames_keep_frame_axis_when_combined() -> None:
     assert request_data.latest_stream_code_chunk.tolist() == [[4, 5, 6], [7, 8, 9]]
 
 
+@pytest.mark.parametrize("streaming", [True, False])
 @pytest.mark.parametrize("succeeded", [True, False])
 def test_terminal_cleanup_publishes_only_validated_frames_before_result(
     succeeded: bool,
+    streaming: bool,
 ) -> None:
     _, _, requests = step(torch.tensor([7], dtype=torch.long))
     request_data = requests[0].data
     request_data.stage_payload = StagePayload(
         request_id=requests[0].request_id,
-        request=OmniRequest(inputs="target", params={"stream": True}),
+        request=OmniRequest(inputs="target", params={"stream": streaming}),
         data={},
     )
-    request_data.stream_codec_output = True
+    request_data.stream_codec_output = streaming
     speculative_frame = make_pending_frame(
         torch.tensor([[[7], [8], [9]]], dtype=torch.long),
         torch.tensor([[[0.7, 0.8]]]),
@@ -968,12 +970,20 @@ def test_terminal_cleanup_publishes_only_validated_frames_before_result(
         assert request_data.output_codes[0].shape == (3,)
         assert request_data.output_codes[0].tolist() == [7, 8, 9]
         assert request_data.pending_feedback_queue == []
-        (message,) = stream_output_builder.flush(requests[0].request_id, request_data)
-        resolution_order.append("flush")
+        stream_messages = stream_output_builder.flush(
+            requests[0].request_id, request_data
+        )
+        if streaming:
+            (message,) = stream_messages
+            resolution_order.append("flush")
+            assert message.data.tolist() == [[7, 8, 9]]
+        else:
+            assert stream_messages == []
         result = result_adapter(request_data)
         resolution_order.append("result")
-        assert resolution_order == ["resolve", "flush", "result"]
-        assert message.data.tolist() == [[7, 8, 9]]
+        assert resolution_order == (
+            ["resolve", "flush", "result"] if streaming else ["resolve", "result"]
+        )
         assert result.data["audio_codes"].tolist() == [[7, 8, 9]]
         assert stream_output_builder(requests[0].request_id, request_data, None) == []
     else:
@@ -983,9 +993,19 @@ def test_terminal_cleanup_publishes_only_validated_frames_before_result(
         assert stream_output_builder.flush(requests[0].request_id, request_data) == []
 
 
-def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition() -> None:
+@pytest.mark.parametrize("next_batch_size", [1, 2])
+def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition(
+    next_batch_size: int,
+) -> None:
     _, _, owner_requests = step(torch.tensor([7], dtype=torch.long))
-    _, forward_batch, next_requests = step(torch.tensor([8], dtype=torch.long))
+    _, forward_batch, replacement_requests = step(
+        torch.arange(8, 8 + next_batch_size, dtype=torch.long)
+    )
+    next_requests = (
+        [owner_requests[0], replacement_requests[0]]
+        if next_batch_size == 2
+        else replacement_requests
+    )
     owner_data = owner_requests[0].data
     owner_data.stage_payload = SimpleNamespace(
         request=SimpleNamespace(params={"stream": True})
@@ -1032,6 +1052,10 @@ def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition() -> Non
     assert [feedback.tolist() for feedback in owner_data.pending_feedback_queue] == [
         [0.7, 0.8]
     ]
+    replacement_data = replacement_requests[0].data
+    assert replacement_data is not owner_data
+    assert replacement_data.output_codes == []
+    assert replacement_data.pending_feedback_queue == []
     stream_output_builder = request_builders.make_qwen3_tts_scheduler_adapters(
         model=None,
         wrapper=None,
@@ -1039,8 +1063,76 @@ def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition() -> Non
     (message,) = stream_output_builder.flush(owner_requests[0].request_id, owner_data)
     assert message.data.tolist() == [[7, 8, 9]]
     assert owner_data.latest_stream_code_chunk is None
+
+
+def test_pending_frame_resolves_before_intervening_prefill_for_new_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, forward_batch, next_requests = step(torch.tensor([8], dtype=torch.long))
+    owner_requests = step(torch.tensor([7], dtype=torch.long))[2]
+    owner_data = owner_requests[0].data
+    owner_data.stage_payload = StagePayload(
+        request_id=owner_requests[0].request_id,
+        request=OmniRequest(inputs="owner", params={"stream": True}),
+        data={},
+    )
+    owner_data.stream_codec_output = True
+    pending_speculative_frame = make_pending_frame(
+        torch.tensor([[[7], [8], [9]]], dtype=torch.long),
+        torch.tensor([[[0.7, 0.8]]]),
+    )
+    pending_speculative_frame.deferred_completion_requested = True
+    pending_speculative_frame.completion_recorded = True
+    pending_speculative_frame.snapshot_ready_event = FakeCompletionEvent()
+    events: list[str] = []
+    prefill_embeds = torch.tensor([[1.0, 2.0]])
+
+    def resolve_frame(
+        pending_frame: ConditionalPendingSpeculativeFrame,
+    ) -> None:
+        assert pending_frame is pending_speculative_frame
+        events.append("resolve")
+        pending_frame.resolved = True
+
+    def attach_prefill_inputs(_forward_batch, prefill_inputs) -> None:
+        assert prefill_inputs.input_embeds is prefill_embeds
+        events.append("attach")
+
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_telemetry=None,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+            prepare_decode_buffers=lambda _requests: events.append("prepare"),
+        )
+    )
+    runner.pending_conditional_frame_publication = make_publication(
+        owner_requests[0], pending_speculative_frame
+    )
+    runner.has_pending_code_step = True
+    runner.build_prefill_input_embeds = lambda _batch, _requests: prefill_embeds
+    monkeypatch.setattr(
+        "sglang_omni.models.qwen3_tts.model_runner.attach_omni_prefill_inputs",
+        attach_prefill_inputs,
+    )
+
+    runner.before_prefill(forward_batch, None, next_requests)
+
+    assert events == ["resolve", "prepare", "attach"]
+    assert [frame.tolist() for frame in owner_data.output_codes] == [[7, 8, 9]]
+    assert [feedback.tolist() for feedback in owner_data.pending_feedback_queue] == [
+        [0.7, 0.8]
+    ]
+    assert next_requests[0].data is not owner_data
     assert next_requests[0].data.output_codes == []
     assert next_requests[0].data.pending_feedback_queue == []
+
+    stream_output_builder = request_builders.make_qwen3_tts_scheduler_adapters(
+        model=None,
+        wrapper=None,
+    )[2]
+    (message,) = stream_output_builder.flush(owner_requests[0].request_id, owner_data)
+    assert message.data.tolist() == [[7, 8, 9]]
+    assert owner_data.latest_stream_code_chunk is None
 
 
 def test_cancelled_conditional_frame_resolves_without_publication() -> None:

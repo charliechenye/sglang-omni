@@ -957,6 +957,10 @@ class ModelRunner(Generic[RequestDataInput]):
         """Whether model-owned in-flight work permits KV cache invalidation."""
         return True
 
+    def requires_scheduler_thread_ownership(self) -> bool:
+        """Whether model GPU work must stay on this runner's scheduler thread."""
+        return False
+
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Request ids whose ``generation_steps`` must NOT advance this step.
 
