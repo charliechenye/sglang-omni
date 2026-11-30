@@ -1433,7 +1433,6 @@ def test_p16_terminal_receipt_error_is_preserved_and_discards_telemetry() -> Non
         has_pending_code_step=True,
         provisional_talker_owner=None,
         p23_deferred_completion_counters=None,
-        p23_deferred_completion_diagnostics=None,
         pending_p16_frame_telemetry={"failed": object()},
         pending_p16_finish_reasons={"failed": None},
     )

@@ -186,14 +186,10 @@ class ConditionalPendingSpeculativeFrame:
     summed_embeddings: torch.Tensor
     receipt: ConditionalCompletionReceipt
     deferred_completion_requested: bool = False
-    feedback_ready_event: torch.cuda.Event | None = None
+    snapshot_ready_event: torch.cuda.Event | None = None
     completion_recorded: bool = False
     completion_check_started: bool = False
     completion_event_ready_at_resolve: bool | None = None
-    completion_event_wait_ms: float = 0.0
-    snapshot_timing_start_event: torch.cuda.Event | None = None
-    snapshot_timing_end_event: torch.cuda.Event | None = None
-    snapshot_guard_device_ms: float = 0.0
     resolved: bool = False
 
 
@@ -1541,7 +1537,6 @@ class PredictorSpeculativeMixin:
         pending_frame: ConditionalPendingSpeculativeFrame,
         *,
         guard_feedback: bool,
-        diagnostics: bool = False,
     ) -> None:
         runtime = self.code_predictor_conditional_runtime
         if pending_frame.resolved or runtime.pending_frame is not pending_frame:
@@ -1557,45 +1552,25 @@ class PredictorSpeculativeMixin:
             raise RuntimeError("conditional CodePredictor receipt ownership changed")
         try:
             with torch.cuda.device(self.predictor_device):
+                current_stream = torch.cuda.current_stream(self.predictor_device)
                 if guard_feedback:
                     controller = runtime.controller
                     feedback_snapshot = runtime.feedback_snapshot
-                    current_stream = torch.cuda.current_stream(self.predictor_device)
                     if feedback_snapshot is None:
                         feedback_snapshot = torch.empty_like(self.output_embeds[:1])
                         runtime.feedback_snapshot = feedback_snapshot
-                    else:
-                        pass
                     if controller is None or feedback_snapshot is None:
                         raise RuntimeError(
                             "conditional feedback guard resources are missing"
                         )
-                    else:
-                        pass
-                    if diagnostics:
-                        pending_frame.snapshot_timing_start_event = torch.cuda.Event(
-                            enable_timing=True
-                        )
-                        pending_frame.snapshot_timing_start_event.record(current_stream)
-                    else:
-                        pass
                     controller.guard_feedback(
                         receipt.device_ledger,
                         self.output_embeds[:1],
                         feedback_snapshot,
                     )
                     pending_frame.summed_embeddings = feedback_snapshot.unsqueeze(1)
-                    pending_frame.feedback_ready_event = torch.cuda.Event()
-                    pending_frame.feedback_ready_event.record(current_stream)
-                    if diagnostics:
-                        pending_frame.snapshot_timing_end_event = torch.cuda.Event(
-                            enable_timing=True
-                        )
-                        pending_frame.snapshot_timing_end_event.record(current_stream)
-                    else:
-                        pass
-                else:
-                    pass
+                pending_frame.snapshot_ready_event = torch.cuda.Event()
+                pending_frame.snapshot_ready_event.record(current_stream)
                 receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
                 receipt.completion_event.record(
                     torch.cuda.current_stream(self.predictor_device)
@@ -1612,8 +1587,6 @@ class PredictorSpeculativeMixin:
     def resolve_code_predictor_conditional_frame(
         self,
         pending_frame: ConditionalPendingSpeculativeFrame,
-        *,
-        diagnostics: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         runtime = self.code_predictor_conditional_runtime
         if pending_frame.resolved:
@@ -1637,33 +1610,8 @@ class PredictorSpeculativeMixin:
             completion_event_ready = receipt.completion_event.query()
             if pending_frame.deferred_completion_requested:
                 pending_frame.completion_event_ready_at_resolve = completion_event_ready
-            else:
-                pass
             if not completion_event_ready:
-                if diagnostics:
-                    wait_started_ns = time.perf_counter_ns()
-                else:
-                    pass
                 receipt.completion_event.synchronize()
-                if diagnostics:
-                    pending_frame.completion_event_wait_ms = (
-                        time.perf_counter_ns() - wait_started_ns
-                    ) / 1_000_000
-                else:
-                    pass
-            else:
-                pass
-            if diagnostics and (
-                pending_frame.snapshot_timing_start_event is not None
-                and pending_frame.snapshot_timing_end_event is not None
-            ):
-                pending_frame.snapshot_guard_device_ms = (
-                    pending_frame.snapshot_timing_start_event.elapsed_time(
-                        pending_frame.snapshot_timing_end_event
-                    )
-                )
-            else:
-                pass
             completion_ready = True
             final_depth, round_count, status = receipt.host_state.tolist()
             ledger_rows = receipt.host_ledger.tolist()
@@ -1782,8 +1730,6 @@ class PredictorSpeculativeMixin:
                     "Conditional CodePredictor completion wait failed; terminating GPU worker"
                 )
                 terminate_gpu_worker()
-            else:
-                pass
             raise
         finally:
             if completion_ready:

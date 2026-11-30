@@ -799,7 +799,7 @@ def test_retracted_request_history_gets_its_own_storage_before_requeue(
     )  # noqa: leading-underscore  # production name
 
     assert scheduler.waiting_queue == [retracted, fresh]
-    assert retracted_request_ids == [retracted.rid]
+    assert retracted_request_ids == []
     history = retracted.omni_data.decode_input_embeds
     assert torch.equal(torch.stack(history), expected)
     storages = {row.untyped_storage().data_ptr() for row in history}
@@ -815,6 +815,31 @@ def test_retracted_request_history_gets_its_own_storage_before_requeue(
     assert fresh_storages == [
         snapshot.untyped_storage().data_ptr() for snapshot in snapshots
     ]
+
+
+def test_retract_resolves_model_work_before_releasing_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    request = retractable_request("deferred")
+    scheduler, _ = retract_scheduler(
+        monkeypatch,
+        running_requests=[request],
+        last_batch=None,
+        chunked_request=None,
+    )
+    scheduler.model_runner = SimpleNamespace(
+        on_request_retracted=lambda request_id: events.append(f"resolve {request_id}")
+    )
+    monkeypatch.setattr(
+        omni_scheduler_module,
+        "retract_all",
+        lambda **_kwargs: events.append("release kv"),
+    )
+
+    assert OmniScheduler.retract_running_requests(scheduler) == 1
+
+    assert events == ["resolve deferred", "release kv"]
 
 
 def test_retracted_request_without_history_is_requeued_untouched() -> None:
@@ -1628,8 +1653,10 @@ def test_omni_scheduler_abort_propagates_immediate_kv_cleanup_failure(
     monkeypatch,
 ) -> None:
     """Immediate abort cleanup must not hide allocator failures."""
+    events: list[str] = []
 
     def fail_release(_req, _cache, *, checkpoint) -> None:
+        events.append("release kv")
         raise RuntimeError("kv cleanup failed")
 
     monkeypatch.setattr(omni_scheduler_module, "release_kv_cache", fail_release)
@@ -1646,6 +1673,13 @@ def test_omni_scheduler_abort_propagates_immediate_kv_cleanup_failure(
     scheduler.inbox = Queue()
     scheduler.waiting_queue = []
     scheduler.tree_cache = object()
+    scheduler.scheduler_thread_id = threading.get_ident()
+    scheduler.model_runner = SimpleNamespace(
+        before_request_cleanup=lambda request_id, *, succeeded: events.append(
+            f"cleanup {request_id} {succeeded}"
+        ),
+        can_flush_cache=lambda: True,
+    )
 
     req = make_abortable_req(
         "req-fail",
@@ -1663,6 +1697,43 @@ def test_omni_scheduler_abort_propagates_immediate_kv_cleanup_failure(
 
     assert batch.reqs == [req]
     assert req.finished_reason.to_json()["type"] == "abort"
+    assert events == ["cleanup req-fail False", "release kv"]
+
+
+def test_off_thread_abort_is_queued_while_model_work_is_pending() -> None:
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.scheduler_thread_id = threading.get_ident() + 1
+    scheduler.enable_overlap = False
+    scheduler.session_bridge = None
+    scheduler.tp_size = 1
+    scheduler.is_entry_rank = True
+    scheduler.model_runner = SimpleNamespace(can_flush_cache=lambda: False)
+    scheduler.inbox = Queue()
+
+    scheduler.abort("deferred-owner", defer_running_cleanup=False)
+
+    message = scheduler.inbox.get_nowait()
+    assert (message.request_id, message.type) == ("deferred-owner", "abort")
+
+
+@pytest.mark.parametrize(
+    ("action", "payload"),
+    [
+        (omni_scheduler_module.ADMIN_PAUSE_GENERATION, {"mode": "in_place"}),
+        (omni_scheduler_module.ADMIN_INIT_WEIGHTS_UPDATE_GROUP, {}),
+        (omni_scheduler_module.ADMIN_DESTROY_WEIGHTS_UPDATE_GROUP, {}),
+    ],
+)
+def test_mutating_admin_operations_reject_pending_model_work(
+    action: str, payload: dict[str, object]
+) -> None:
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.model_runner = SimpleNamespace(can_flush_cache=lambda: False)
+
+    result = scheduler.run_admin_action(action, payload)
+
+    assert result["success"] is False
+    assert "model-owned work is pending" in result["message"]
 
 
 def test_immediate_abort_frees_a_beam_group_before_the_leader_kv(
@@ -5695,6 +5766,7 @@ def test_omni_scheduler_stop_runs_shutdown_callback_once() -> None:
     scheduler.enable_overlap = False
     shutdowns: list[None] = []
     scheduler.running = True
+    scheduler.scheduler_thread_id = None
     scheduler.request_admission_lock = threading.RLock()
     scheduler.pending_request_admissions = {}
     scheduler.shutdown_lock = threading.Lock()
@@ -5706,6 +5778,26 @@ def test_omni_scheduler_stop_runs_shutdown_callback_once() -> None:
 
     assert scheduler.running is False
     assert shutdowns == [None]
+
+
+def test_omni_scheduler_stop_queues_active_worker_cleanup_on_its_thread() -> None:
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.enable_overlap = False
+    scheduler.running = True
+    scheduler.scheduler_thread_id = threading.get_ident() + 1
+    scheduler.is_entry_rank = True
+    scheduler.inbox = Queue()
+    scheduler.shutdown_lock = threading.Lock()
+    shutdowns: list[None] = []
+    scheduler.shutdown_callback = lambda: shutdowns.append(None)
+    scheduler.async_d2h_worker = None
+
+    scheduler.stop()
+
+    message = scheduler.inbox.get_nowait()
+    assert (message.request_id, message.type) == ("", "stop")
+    assert scheduler.running is True
+    assert shutdowns == []
 
 
 @pytest.mark.parametrize(

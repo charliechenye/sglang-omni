@@ -311,6 +311,7 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         self.silence_codec_ids: torch.Tensor | None = None
         self.wrapper: Qwen3TTSModel | None = None
         self.talker_model: Qwen3TTSTalker | None = None
+        self.model_runner: Qwen3TTSModelRunner | None = None
         self.stream_output_builder: (
             StreamOutputBuilder[Qwen3TTSSGLangRequestData] | None
         ) = None
@@ -689,12 +690,13 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             "sglang_omni.models.qwen3_tts.model_runner"
         )
 
-        return model_runner_mod.Qwen3TTSModelRunner(
+        self.model_runner = model_runner_mod.Qwen3TTSModelRunner(
             model_worker,
             output_proc,
             leading_silence_mask_frames=self.leading_silence_mask_frames,
             silence_codec_ids=self.silence_codec_ids,
         )
+        return self.model_runner
 
     def make_adapters(
         self, model: Qwen3TTSTalker | Qwen3TTSPromptFrontend | None
@@ -725,6 +727,9 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
         return {"shutdown_callback": self.close_predictor_backend}
 
     def close_predictor_backend(self) -> None:
+        if self.model_runner is not None:
+            self.model_runner.shutdown()
+            self.model_runner = None
         talker_model = self.talker_model
         if talker_model is not None:
             talker_model.close_code_predictor_speculative_backend()

@@ -364,7 +364,6 @@ def test_deferred_conditional_snapshots_survive_workspace_reuse() -> None:
 
     request_data = SimpleNamespace(
         output_codes=[],
-        output_codes_ready_events=[],
         latest_stream_code_chunk=None,
         codes_ready_event=None,
         stream_codec_output=False,
@@ -372,10 +371,8 @@ def test_deferred_conditional_snapshots_survive_workspace_reuse() -> None:
     )
     runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
     runner.model = talker
-    runner.p23_deferred_completion_diagnostics = None
     runner.p23_deferred_completion_counters = None
     runner.provisional_talker_owner = None
-    runner.p23_forward_started_at_ns = None
     runner.has_pending_code_step = True
     runner.codes_event_module = None
 

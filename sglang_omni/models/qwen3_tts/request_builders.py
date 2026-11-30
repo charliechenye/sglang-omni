@@ -157,7 +157,6 @@ class Qwen3TTSSGLangRequestData(SGLangARRequestData):
 
     enforce_request_limits: bool = True
     output_codes: list[torch.Tensor] = field(default_factory=list)
-    output_codes_ready_events: list[torch.Event | None] = field(default_factory=list)
     latest_stream_code_chunk: torch.Tensor | None = None
     codes_ready_event: torch.Event | None = None
     stream_ref_sent: bool = False
@@ -2069,33 +2068,16 @@ def apply_sglang_qwen3_tts_result(
         pass
     code_parts: list[torch.Tensor] = []
     if data.output_codes:
-        if len(data.output_codes_ready_events) != len(data.output_codes):
-            raise RuntimeError(
-                "Qwen3-TTS output codec frames and readiness events are misaligned"
-            )
-        else:
-            pass
-        for codec_frame, ready_event in zip(
-            data.output_codes,
-            data.output_codes_ready_events,
-            strict=True,
+        if data.codes_ready_event is not None and has_device_streams(
+            data.output_codes[-1].device
         ):
-            if ready_event is not None and has_device_streams(codec_frame.device):
-                torch.get_device_module(codec_frame.device).current_stream(
-                    codec_frame.device
-                ).wait_event(ready_event)
-            else:
-                pass
-    else:
-        pass
+            torch.get_device_module(data.output_codes[-1].device).current_stream(
+                data.output_codes[-1].device
+            ).wait_event(data.codes_ready_event)
     if data.ref_code is not None and data.ref_code_len:
         code_parts.append(data.ref_code.to(dtype=torch.long))
-    else:
-        pass
     if data.output_codes:
         code_parts.append(torch.stack(data.output_codes, dim=0).to(dtype=torch.long))
-    else:
-        pass
 
     if code_parts:
         device = code_parts[0].device
@@ -2103,8 +2085,13 @@ def apply_sglang_qwen3_tts_result(
             [part.to(device=device, dtype=torch.long) for part in code_parts],
             dim=0,
         )
-        # note (ratish): the vocoder's decode and a cross-process send read these on the default stream, which waits for them as when the talker ran there.
-        hand_off_to_default_stream(codes)
+        codes_ready_event = None
+        if has_device_streams(codes.device):
+            device_module = torch.get_device_module(codes.device)
+            codes_ready_event = device_module.Event()
+            codes_ready_event.record()
+        # note (ratish): the vocoder and cross-process sends need the assembled result, not future Talker work.
+        hand_off_to_default_stream(codes, codes_ready_event)
     else:
         codes = torch.empty((0, 0), dtype=torch.long)
 
@@ -2129,6 +2116,121 @@ def apply_sglang_qwen3_tts_result(
     )
 
 
+@dataclass(slots=True)
+class Qwen3TTSStreamOutputBuilder:
+    handed_off_event: torch.Event | None = None
+
+    def __call__(
+        self,
+        request_id: str,
+        data: Qwen3TTSSGLangRequestData,
+        request_output: RequestOutput,
+    ) -> list[OutgoingMessage]:
+        params = data.stage_payload.request.params
+        if (
+            not data.stream_codec_output
+            or not isinstance(params, dict)
+            or not params.get("stream")
+        ):
+            return []
+        codes = data.latest_stream_code_chunk
+        if codes is None:
+            return []
+        data.latest_stream_code_chunk = None
+        ready_event = data.codes_ready_event
+        has_device_work = False
+        if has_device_streams(codes.device):
+            device_module = torch.get_device_module(codes.device)
+            current_stream = device_module.current_stream(codes.device)
+        else:
+            device_module = None
+            current_stream = None
+        if codes.ndim == 1:
+            codes = codes.unsqueeze(0)
+        elif codes.ndim != 2:
+            raise ValueError(
+                f"Qwen3-TTS stream codes must be [Q] or [T, Q], got {tuple(codes.shape)}"
+            )
+
+        metadata: dict[str, object] = {
+            "modality": "audio_codes",
+            "stream": True,
+            "num_quantizers": int(codes.shape[-1]),
+        }
+        if not data.stream_ref_sent:
+            ref_code = data.ref_code
+            ref_code_len = 0
+            if ref_code is not None and ref_code.numel() > 0:
+                if device_module is not None and ready_event is not None:
+                    current_stream.wait_event(ready_event)
+                if device_module is not None and codes.device.type != "cpu":
+                    codes.record_stream(current_stream)
+                if device_module is not None and ref_code.device.type != "cpu":
+                    ref_code.record_stream(current_stream)
+                if ref_code.device != codes.device or ref_code.dtype != torch.long:
+                    ref_code = ref_code.to(device=codes.device, dtype=torch.long)
+                    has_device_work = True
+                if ref_code.ndim != 2 or ref_code.shape[-1] != codes.shape[-1]:
+                    raise ValueError(
+                        "Qwen3-TTS reference codes must have shape [T, Q] matching "
+                        f"stream codes, got {tuple(ref_code.shape)} and "
+                        f"{tuple(codes.shape)}"
+                    )
+                ref_code_len = int(ref_code.shape[0])
+                codes = torch.cat((ref_code, codes), dim=0)
+                has_device_work = True
+            metadata["ref_code_len"] = ref_code_len
+            if INITIAL_CODEC_CHUNK_FRAMES_PARAM in params:
+                metadata[INITIAL_CODEC_CHUNK_FRAMES_PARAM] = params[
+                    INITIAL_CODEC_CHUNK_FRAMES_PARAM
+                ]
+            if data.suppress_bootstrap_silence:
+                metadata["bootstrap_silence_suppression"] = True
+            data.stream_ref_sent = True
+
+        codes = codes.detach()
+        if codes.dtype != torch.long:
+            if (
+                device_module is not None
+                and ready_event is not None
+                and not has_device_work
+            ):
+                current_stream.wait_event(ready_event)
+                if codes.device.type != "cpu":
+                    codes.record_stream(current_stream)
+            codes = codes.to(dtype=torch.long)
+            has_device_work = True
+        if device_module is not None and current_stream is not None:
+            if has_device_work:
+                codes_ready_event = device_module.Event()
+                codes_ready_event.record(current_stream)
+                data.codes_ready_event = codes_ready_event
+                ready_event = codes_ready_event
+            else:
+                codes_ready_event = ready_event
+            if codes_ready_event is not None:
+                metadata["codes_ready_event"] = codes_ready_event
+                if codes_ready_event is not self.handed_off_event:
+                    hand_off_to_default_stream(codes, codes_ready_event)
+                    self.handed_off_event = codes_ready_event
+            else:
+                hand_off_to_default_stream(codes)
+        return [
+            OutgoingMessage(
+                request_id=request_id,
+                type="stream",
+                data=codes,
+                target="vocoder",
+                metadata=metadata,
+            )
+        ]
+
+    def flush(
+        self, request_id: str, data: Qwen3TTSSGLangRequestData
+    ) -> list[OutgoingMessage]:
+        return self(request_id, data, RequestOutput(request_id=request_id))
+
+
 def make_qwen3_tts_scheduler_adapters(
     *, model: PromptModel | None, wrapper: object
 ) -> tuple[
@@ -2148,117 +2250,4 @@ def make_qwen3_tts_scheduler_adapters(
     def result_adapter(data: Qwen3TTSSGLangRequestData) -> StagePayload:
         return apply_sglang_qwen3_tts_result(data.stage_payload, data)
 
-    handed_off_event: torch.Event | None = None
-
-    def stream_output_builder(
-        request_id: str,
-        data: Qwen3TTSSGLangRequestData,
-        req_output: RequestOutput,
-    ) -> list[OutgoingMessage]:
-        nonlocal handed_off_event
-        del req_output
-        params = data.stage_payload.request.params
-        if (
-            not data.stream_codec_output
-            or not isinstance(params, dict)
-            or not params.get("stream")
-        ):
-            return []
-        else:
-            pass
-
-        codes = data.latest_stream_code_chunk
-        if codes is None:
-            return []
-        else:
-            pass
-        data.latest_stream_code_chunk = None
-        if has_device_streams(codes.device):
-            device_module = torch.get_device_module(codes.device)
-            current_stream = device_module.current_stream(codes.device)
-            if data.codes_ready_event is not None:
-                current_stream.wait_event(data.codes_ready_event)
-            else:
-                pass
-            if codes.device.type != "cpu":
-                codes.record_stream(current_stream)
-            else:
-                pass
-        else:
-            device_module = None
-            current_stream = None
-        if codes.ndim == 1:
-            codes = codes.unsqueeze(0)
-        elif codes.ndim != 2:
-            raise ValueError(
-                f"Qwen3-TTS stream codes must be [Q] or [T, Q], got {tuple(codes.shape)}"
-            )
-        else:
-            pass
-
-        metadata: dict[str, object] = {
-            "modality": "audio_codes",
-            "stream": True,
-            "num_quantizers": int(codes.shape[-1]),
-        }
-        if not data.stream_ref_sent:
-            ref_code = data.ref_code
-            ref_code_len = 0
-            if ref_code is not None and ref_code.numel() > 0:
-                ref_code = ref_code.to(device=codes.device, dtype=torch.long)
-                if ref_code.ndim != 2 or ref_code.shape[-1] != codes.shape[-1]:
-                    raise ValueError(
-                        "Qwen3-TTS reference codes must have shape [T, Q] matching "
-                        f"stream codes, got {tuple(ref_code.shape)} and "
-                        f"{tuple(codes.shape)}"
-                    )
-                else:
-                    pass
-                ref_code_len = int(ref_code.shape[0])
-                codes = torch.cat((ref_code, codes), dim=0)
-            else:
-                pass
-            metadata["ref_code_len"] = ref_code_len
-            if INITIAL_CODEC_CHUNK_FRAMES_PARAM in params:
-                metadata[INITIAL_CODEC_CHUNK_FRAMES_PARAM] = params[
-                    INITIAL_CODEC_CHUNK_FRAMES_PARAM
-                ]
-            else:
-                pass
-            if data.suppress_bootstrap_silence:
-                metadata["bootstrap_silence_suppression"] = True
-            else:
-                pass
-            data.stream_ref_sent = True
-        else:
-            pass
-
-        codes = codes.detach().to(dtype=torch.long)
-        if device_module is not None and current_stream is not None:
-            codes_ready_event = device_module.Event()
-            codes_ready_event.record(current_stream)
-            data.codes_ready_event = codes_ready_event
-            # note (luojiaxuan): the vocoder shares this process and reads the
-            # chunk on its own stream, so it waits on the event that marks the
-            # chunk complete instead of on everything the talker has enqueued.
-            metadata["codes_ready_event"] = codes_ready_event
-            # note (ratish): a step's chunks share its event and snapshot, so a cross-process send's default stream waits once a step.
-            if codes_ready_event is not handed_off_event:
-                hand_off_to_default_stream(codes, codes_ready_event)
-                handed_off_event = codes_ready_event
-            else:
-                pass
-        else:
-            pass
-
-        return [
-            OutgoingMessage(
-                request_id=request_id,
-                type="stream",
-                data=codes,
-                target="vocoder",
-                metadata=metadata,
-            )
-        ]
-
-    return request_builder, result_adapter, stream_output_builder
+    return request_builder, result_adapter, Qwen3TTSStreamOutputBuilder()

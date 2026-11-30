@@ -953,6 +953,10 @@ class ModelRunner(Generic[RequestDataInput]):
         """Resolve model-owned work before a request's resources are released."""
         return None
 
+    def can_flush_cache(self) -> bool:
+        """Whether model-owned in-flight work permits KV cache invalidation."""
+        return True
+
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Request ids whose ``generation_steps`` must NOT advance this step.
 
