@@ -121,14 +121,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         self.p23_deferred_completion_enabled = (
             os.environ.get("SGLANG_OMNI_QTTS_P23_DEFERRED_COMPLETION") == "1"
         )
-        if (
-            self.p23_deferred_completion_enabled
-            and tp_worker.server_args.max_running_requests != 1
-        ):
-            raise ValueError(
-                "Qwen3-TTS deferred Predictor completion requires "
-                "max_running_requests=1"
-            )
         self.p23_deferred_completion_counters = (
             {
                 "deferred_frames": 0,
@@ -395,6 +387,11 @@ class Qwen3TTSModelRunner(ModelRunner):
         semantic_positions: torch.Tensor | None,
     ) -> bool:
         if not self.deferred_request_batch_is_supported(forward_batch, requests):
+            return False
+        if (
+            not self.model.code_predictor_p16_enabled
+            or self.model.code_predictor_p16_backend != "conditional"
+        ):
             return False
         return (
             self.model.code_predictor_p16_frame_ineligibility_reason(

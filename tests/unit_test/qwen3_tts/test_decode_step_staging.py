@@ -15,6 +15,7 @@ from typing import Literal
 import pytest
 import torch
 
+from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.qwen3_tts import request_builders
 from sglang_omni.models.qwen3_tts.model_runner import (
@@ -102,7 +103,7 @@ def make_p23_runner(
     return runner
 
 
-def test_deferred_completion_requires_single_request_capacity(
+def test_deferred_completion_allows_configured_capacity_above_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def initialize_base(
@@ -116,16 +117,121 @@ def test_deferred_completion_requires_single_request_capacity(
     monkeypatch.setenv("SGLANG_OMNI_QTTS_P23_DEFERRED_COMPLETION", "1")
     runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
     tp_worker = ModelWorker.__new__(ModelWorker)
-    tp_worker.server_args = SimpleNamespace(max_running_requests=2)
+    tp_worker.server_args = SimpleNamespace(max_running_requests=64)
     output_processor = SGLangOutputProcessor.__new__(SGLangOutputProcessor)
 
-    with pytest.raises(ValueError, match="max_running_requests=1"):
-        runner.__init__(
-            tp_worker,
-            output_processor,
-            leading_silence_mask_frames=0,
-            silence_codec_ids=torch.empty((0,), dtype=torch.long),
+    runner.__init__(
+        tp_worker,
+        output_processor,
+        leading_silence_mask_frames=0,
+        silence_codec_ids=torch.empty((0,), dtype=torch.long),
+    )
+
+    assert runner.p23_deferred_completion_enabled is True
+    assert runner.p23_deferred_completion_counters is not None
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "enabled", "backend", "is_decode", "expected"),
+    [
+        (1, True, "conditional", True, True),
+        (2, True, "conditional", True, False),
+        (1, False, "conditional", True, False),
+        (1, True, "host", True, False),
+        (1, True, "conditional", False, False),
+    ],
+)
+def test_deferred_eligibility_uses_actual_conditional_batch(
+    batch_size: int,
+    enabled: bool,
+    backend: str,
+    is_decode: bool,
+    expected: bool,
+) -> None:
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_enabled=enabled,
+            code_predictor_p16_backend=backend,
+            code_predictor_p16_frame_ineligibility_reason=lambda *_args: None,
         )
+    )
+    requests = step(torch.zeros(batch_size, dtype=torch.long))[2]
+    for request in requests:
+        request.data.stage_payload = SimpleNamespace(data={"task_type": "CustomVoice"})
+    forward_batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_decode=lambda: is_decode),
+        input_ids=torch.zeros(batch_size, dtype=torch.long),
+    )
+
+    assert (
+        runner.can_defer_conditional_completion(
+            forward_batch,
+            requests,
+            torch.zeros((batch_size, 1), dtype=torch.long),
+            torch.zeros((batch_size, 1, 2)),
+            torch.zeros((batch_size,), dtype=torch.long),
+        )
+        is expected
+    )
+
+
+def test_original_conditional_backend_keeps_scheduler_thread_ownership_without_p23() -> (
+    None
+):
+    model = SimpleNamespace(
+        code_predictor_p16_enabled=True,
+        code_predictor_p16_backend="conditional",
+    )
+    runner = make_p23_runner(model)
+    runner.p23_deferred_completion_enabled = False
+
+    assert runner.requires_scheduler_thread_ownership() is True
+
+    model.code_predictor_p16_enabled = False
+    assert runner.requires_scheduler_thread_ownership() is False
+
+
+def test_original_conditional_dispatch_stays_non_deferred_without_p23() -> None:
+    result, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
+    output_codes = torch.tensor([[[7], [8], [9]]], dtype=torch.long)
+    output_embeddings = torch.tensor([[[0.7, 0.8]]])
+    pending_frame = make_pending_frame(output_codes, output_embeddings)
+    pending_frame.completion_recorded = True
+    dispatches: list[str] = []
+
+    def conditional_forward(
+        layer0_codes: torch.Tensor,
+        talker_hidden: torch.Tensor,
+        semantic_positions: torch.Tensor | None = None,
+    ) -> ConditionalPendingSpeculativeFrame:
+        assert layer0_codes.shape == (1, 1)
+        assert talker_hidden.shape == (1, 1, 2)
+        assert semantic_positions is not None
+        dispatches.append("conditional")
+        return pending_frame
+
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_enabled=True,
+            code_predictor_p16_backend="conditional",
+            code_predictor_p16_telemetry=None,
+            code_predictor_spec_frame_ineligibility_reason=None,
+            code_predictor_forward_async=conditional_forward,
+        )
+    )
+    runner.p23_deferred_completion_enabled = False
+    runner.p23_deferred_completion_counters = None
+    runner.stage_token_ids = lambda _result, _ids: None
+    runner.sample_positions = lambda _batch, _device: None
+
+    runner.collect_codes(result, forward_batch, None, requests)
+
+    assert dispatches == ["conditional"]
+    assert runner.pending_conditional_frame_publication is not None
+    assert (
+        runner.pending_conditional_frame_publication.speculative_frame is pending_frame
+    )
+    assert pending_frame.deferred_completion_requested is False
 
 
 def test_conditional_runtime_frame_blocks_resource_transition_before_publication() -> (
