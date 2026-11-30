@@ -3261,6 +3261,7 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         step_messages: list[OutgoingMessage] = []
+        published_request_ids: list[str] = []
         for sched_req in sched_output.requests:
             rid = sched_req.request_id
             if rid in skip_rids or rid in self.aborted_request_ids:
@@ -3283,6 +3284,10 @@ class OmniScheduler(Generic[RequestDataT]):
                 else:
                     continue
                 messages = list(messages)
+                if any(message.type == "stream" for message in messages):
+                    published_request_ids.append(rid)
+                else:
+                    pass
             except Exception as error:
                 logger.exception(
                     f"OmniScheduler stream output failed for request {rid}"
@@ -3293,6 +3298,12 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 self.stage_stream_messages(rid, messages, step_messages)
         put_messages(self.outbox, step_messages)
+        model_runner = self.model_runner
+        if model_runner is not None:
+            for request_id in published_request_ids:
+                model_runner.on_request_output_published(request_id)
+        else:
+            pass
 
     def stage_stream_messages(
         self,
@@ -3315,9 +3326,18 @@ class OmniScheduler(Generic[RequestDataT]):
     def put_stream_messages(
         self, request_id: str, messages: Iterable[OutgoingMessage]
     ) -> None:
+        message_list = list(messages)
         staged: list[OutgoingMessage] = []
-        self.stage_stream_messages(request_id, messages, staged)
+        self.stage_stream_messages(request_id, message_list, staged)
         put_messages(self.outbox, staged)
+        if any(message.type == "stream" for message in message_list):
+            model_runner = self.model_runner
+            if model_runner is not None:
+                model_runner.on_request_output_published(request_id)
+            else:
+                pass
+        else:
+            pass
 
     def flush_stream_output(self, request_id: str, req_data: ARRequestData) -> None:
         session_unit = self.active_session_unit(request_id)
@@ -3390,6 +3410,18 @@ class OmniScheduler(Generic[RequestDataT]):
         reqs = list(batch.reqs)
         request_ids = [req.rid for req in reqs]
         logger.exception("OmniScheduler batch failed for requests=%s", request_ids)
+        model_runner = self.model_runner
+        if model_runner is not None:
+            for request_id in request_ids:
+                try:
+                    model_runner.on_request_terminal(request_id, False)
+                except Exception as cleanup_error:
+                    logger.exception(
+                        f"OmniScheduler deferred model work cleanup failed for request {request_id}"
+                    )
+                    error = cleanup_error
+        else:
+            pass
         # note (Richard Wang): free possibly unwritten KV uncached, never on a listener thread
         for req in reqs:
             req.skip_radix_cache_insert = True
@@ -3563,6 +3595,17 @@ class OmniScheduler(Generic[RequestDataT]):
                 # FINISH_ABORT; run the cleanup abort() deferred (callbacks are
                 # idempotent) and drop the stale terminal result so it cannot
                 # resurrect the request downstream.
+                model_runner = self.model_runner
+                if model_runner is not None:
+                    try:
+                        model_runner.on_request_terminal(rid, False)
+                    except Exception as error:
+                        logger.exception(
+                            f"OmniScheduler deferred model work cleanup failed for request {rid}"
+                        )
+                        self.emit_request_error(rid, error)
+                else:
+                    pass
                 self.run_abort_callback(rid)
                 self.first_emit_done.discard(rid)
                 self.emit_model_path_end_once(rid, status="aborted")
@@ -3574,6 +3617,11 @@ class OmniScheduler(Generic[RequestDataT]):
             result = None
             terminal_error = None
             try:
+                model_runner = self.model_runner
+                if model_runner is not None:
+                    model_runner.before_request_terminal_output(rid, succeeded=True)
+                else:
+                    pass
                 if self.draft_worker is not None and (
                     not self.enable_plain_fallback or data.decode_path == "spec"
                 ):
@@ -3702,6 +3750,11 @@ class OmniScheduler(Generic[RequestDataT]):
                     data=result,
                 )
             )
+            model_runner = self.model_runner
+            if model_runner is not None:
+                model_runner.on_request_output_published(rid)
+            else:
+                pass
 
     def emit_speculative_tokens(
         self, request: Req, request_data: SGLangARRequestData
@@ -3927,6 +3980,11 @@ class OmniScheduler(Generic[RequestDataT]):
             self.pending_request_admissions.clear()
 
     def shutdown_resources(self) -> None:
+        model_runner = self.model_runner
+        if model_runner is not None:
+            model_runner.before_scheduler_idle()
+        else:
+            pass
         with self.shutdown_lock:
             callback = self.shutdown_callback
             self.shutdown_callback = None
@@ -4169,6 +4227,11 @@ class OmniScheduler(Generic[RequestDataT]):
     def run_admin_action(
         self, action: str, payload: dict[str, object] | None = None
     ) -> AdminActionResult:
+        model_runner = self.model_runner
+        if model_runner is not None:
+            model_runner.before_scheduler_admin()
+        else:
+            pass
         payload = dict(payload or {})
         if action == ADMIN_MODEL_INFO:
             return self.admin_model_info()
@@ -4811,6 +4874,10 @@ class OmniScheduler(Generic[RequestDataT]):
                     pass
             else:
                 self._sched_idled = True  # noqa: leading-underscore
+                if self.model_runner is not None:
+                    self.model_runner.before_scheduler_idle()
+                else:
+                    pass
                 self.self_check_during_idle()
                 self.sleep_during_idle()
 
@@ -4921,6 +4988,10 @@ class OmniScheduler(Generic[RequestDataT]):
                 pass
             self.last_batch = batch
             if batch is None:
+                if self.model_runner is not None:
+                    self.model_runner.before_scheduler_idle()
+                else:
+                    pass
                 self.self_check_during_idle()
                 self.sleep_during_idle()
             else:
@@ -5351,6 +5422,10 @@ class OmniScheduler(Generic[RequestDataT]):
                         pass
                 else:
                     self._sched_idled = True  # noqa: leading-underscore
+                    if self.model_runner is not None:
+                        self.model_runner.before_scheduler_idle()
+                    else:
+                        pass
                     self.self_check_during_idle()
                     self.sleep_during_idle()
 

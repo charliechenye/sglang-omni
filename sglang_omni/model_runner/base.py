@@ -723,6 +723,11 @@ class ModelRunner(Generic[RequestDataInput]):
                     )
                 )
             ):
+                self.before_sample_next_token_ids(
+                    forward_batch,
+                    schedule_batch,
+                    requests,
+                )
                 batch_result.next_token_ids = self.sample_next_token_ids(
                     batch_result.logits_output,
                     forward_batch,
@@ -943,6 +948,18 @@ class ModelRunner(Generic[RequestDataInput]):
 
     def on_request_retracted(self, request_id: str) -> None:
         """Hook when a request is retracted and requeued."""
+
+    def before_scheduler_admin(self) -> None:
+        """Drain model-owned asynchronous work before an administrative action."""
+
+    def before_request_terminal_output(self, request_id: str, succeeded: bool) -> None:
+        """Resolve model-owned output before terminal publication or cleanup."""
+
+    def on_request_output_published(self, request_id: str) -> None:
+        """Record model-owned output after it enters the scheduler outbox."""
+
+    def before_scheduler_idle(self) -> None:
+        """Drain model-owned asynchronous work before the scheduler idles."""
         return None
 
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:
@@ -1277,6 +1294,14 @@ class ModelRunner(Generic[RequestDataInput]):
         requests: list[SchedulerRequest],
     ) -> bool:
         return False
+
+    def before_sample_next_token_ids(
+        self,
+        forward_batch: ForwardBatch | None,
+        schedule_batch: ScheduleBatch,
+        requests: list[SchedulerRequest],
+    ) -> None:
+        """Run after the model forward and before next-token sampling."""
 
     def requested_capture_hidden_mode_prefill(
         self, schedule_batch: ScheduleBatch, requests: list[SchedulerRequest]

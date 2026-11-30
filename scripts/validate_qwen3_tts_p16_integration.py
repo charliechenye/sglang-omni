@@ -59,6 +59,7 @@ P16_SCHEMA = "qtts-p21-integration-v1"
 P19AB_TRACE_SCHEMA = "qtts-p19ab-exact-trace-v1"
 P16_UPSTREAM_BASE_SHA = "a6e2fc6d98ab6abbed1c0ea40d0a7d6d038f3d74"
 P16_NATIVE_REFERENCE_ROOT_ENV = "SGLANG_OMNI_QTTS_P16_REFERENCE_ROOT"
+P23_DEFERRED_COMPLETION_ENV = "SGLANG_OMNI_QTTS_P23_DEFERRED_COMPLETION"
 P16_NATIVE_REFERENCE_IMPORTS: dict[str, str] = {
     "talker": "sglang_omni/models/qwen3_tts/sglang_model.py",
     "engine_builder": "sglang_omni/models/qwen3_tts/engine_builder.py",
@@ -845,6 +846,7 @@ def build_talker(
         P16_BACKEND_ENV,
         P16_DRAFT_PATH_ENV,
         P16_DRAFT_SHA256_ENV,
+        P23_DEFERRED_COMPLETION_ENV,
         "SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH",
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
@@ -853,6 +855,8 @@ def build_talker(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ[P16_BACKEND_ENV] = backend
+    # note (codex): this validator bypasses the request runner that owns P23.
+    os.environ.pop(P23_DEFERRED_COMPLETION_ENV, None)
     os.environ.pop("SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH", None)
     if enabled:
         if draft_path is None:

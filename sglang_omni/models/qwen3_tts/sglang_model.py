@@ -1490,6 +1490,8 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         layer0_codes: torch.Tensor,
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None,
+        *,
+        defer_completion: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
         if layer0_codes.ndim == 1:
             layer0_codes = layer0_codes.unsqueeze(1)
@@ -1520,9 +1522,21 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         if self.code_predictor_spec_requested_width > 0:
             try:
                 if self.code_predictor_p16_backend == "conditional":
-                    speculative_result = self.launch_code_predictor_conditional_frame(
-                        layer0_codes, talker_hidden, semantic_positions
-                    )
+                    if defer_completion:
+                        speculative_result = (
+                            self.launch_code_predictor_conditional_frame(
+                                layer0_codes,
+                                talker_hidden,
+                                semantic_positions,
+                                defer_completion=True,
+                            )
+                        )
+                    else:
+                        speculative_result = (
+                            self.launch_code_predictor_conditional_frame(
+                                layer0_codes, talker_hidden, semantic_positions
+                            )
+                        )
                 else:
                     speculative_result = self.code_predictor_forward_speculative(
                         layer0_codes, talker_hidden, semantic_positions
@@ -1592,9 +1606,14 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         layer0_codes: torch.Tensor,
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None = None,
+        *,
+        defer_completion: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | ConditionalPendingSpeculativeFrame:
         return self.dispatch_code_predictor(
-            layer0_codes, talker_hidden, semantic_positions
+            layer0_codes,
+            talker_hidden,
+            semantic_positions,
+            defer_completion=defer_completion,
         )
 
     def predictor_graph_stats(self) -> PredictorGraphStats:

@@ -351,7 +351,10 @@ def adopt_prepared_tensors(prepared: Qwen3TTSPreparedRequest) -> None:
             pass
 
 
-def hand_off_to_default_stream(codes: torch.Tensor) -> None:
+def hand_off_to_default_stream(
+    codes: torch.Tensor,
+    ready_event: torch.Event | None = None,
+) -> None:
     """Order the default stream after the talker's stream and keep codes the talker made alive there."""
     if not codes.is_cuda:
         return
@@ -359,7 +362,10 @@ def hand_off_to_default_stream(codes: torch.Tensor) -> None:
         pass
     talker_stream = torch.cuda.current_stream(codes.device)
     default_stream = torch.cuda.default_stream(codes.device)
-    if talker_stream != default_stream:
+    if ready_event is not None:
+        default_stream.wait_event(ready_event)
+        codes.record_stream(default_stream)
+    elif talker_stream != default_stream:
         default_stream.wait_stream(talker_stream)
         codes.record_stream(default_stream)
     else:
@@ -2072,6 +2078,12 @@ def apply_sglang_qwen3_tts_result(
 
     if code_parts:
         device = code_parts[0].device
+        if data.codes_ready_event is not None and has_device_streams(device):
+            torch.get_device_module(device).current_stream(device).wait_event(
+                data.codes_ready_event
+            )
+        else:
+            pass
         codes = torch.cat(
             [part.to(device=device, dtype=torch.long) for part in code_parts],
             dim=0,
@@ -2209,7 +2221,7 @@ def make_qwen3_tts_scheduler_adapters(
             metadata["codes_ready_event"] = data.codes_ready_event
             # note (ratish): a step's chunks share its event and snapshot, so a cross-process send's default stream waits once a step.
             if data.codes_ready_event is not handed_off_event:
-                hand_off_to_default_stream(codes)
+                hand_off_to_default_stream(codes, data.codes_ready_event)
                 handed_off_event = data.codes_ready_event
             else:
                 pass

@@ -284,6 +284,7 @@ def test_start_runs_the_loop_on_the_top_priority_stream_only_when_asked(
 
 def test_shutdown_resources_stops_the_borrowed_d2h_copy_worker_once() -> None:
     scheduler = object.__new__(OmniScheduler)
+    scheduler.model_runner = None
     scheduler.shutdown_lock = threading.Lock()
     calls: list[str] = []
     scheduler.shutdown_callback = lambda: calls.append("callback")
@@ -301,6 +302,7 @@ def test_shutdown_resources_stops_the_borrowed_d2h_copy_worker_once() -> None:
 
 def test_shutdown_resources_without_a_d2h_copy_worker_runs_only_the_callback() -> None:
     scheduler = object.__new__(OmniScheduler)
+    scheduler.model_runner = None
     scheduler.shutdown_lock = threading.Lock()
     calls: list[str] = []
     scheduler.shutdown_callback = lambda: calls.append("callback")
@@ -1957,6 +1959,9 @@ def test_stream_builder_failure_preserves_other_requests(
         execute=lambda schedule: runner_output,
         execute_resolve=lambda pending: runner_output,
         on_request_finished=lambda request_id, request_data: None,
+        before_request_terminal_output=lambda request_id, succeeded: None,
+        on_request_terminal=lambda request_id, succeeded: None,
+        on_request_output_published=lambda request_id: None,
     )
     scheduler.result_adapter = lambda request_data: request_data.output_ids
 
@@ -2143,10 +2148,18 @@ def test_omni_scheduler_flushes_stream_before_terminal_result(monkeypatch) -> No
 
     scheduler.stream_output_builder = stream_output_builder
     scheduler.result_adapter = result_adapter
+    scheduler.model_runner = SimpleNamespace(
+        before_request_terminal_output=lambda request_id, succeeded: calls.append(
+            "resolve"
+        ),
+        on_request_finished=lambda request_id, request_data: None,
+        on_request_terminal=lambda request_id, succeeded: None,
+        on_request_output_published=lambda request_id: None,
+    )
 
     scheduler.stream_output([req])
 
-    assert calls == ["flush", "result"]
+    assert calls == ["resolve", "flush", "result"]
     assert scheduler.outbox.get_nowait().type == "stream"
     assert scheduler.outbox.get_nowait().type == "result"
     assert req.omni_data is None
@@ -2177,6 +2190,7 @@ def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
 
     scheduler.model_runner = SimpleNamespace(
         on_request_finished=lambda _request_id, _data: None,
+        before_request_terminal_output=lambda request_id, succeeded: None,
         on_request_terminal=fail_terminal_callback,
     )
     scheduler.result_adapter = lambda _data: {"text": "must not be published"}
@@ -3190,7 +3204,8 @@ def test_omni_scheduler_fish_abort_during_step_suppresses_chunk_and_result() -> 
 def test_stream_output_sets_finish_reason_and_drains_runner_before_terminal() -> None:
     """The runner hook must fire on a non-abort finish, and strictly before the
     terminal payload lands on the shared outbox."""
-    calls: list[tuple[str, object, str | None, int]] = []
+    calls: list[str] = []
+    finish_calls: list[tuple[str, object, str | None, int]] = []
     scheduler = object.__new__(OmniScheduler)
     init_terminal_output_state(scheduler)
     scheduler.outbox = Queue()
@@ -3202,9 +3217,12 @@ def test_stream_output_sets_finish_reason_and_drains_runner_before_terminal() ->
 
     data = SimpleNamespace(prefill_input_embeds=None, decode_input_embeds=None)
     scheduler.model_runner = SimpleNamespace(
-        on_request_finished=lambda rid, req_data: calls.append(
+        before_request_terminal_output=lambda rid, succeeded: calls.append("resolve"),
+        on_request_finished=lambda rid, req_data: finish_calls.append(
             (rid, req_data, req_data.finish_reason, scheduler.outbox.qsize())
-        )
+        ),
+        on_request_terminal=lambda rid, succeeded: None,
+        on_request_output_published=lambda rid: None,
     )
     finished_reason = SimpleNamespace(to_json=lambda: {"type": "stop"})
     req = SimpleNamespace(
@@ -3221,7 +3239,8 @@ def test_stream_output_sets_finish_reason_and_drains_runner_before_terminal() ->
     scheduler.stream_output([req])
 
     # qsize 0 at call time proves the flush is ordered ahead of the result.
-    assert calls == [("req-1", data, "stop", 0)]
+    assert calls == ["resolve"]
+    assert finish_calls == [("req-1", data, "stop", 0)]
     assert scheduler.outbox.qsize() == 1
     assert scheduler.outbox.get().type == "result"
     assert req.omni_data is None
@@ -3242,7 +3261,11 @@ def test_stream_output_cleans_request_when_runner_finish_hook_fails() -> None:
     def fail_finish_hook(_rid, _data):
         raise RuntimeError("finish hook failed")
 
-    scheduler.model_runner = SimpleNamespace(on_request_finished=fail_finish_hook)
+    scheduler.model_runner = SimpleNamespace(
+        before_request_terminal_output=lambda request_id, succeeded: None,
+        on_request_finished=fail_finish_hook,
+        on_request_terminal=lambda request_id, succeeded: None,
+    )
     data = SimpleNamespace(prefill_input_embeds=None, decode_input_embeds=None)
     req = SimpleNamespace(
         rid="req-hook-error",
@@ -3624,7 +3647,8 @@ def test_stream_output_skips_runner_hook_for_aborted_requests() -> None:
     scheduler.prefill_start_done = set()
     scheduler.prefill_end_done = set()
     scheduler.model_runner = SimpleNamespace(
-        on_request_finished=lambda rid, _data: calls.append(rid)
+        on_request_finished=lambda rid, _data: calls.append(rid),
+        on_request_terminal=lambda rid, succeeded: None,
     )
     data = SimpleNamespace()
     req = SimpleNamespace(

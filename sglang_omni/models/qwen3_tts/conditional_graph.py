@@ -59,6 +59,24 @@ class ConditionalGraphController:
             current_stream = torch.cuda.current_stream(self.state.device)
             self.extension.launch(self.handle, int(current_stream.cuda_stream))
 
+    def guard_feedback(
+        self,
+        ledger: torch.Tensor,
+        source: torch.Tensor,
+        destination: torch.Tensor,
+    ) -> None:
+        if self.handle == 0:
+            raise RuntimeError("conditional CodePredictor controller is closed")
+        else:
+            pass
+        with torch.cuda.device(self.state.device):
+            self.extension.guard_feedback(
+                self.state,
+                ledger,
+                source,
+                destination,
+            )
+
     def close(self) -> None:
         if self.handle == 0:
             return

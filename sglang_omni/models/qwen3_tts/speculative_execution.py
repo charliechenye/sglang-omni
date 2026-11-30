@@ -185,8 +185,15 @@ class ConditionalPendingSpeculativeFrame:
     output_codes: torch.Tensor
     summed_embeddings: torch.Tensor
     receipt: ConditionalCompletionReceipt
+    deferred_completion_requested: bool = False
+    private_snapshots_ready: bool = False
     completion_recorded: bool = False
     completion_check_started: bool = False
+    completion_event_ready_at_resolve: bool | None = None
+    completion_event_wait_ms: float = 0.0
+    snapshot_timing_start_event: torch.cuda.Event | None = None
+    snapshot_timing_end_event: torch.cuda.Event | None = None
+    snapshot_guard_device_ms: float = 0.0
     resolved: bool = False
 
 
@@ -196,6 +203,9 @@ class ConditionalPredictorRuntime:
     controller: ConditionalGraphController | None = None
     receipt: ConditionalCompletionReceipt | None = None
     pending_frame: ConditionalPendingSpeculativeFrame | None = None
+    output_codes_snapshot: torch.Tensor | None = None
+    output_codes_snapshot_release_event: torch.cuda.Event | None = None
+    feedback_snapshot: torch.Tensor | None = None
     failed: bool = False
     opening_audit: dict[str, torch.Tensor | int] | None = None
     round_audits: dict[int, dict[str, torch.Tensor | int]] = field(default_factory=dict)
@@ -365,6 +375,30 @@ class PredictorSpeculativeMixin:
         ):
             self.ensure_code_predictor_speculative_workspace()
 
+    def code_predictor_p16_sampling_fallback_reason(self) -> str | None:
+        if self.sub_sampling_parameters != ((0.9, 1.0, 50, True),):
+            return "unsupported_sampling"
+        elif self.sub_has_argmax_rows or not self.sub_has_sampled_rows:
+            return "unsupported_sampling"
+        else:
+            pass
+        sampling_reason = speculative_sampling_fallback_reason(
+            self.sub_request_ids,
+            self.sub_sample_rows,
+            has_unbounded_top_k=self.sub_sampled_has_unbounded_top_k,
+        )
+        if sampling_reason is not None:
+            return "unsupported_sampling"
+        else:
+            pass
+        if (
+            self.sub_sampled_max_top_k != _P16_TOP_K
+            or fused_raw_logit_block_k(self.sub_sampled_max_top_k) is None
+        ):
+            return "unsupported_sampling"
+        else:
+            return None
+
     def code_predictor_p16_frame_ineligibility_reason(
         self,
         layer0_codes: torch.Tensor,
@@ -380,26 +414,12 @@ class PredictorSpeculativeMixin:
             return "unsupported_batch"
         elif layer0_codes.shape[1] != 1 or talker_hidden.shape[:2] != (1, 1):
             return "unsupported_sequence_shape"
-        elif self.sub_sampling_parameters != ((0.9, 1.0, 50, True),):
-            return "unsupported_sampling"
-        elif self.sub_has_argmax_rows or not self.sub_has_sampled_rows:
+        elif self.code_predictor_p16_sampling_fallback_reason() is not None:
             return "unsupported_sampling"
         runtime_reason = self.code_predictor_p16_runtime_fallback_reason()
         if runtime_reason is not None:
             return runtime_reason
-        sampling_reason = speculative_sampling_fallback_reason(
-            self.sub_request_ids,
-            self.sub_sample_rows,
-            has_unbounded_top_k=self.sub_sampled_has_unbounded_top_k,
-        )
-        if sampling_reason is not None:
-            return "unsupported_sampling"
-        if (
-            self.sub_sampled_max_top_k != _P16_TOP_K
-            or fused_raw_logit_block_k(self.sub_sampled_max_top_k) is None
-        ):
-            return "unsupported_sampling"
-        elif self.predictor_graph_signature(batch_size, semantic_positions) is None:
+        if self.predictor_graph_signature(batch_size, semantic_positions) is None:
             return "unsupported_graph_signature"
         if self.code_predictor_p16_enabled:
             workspace = self.code_predictor_spec_workspaces.get(
@@ -1445,6 +1465,8 @@ class PredictorSpeculativeMixin:
         layer0_codes: torch.Tensor,
         talker_hidden: torch.Tensor,
         semantic_positions: torch.Tensor | None,
+        *,
+        defer_completion: bool = False,
     ) -> ConditionalPendingSpeculativeFrame | None:
         batch_size = int(layer0_codes.shape[0])
         self.code_predictor_spec_frame_ineligibility_reason = None
@@ -1456,10 +1478,16 @@ class PredictorSpeculativeMixin:
             return None
         elif self.code_predictor_p16_backend != "conditional":
             raise RuntimeError("conditional frame launch used by the host backend")
-        workspace = self.ensure_code_predictor_speculative_workspace()
-        opening_graph = self.code_predictor_conditional_runtime.opening_graph
-        controller = self.code_predictor_conditional_runtime.controller
         runtime = self.code_predictor_conditional_runtime
+        if runtime.pending_frame is not None:
+            raise RuntimeError(
+                "conditional CodePredictor cannot launch with an unresolved frame"
+            )
+        else:
+            pass
+        workspace = self.ensure_code_predictor_speculative_workspace()
+        opening_graph = runtime.opening_graph
+        controller = runtime.controller
         receipt = runtime.receipt
         if any(
             value is None
@@ -1479,14 +1507,18 @@ class PredictorSpeculativeMixin:
             output_codes=self.output_codes[:batch_size].unsqueeze(-1),
             summed_embeddings=self.output_embeds[:batch_size].unsqueeze(1),
             receipt=receipt,
+            deferred_completion_requested=defer_completion,
         )
         runtime.pending_frame = pending_frame
         try:
             controller.launch()
             self.code_predictor_spec_conditional_graph_launch_count += 1
-            receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
-            receipt.completion_event.record()
-            pending_frame.completion_recorded = True
+            if not defer_completion:
+                receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                receipt.completion_event.record()
+                pending_frame.completion_recorded = True
+            else:
+                pass
         except Exception:
             runtime.failed = True
             # The graph may still be in flight and no completion event can
@@ -1496,6 +1528,88 @@ class PredictorSpeculativeMixin:
             )
             terminate_gpu_worker()
         return pending_frame
+
+    @torch.no_grad()
+    def complete_code_predictor_conditional_frame(
+        self,
+        pending_frame: ConditionalPendingSpeculativeFrame,
+        *,
+        guard_feedback: bool,
+    ) -> None:
+        runtime = self.code_predictor_conditional_runtime
+        if pending_frame.resolved or runtime.pending_frame is not pending_frame:
+            raise RuntimeError("conditional CodePredictor frame ownership changed")
+        elif pending_frame.completion_recorded:
+            raise RuntimeError(
+                "conditional CodePredictor completion was recorded twice"
+            )
+        else:
+            pass
+        receipt = pending_frame.receipt
+        if receipt is not runtime.receipt:
+            raise RuntimeError("conditional CodePredictor receipt ownership changed")
+        try:
+            with torch.cuda.device(self.predictor_device):
+                if guard_feedback:
+                    controller = runtime.controller
+                    feedback_snapshot = runtime.feedback_snapshot
+                    current_stream = torch.cuda.current_stream(self.predictor_device)
+                    if runtime.output_codes_snapshot_release_event is not None:
+                        current_stream.wait_event(
+                            runtime.output_codes_snapshot_release_event
+                        )
+                        runtime.output_codes_snapshot_release_event = None
+                    else:
+                        pass
+                    pending_frame.snapshot_timing_start_event = torch.cuda.Event(
+                        enable_timing=True
+                    )
+                    pending_frame.snapshot_timing_start_event.record(current_stream)
+                    if runtime.output_codes_snapshot is None:
+                        runtime.output_codes_snapshot = torch.empty_like(
+                            self.output_codes[:1]
+                        )
+                    else:
+                        pass
+                    if feedback_snapshot is None:
+                        feedback_snapshot = torch.empty_like(self.output_embeds[:1])
+                        runtime.feedback_snapshot = feedback_snapshot
+                    else:
+                        pass
+                    if controller is None or feedback_snapshot is None:
+                        raise RuntimeError(
+                            "conditional feedback guard resources are missing"
+                        )
+                    else:
+                        pass
+                    runtime.output_codes_snapshot.copy_(self.output_codes[:1])
+                    pending_frame.output_codes = (
+                        runtime.output_codes_snapshot.unsqueeze(-1)
+                    )
+                    controller.guard_feedback(
+                        receipt.device_ledger,
+                        self.output_embeds[:1],
+                        feedback_snapshot,
+                    )
+                    pending_frame.summed_embeddings = feedback_snapshot.unsqueeze(1)
+                    pending_frame.private_snapshots_ready = True
+                    pending_frame.snapshot_timing_end_event = torch.cuda.Event(
+                        enable_timing=True
+                    )
+                    pending_frame.snapshot_timing_end_event.record(current_stream)
+                else:
+                    pass
+                receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                receipt.completion_event.record(
+                    torch.cuda.current_stream(self.predictor_device)
+                )
+            pending_frame.completion_recorded = True
+        except Exception:
+            runtime.failed = True
+            logger.exception(
+                "Conditional CodePredictor guard or completion recording failed; terminating GPU worker"
+            )
+            terminate_gpu_worker()
 
     @torch.no_grad()
     def resolve_code_predictor_conditional_frame(
@@ -1520,8 +1634,36 @@ class PredictorSpeculativeMixin:
         completion_ready = False
         pending_frame.completion_check_started = True
         try:
-            if not receipt.completion_event.query():
+            completion_event_ready = receipt.completion_event.query()
+            if pending_frame.deferred_completion_requested:
+                pending_frame.completion_event_ready_at_resolve = completion_event_ready
+            else:
+                pass
+            if not completion_event_ready:
+                if pending_frame.deferred_completion_requested:
+                    wait_started_ns = time.perf_counter_ns()
+                else:
+                    wait_started_ns = 0
                 receipt.completion_event.synchronize()
+                if pending_frame.deferred_completion_requested:
+                    pending_frame.completion_event_wait_ms = (
+                        time.perf_counter_ns() - wait_started_ns
+                    ) / 1_000_000
+                else:
+                    pass
+            else:
+                pass
+            if (
+                pending_frame.snapshot_timing_start_event is not None
+                and pending_frame.snapshot_timing_end_event is not None
+            ):
+                pending_frame.snapshot_guard_device_ms = (
+                    pending_frame.snapshot_timing_start_event.elapsed_time(
+                        pending_frame.snapshot_timing_end_event
+                    )
+                )
+            else:
+                pass
             completion_ready = True
             final_depth, round_count, status = receipt.host_state.tolist()
             ledger_rows = receipt.host_ledger.tolist()
@@ -2501,7 +2643,7 @@ class PredictorSpeculativeMixin:
                     host_state=host_state,
                     host_ledger=host_ledger,
                     completion_event=torch.cuda.Event(),
-                )
+                ),
             )
             self.ensure_code_predictor_speculative_workspace()
         self.code_predictor_spec_configuration_time_ms = (
@@ -2518,9 +2660,12 @@ class PredictorSpeculativeMixin:
                     "cannot close conditional CodePredictor with an unresolved receipt"
                 )
             if not pending_frame.completion_recorded:
-                raise RuntimeError(
-                    "cannot close conditional CodePredictor before recording completion"
+                self.complete_code_predictor_conditional_frame(
+                    pending_frame,
+                    guard_feedback=False,
                 )
+            else:
+                pass
             try:
                 self.resolve_code_predictor_conditional_frame(pending_frame)
             except Exception as error:
