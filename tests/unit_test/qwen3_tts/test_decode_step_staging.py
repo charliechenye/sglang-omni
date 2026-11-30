@@ -129,12 +129,30 @@ def test_deferred_completion_allows_configured_capacity_above_one(
 
     assert runner.p23_deferred_completion_enabled is True
     assert runner.p23_deferred_completion_counters is not None
+    runner.model = SimpleNamespace(
+        code_predictor_p16_enabled=True,
+        code_predictor_p16_backend="conditional",
+        code_predictor_p16_frame_ineligibility_reason=lambda *_args: None,
+    )
+    _, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
+    requests[0].data.stage_payload = SimpleNamespace(data={"task_type": "CustomVoice"})
+    forward_batch.forward_mode = SimpleNamespace(is_decode=lambda: True)
+
+    assert (
+        runner.can_defer_conditional_completion(
+            forward_batch,
+            requests,
+            torch.tensor([[7]], dtype=torch.long),
+            torch.zeros((1, 1, 2)),
+            torch.zeros((1,), dtype=torch.long),
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize(
     ("batch_size", "enabled", "backend", "is_decode", "expected"),
     [
-        (1, True, "conditional", True, True),
         (2, True, "conditional", True, False),
         (1, False, "conditional", True, False),
         (1, True, "host", True, False),
@@ -175,22 +193,6 @@ def test_deferred_eligibility_uses_actual_conditional_batch(
     )
 
 
-def test_original_conditional_backend_keeps_scheduler_thread_ownership_without_p23() -> (
-    None
-):
-    model = SimpleNamespace(
-        code_predictor_p16_enabled=True,
-        code_predictor_p16_backend="conditional",
-    )
-    runner = make_p23_runner(model)
-    runner.p23_deferred_completion_enabled = False
-
-    assert runner.requires_scheduler_thread_ownership() is True
-
-    model.code_predictor_p16_enabled = False
-    assert runner.requires_scheduler_thread_ownership() is False
-
-
 def test_original_conditional_dispatch_stays_non_deferred_without_p23() -> None:
     result, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
     output_codes = torch.tensor([[[7], [8], [9]]], dtype=torch.long)
@@ -221,6 +223,7 @@ def test_original_conditional_dispatch_stays_non_deferred_without_p23() -> None:
     )
     runner.p23_deferred_completion_enabled = False
     runner.p23_deferred_completion_counters = None
+    assert runner.requires_scheduler_thread_ownership() is True
     runner.stage_token_ids = lambda _result, _ids: None
     runner.sample_positions = lambda _batch, _device: None
 
@@ -232,6 +235,8 @@ def test_original_conditional_dispatch_stays_non_deferred_without_p23() -> None:
         runner.pending_conditional_frame_publication.speculative_frame is pending_frame
     )
     assert pending_frame.deferred_completion_requested is False
+    runner.model.code_predictor_p16_enabled = False
+    assert runner.requires_scheduler_thread_ownership() is False
 
 
 def test_conditional_runtime_frame_blocks_resource_transition_before_publication() -> (
