@@ -139,6 +139,10 @@ def conditional_resolver_talker(
     )
     for counter in counters:
         setattr(talker, f"code_predictor_spec_{counter}", 0)
+    talker.resolve_code_predictor_conditional_frame = (
+        PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame
+        .__get__(talker)
+    )
     return talker
 
 
