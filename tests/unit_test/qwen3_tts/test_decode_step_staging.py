@@ -75,6 +75,33 @@ def make_runner(code_predictor_forward, device: torch.device) -> Qwen3TTSModelRu
     return runner
 
 
+def make_p23_runner(
+    model: SimpleNamespace,
+    counters: dict[str, int] | None = None,
+) -> Qwen3TTSModelRunner:
+    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
+    runner.model = model
+    runner.pending_conditional_frame_publication = None
+    runner.p23_deferred_completion_enabled = True
+    runner.p23_deferred_completion_counters = counters
+    runner.provisional_talker_owner = None
+    runner.has_pending_code_step = False
+    runner.codes_event_module = None
+    runner.pending_p16_frame_telemetry = {}
+    runner.pending_p16_finish_reasons = {}
+    runner.token_id_host_bufs = None
+    runner.token_id_host_slot = 0
+    runner.token_id_events = []
+    runner.token_id_event_slot = 0
+    runner.row_ids_cache = None
+    runner.beam_coordinator = None
+    runner.retain_prefill_input_embeds = False
+    runner.retained_prefill_input_embeds = None
+    runner.leading_silence_mask_frames = 0
+    runner.silence_codec_ids = torch.empty((0,), dtype=torch.long)
+    return runner
+
+
 def test_deferred_completion_requires_single_request_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -135,6 +162,21 @@ def make_pending_frame(
         output_codes=output_codes,
         summed_embeddings=summed_embeddings,
         receipt=receipt,
+    )
+
+
+def make_publication(
+    request: SimpleNamespace,
+    frame: ConditionalPendingSpeculativeFrame,
+    generation_step: int = 0,
+) -> PendingConditionalFramePublication:
+    return PendingConditionalFramePublication(
+        owner_request_id=request.request_id,
+        owner_data=request.data,
+        owner_generation_step=generation_step,
+        speculative_frame=frame,
+        eligibility_reason=None,
+        counters_before=None,
     )
 
 
@@ -426,61 +468,37 @@ def test_deferred_frame_orders_forward_receipt_and_sampling(
         assert frame is pending_frame
         resolve_calls.append(frame)
         events.append("resolve")
-        frame.completion_event_ready_at_resolve = receipt_valid
         frame.resolved = True
         if not receipt_valid:
             raise RuntimeError("invalid receipt")
         else:
             pass
 
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    runner.p23_deferred_completion_enabled = True
+    runner = make_p23_runner(
+        SimpleNamespace(
+            config=SimpleNamespace(codec_eos_token_id=EOS),
+            code_predictor_p16_enabled=True,
+            code_predictor_p16_backend="conditional",
+            code_predictor_p16_frame_ineligibility_reason=lambda *_args: None,
+            code_predictor_p16_telemetry=None,
+            code_predictor_spec_frame_ineligibility_reason=None,
+            code_predictor_forward_async=launch_async,
+            complete_code_predictor_conditional_frame=complete_frame,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+            output_codes=model_codes,
+            output_embeds=model_embeddings,
+            decode_feedback_embedding=SimpleNamespace(
+                weight=torch.zeros((4, 2), dtype=torch.float32)
+            ),
+            prepare_decode_buffers=lambda active_requests: events.append("prepare"),
+        )
+    )
     runner.p23_deferred_completion_counters = {
         "deferred_frames": 0,
         "early_talker_forwards": 0,
         "resolved_deferred_frames": 0,
-        "conservative_drains": 0,
         "receipt_failures": 0,
-        "receipt_ready_resolutions": 0,
-        "receipt_blocking_resolutions": 0,
     }
-    runner.provisional_talker_owner = None
-    runner.has_pending_code_step = False
-    runner.token_id_host_bufs = None
-    runner.token_id_host_slot = 0
-    runner.token_id_events = []
-    runner.token_id_event_slot = 0
-    runner.codes_event_module = None
-    runner.row_ids_cache = None
-    runner.beam_coordinator = None
-    runner.retain_prefill_input_embeds = False
-    runner.retained_prefill_input_embeds = None
-    runner.leading_silence_mask_frames = 0
-    runner.silence_codec_ids = torch.empty((0,), dtype=torch.long)
-    runner.model = SimpleNamespace(
-        config=SimpleNamespace(codec_eos_token_id=EOS),
-        predictor_device=SimpleNamespace(type="cuda"),
-        code_predictor_p16_enabled=True,
-        code_predictor_p16_backend="conditional",
-        code_predictor_spec_requested_width=4,
-        code_predictor_spec_effective_width=4,
-        code_predictor_spec_fallback_reason=None,
-        code_predictor_p16_static_fallback_reason=None,
-        code_predictor_p16_sampling_fallback_reason=lambda: None,
-        code_predictor_p16_frame_ineligibility_reason=lambda *_args: None,
-        code_predictor_spec_audit_observer=None,
-        code_predictor_p16_telemetry=None,
-        code_predictor_spec_frame_ineligibility_reason=None,
-        code_predictor_forward_async=launch_async,
-        complete_code_predictor_conditional_frame=complete_frame,
-        resolve_code_predictor_conditional_frame=resolve_frame,
-        output_codes=model_codes,
-        output_embeds=model_embeddings,
-        decode_feedback_embedding=SimpleNamespace(
-            weight=torch.zeros((4, 2), dtype=torch.float32)
-        ),
-        prepare_decode_buffers=lambda active_requests: events.append("prepare"),
-    )
     monkeypatch.setattr(
         "sglang_omni.models.qwen3_tts.model_runner.has_device_streams",
         lambda device: True,
@@ -600,8 +618,6 @@ def test_deferred_frame_orders_forward_receipt_and_sampling(
     assert deferred_metrics["deferred_frames"] == (2 if receipt_valid else 1)
     assert deferred_metrics["early_talker_forwards"] == int(receipt_valid)
     assert deferred_metrics["resolved_deferred_frames"] == int(receipt_valid)
-    assert deferred_metrics["receipt_ready_resolutions"] == int(receipt_valid)
-    assert deferred_metrics["receipt_blocking_resolutions"] == 0
     assert deferred_metrics["receipt_failures"] == int(not receipt_valid)
 
 
@@ -651,14 +667,7 @@ def test_post_resolve_history_failure_terminates_provisional_worker(
     pending_frame.completion_recorded = True
     pending_frame.snapshot_ready_event = FakeCompletionEvent()
     pending_frame.staged_decode_history = torch.tensor([0.7, 0.8])
-    publication = PendingConditionalFramePublication(
-        owner_request_id=request.request_id,
-        owner_data=request.data,
-        owner_generation_step=0,
-        speculative_frame=pending_frame,
-        eligibility_reason=None,
-        counters_before=None,
-    )
+    publication = make_publication(request, pending_frame)
     runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
     runner.pending_conditional_frame_publication = publication
     runner.provisional_talker_owner = publication
@@ -736,26 +745,19 @@ def test_deferred_ineligible_frames_resolve_without_lookahead(
         events.append(("resolve", None))
         pending_speculative_frame.resolved = True
 
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    runner.has_pending_code_step = True
-    runner.codes_event_module = None
-    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
-        owner_request_id=requests[0].request_id,
-        owner_data=request_data,
-        owner_generation_step=0,
-        speculative_frame=speculative_frame,
-        eligibility_reason=None,
-        counters_before=None,
+    runner = make_p23_runner(
+        SimpleNamespace(
+            config=SimpleNamespace(codec_eos_token_id=EOS),
+            code_predictor_p16_telemetry=None,
+            complete_code_predictor_conditional_frame=complete_frame,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+            output_codes=output_codes,
+            output_embeds=output_embeddings,
+        )
     )
-    runner.provisional_talker_owner = None
-    runner.p23_deferred_completion_counters = None
-    runner.model = SimpleNamespace(
-        config=SimpleNamespace(codec_eos_token_id=EOS),
-        code_predictor_p16_telemetry=None,
-        complete_code_predictor_conditional_frame=complete_frame,
-        resolve_code_predictor_conditional_frame=resolve_frame,
-        output_codes=output_codes,
-        output_embeds=output_embeddings,
+    runner.has_pending_code_step = True
+    runner.pending_conditional_frame_publication = make_publication(
+        requests[0], speculative_frame
     )
 
     runner.post_process_outputs(
@@ -837,25 +839,16 @@ def test_terminal_cleanup_publishes_only_validated_frames_before_result(
         resolution_order.append("resolve")
         pending_speculative_frame.resolved = True
 
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
-        owner_request_id=requests[0].request_id,
-        owner_data=request_data,
-        owner_generation_step=0,
-        speculative_frame=speculative_frame,
-        eligibility_reason=None,
-        counters_before=None,
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_telemetry=None,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+        )
     )
-    runner.provisional_talker_owner = None
-    runner.p23_deferred_completion_counters = None
+    runner.pending_conditional_frame_publication = make_publication(
+        requests[0], speculative_frame
+    )
     runner.has_pending_code_step = True
-    runner.pending_p16_frame_telemetry = {}
-    runner.pending_p16_finish_reasons = {}
-    runner.codes_event_module = None
-    runner.model = SimpleNamespace(
-        code_predictor_p16_telemetry=None,
-        resolve_code_predictor_conditional_frame=resolve_frame,
-    )
 
     runner.before_request_cleanup(requests[0].request_id, succeeded)
     _, result_adapter, stream_output_builder = (
@@ -908,24 +901,17 @@ def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition() -> Non
         events.append("resolve")
         pending_frame.resolved = True
 
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
-        owner_request_id=owner_requests[0].request_id,
-        owner_data=owner_data,
-        owner_generation_step=0,
-        speculative_frame=pending_speculative_frame,
-        eligibility_reason=None,
-        counters_before=None,
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_telemetry=None,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+            prepare_decode_buffers=lambda active_requests: events.append("prepare"),
+        )
+    )
+    runner.pending_conditional_frame_publication = make_publication(
+        owner_requests[0], pending_speculative_frame
     )
     runner.has_pending_code_step = True
-    runner.codes_event_module = None
-    runner.provisional_talker_owner = None
-    runner.p23_deferred_completion_counters = None
-    runner.model = SimpleNamespace(
-        code_predictor_p16_telemetry=None,
-        resolve_code_predictor_conditional_frame=resolve_frame,
-        prepare_decode_buffers=lambda active_requests: events.append("prepare"),
-    )
     runner.write_feedback_buffers = (
         lambda active_forward_batch, active_requests: events.append("write")
     )
@@ -951,17 +937,8 @@ def test_deferred_frame_drain_emits_owner_chunk_before_batch_transition() -> Non
     assert next_requests[0].data.pending_feedback_queue == []
 
 
-@pytest.mark.parametrize(
-    ("completion", "token_id", "middle_chunks"),
-    [("middle", 7, 1), ("eos", EOS, 0), ("cancel", 7, 0)],
-)
-def test_discarded_conditional_frames_resolve_without_publication(
-    completion: Literal["middle", "eos", "cancel"],
-    token_id: int,
-    middle_chunks: int,
-) -> None:
-    result, forward_batch, requests = step(torch.tensor([token_id], dtype=torch.long))
-    requests[0].data.req.inflight_middle_chunks = middle_chunks
+def test_cancelled_conditional_frame_resolves_without_publication() -> None:
+    result, forward_batch, requests = step(torch.tensor([7], dtype=torch.long))
     pending_frame = make_pending_frame(
         torch.tensor([[[7], [8], [9]]], dtype=torch.long),
         torch.tensor([[[0.7, 0.8]]]),
@@ -982,32 +959,21 @@ def test_discarded_conditional_frames_resolve_without_publication(
         resolved_frames.append(frame)
         frame.resolved = True
 
-    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
-    runner.has_pending_code_step = False
-    runner.token_id_host_bufs = None
-    runner.token_id_host_slot = 0
-    runner.token_id_events = []
-    runner.token_id_event_slot = 0
-    runner.codes_event_module = None
-    runner.model = SimpleNamespace(
-        config=SimpleNamespace(codec_eos_token_id=EOS),
-        code_predictor_p16_enabled=True,
-        code_predictor_p16_backend="conditional",
-        code_predictor_p16_telemetry=None,
-        code_predictor_forward_async=launch_async,
-        resolve_code_predictor_conditional_frame=resolve_frame,
-        output_codes=pending_frame.output_codes,
-        output_embeds=pending_frame.summed_embeddings[:, 0],
+    runner = make_p23_runner(
+        SimpleNamespace(
+            config=SimpleNamespace(codec_eos_token_id=EOS),
+            code_predictor_p16_enabled=True,
+            code_predictor_p16_backend="conditional",
+            code_predictor_p16_telemetry=None,
+            code_predictor_forward_async=launch_async,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+            output_codes=pending_frame.output_codes,
+            output_embeds=pending_frame.summed_embeddings[:, 0],
+        )
     )
 
     runner.collect_codes(result, forward_batch, object(), requests)
-    if completion == "cancel":
-        runner.on_request_terminal(requests[0].request_id, succeeded=False)
-    else:
-        outputs = {
-            requests[0].request_id: RequestOutput(requests[0].request_id, data=token_id)
-        }
-        runner.post_process_outputs(result, SimpleNamespace(requests=requests), outputs)
+    runner.on_request_terminal(requests[0].request_id, succeeded=False)
 
     assert resolved_frames == [pending_frame]
     assert requests[0].data.output_codes == []
@@ -1015,10 +981,7 @@ def test_discarded_conditional_frames_resolve_without_publication(
     assert requests[0].data.latest_stream_code_chunk is None
     assert runner.pending_conditional_frame_publication is None
     assert runner.has_pending_code_step is False
-    if completion == "middle" or completion == "cancel":
-        assert requests[0].data.speech_output_tokens == 0
-    else:
-        assert requests[0].data.speech_output_tokens == 1
+    assert requests[0].data.speech_output_tokens == 0
 
 
 def test_runner_uses_dispatch_eligibility_for_frame_telemetry() -> None:

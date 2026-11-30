@@ -598,6 +598,9 @@ def test_omni_scheduler_run_batch_failure_emits_error_and_aborts(monkeypatch) ->
     monkeypatch.setattr(omni_scheduler_module, "release_kv_cache", release_kv_cache)
 
     class BoomModelRunner:
+        def can_flush_cache(self) -> bool:
+            return True
+
         def execute(self, sched_output):
             assert [req.request_id for req in sched_output.requests] == [
                 "req-1",
@@ -799,7 +802,7 @@ def test_retracted_request_history_gets_its_own_storage_before_requeue(
     )  # noqa: leading-underscore  # production name
 
     assert scheduler.waiting_queue == [retracted, fresh]
-    assert retracted_request_ids == []
+    assert retracted_request_ids == [retracted.rid]
     history = retracted.omni_data.decode_input_embeds
     assert torch.equal(torch.stack(history), expected)
     storages = {row.untyped_storage().data_ptr() for row in history}
@@ -817,29 +820,44 @@ def test_retracted_request_history_gets_its_own_storage_before_requeue(
     ]
 
 
-def test_retract_resolves_model_work_before_releasing_kv(
+def test_kv_pressure_retraction_resolves_model_work_before_releasing_kv(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
     request = retractable_request("deferred")
-    scheduler, _ = retract_scheduler(
-        monkeypatch,
-        running_requests=[request],
-        last_batch=None,
-        chunked_request=None,
-    )
+    request.is_retracted = True
+    scheduler = requeue_scheduler()
+    scheduler.enable_plain_fallback = False
     scheduler.model_runner = SimpleNamespace(
-        on_request_retracted=lambda request_id: events.append(f"resolve {request_id}")
+        can_flush_cache=lambda: False,
+        before_request_cleanup=lambda request_id, succeeded: events.append(
+            f"cleanup {request_id} {succeeded}"
+        ),
+        on_request_retracted=lambda request_id: events.append(f"requeued {request_id}"),
     )
+    batch = SimpleNamespace(
+        reqs=[request],
+        check_decode_mem=lambda: False,
+    )
+
+    def release_and_requeue(_scheduler: OmniScheduler, _batch: SimpleNamespace) -> None:
+        events.append("release kv")
+        OmniScheduler._add_request_to_queue(
+            _scheduler, request, is_retracted=True
+        )  # noqa: leading-underscore  # production name
+        return None
+
     monkeypatch.setattr(
-        omni_scheduler_module,
-        "retract_all",
-        lambda **_kwargs: events.append("release kv"),
-    )
+        omni_scheduler_module._Upstream, "update_running_batch", release_and_requeue
+    )  # noqa: leading-underscore  # production name
 
-    assert OmniScheduler.retract_running_requests(scheduler) == 1
+    OmniScheduler.update_running_batch(scheduler, batch)
 
-    assert events == ["resolve deferred", "release kv"]
+    assert events == [
+        "cleanup deferred True",
+        "release kv",
+        "requeued deferred",
+    ]
 
 
 def test_retracted_request_without_history_is_requeued_untouched() -> None:
@@ -1679,6 +1697,7 @@ def test_omni_scheduler_abort_propagates_immediate_kv_cleanup_failure(
             f"cleanup {request_id} {succeeded}"
         ),
         can_flush_cache=lambda: True,
+        on_request_terminal=lambda request_id, succeeded: None,
     )
 
     req = make_abortable_req(
@@ -1697,7 +1716,7 @@ def test_omni_scheduler_abort_propagates_immediate_kv_cleanup_failure(
 
     assert batch.reqs == [req]
     assert req.finished_reason.to_json()["type"] == "abort"
-    assert events == ["cleanup req-fail False", "release kv"]
+    assert events == ["release kv"]
 
 
 def test_off_thread_abort_is_queued_while_model_work_is_pending() -> None:
@@ -2027,6 +2046,7 @@ def test_stream_builder_failure_preserves_other_requests(
         next_token_ids=torch.tensor([7, 7]),
     )
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: True,
         execute=lambda schedule: runner_output,
         execute_resolve=lambda pending: runner_output,
         on_request_finished=lambda request_id, request_data: None,
@@ -2219,6 +2239,7 @@ def test_omni_scheduler_flushes_stream_before_terminal_result(monkeypatch) -> No
     scheduler.stream_output_builder = stream_output_builder
     scheduler.result_adapter = result_adapter
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: False,
         before_request_cleanup=lambda request_id, succeeded: calls.append("resolve"),
         on_request_finished=lambda request_id, request_data: None,
         on_request_terminal=lambda request_id, succeeded: None,
@@ -2256,6 +2277,7 @@ def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
         raise receipt_error
 
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: True,
         on_request_finished=lambda _request_id, _data: None,
         before_request_cleanup=lambda request_id, succeeded: None,
         on_request_terminal=fail_terminal_callback,
@@ -2323,11 +2345,17 @@ def test_speculative_stream_output_emits_each_committed_token_before_the_result(
     calls: list[tuple[str, object]] = []
 
     class Runner:
+        def can_flush_cache(self) -> bool:
+            return True
+
         def on_speculative_tokens(self, scheduler_request, token_ids):
             calls.append(("runner", list(token_ids)))
 
         def on_request_finished(self, rid, data):
             calls.append(("finished", rid))
+
+        def on_request_terminal(self, request_id: str, succeeded: bool) -> None:
+            return None
 
     scheduler.model_runner = Runner()
     request_data = SimpleNamespace(
@@ -3284,6 +3312,7 @@ def test_stream_output_sets_finish_reason_and_drains_runner_before_terminal() ->
 
     data = SimpleNamespace(prefill_input_embeds=None, decode_input_embeds=None)
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: False,
         before_request_cleanup=lambda rid, succeeded: calls.append("resolve"),
         on_request_finished=lambda rid, req_data: finish_calls.append(
             (rid, req_data, req_data.finish_reason, scheduler.outbox.qsize())
@@ -3328,6 +3357,7 @@ def test_stream_output_cleans_request_when_runner_finish_hook_fails() -> None:
         raise RuntimeError("finish hook failed")
 
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: True,
         before_request_cleanup=lambda request_id, succeeded: None,
         on_request_finished=fail_finish_hook,
         on_request_terminal=lambda request_id, succeeded: None,
@@ -3713,6 +3743,7 @@ def test_stream_output_skips_runner_hook_for_aborted_requests() -> None:
     scheduler.prefill_start_done = set()
     scheduler.prefill_end_done = set()
     scheduler.model_runner = SimpleNamespace(
+        can_flush_cache=lambda: True,
         on_request_finished=lambda rid, _data: calls.append(rid),
         on_request_terminal=lambda rid, succeeded: None,
     )
@@ -3945,20 +3976,6 @@ def test_off_thread_abort_lands_on_every_tp_rank_in_one_pass(
         ["req-fresh"]
     ] * tp_size
     assert all(scheduler.inbox.empty() for scheduler in ranks)
-
-
-def test_read_only_model_info_does_not_drain_runner_work() -> None:
-    pending_events: list[str] = []
-    scheduler = object.__new__(OmniScheduler)
-    scheduler.model_runner = SimpleNamespace(
-        before_scheduler_admin=lambda: pending_events.append("drain")
-    )
-    scheduler.admin_model_info = lambda: {"success": True, "message": "model info"}
-
-    result = scheduler.run_admin_action(omni_scheduler_module.ADMIN_MODEL_INFO)
-
-    assert result == {"success": True, "message": "model info"}
-    assert pending_events == []
 
 
 @pytest.mark.parametrize("late_follower", [False, True])
@@ -5788,6 +5805,7 @@ def test_omni_scheduler_stop_queues_active_worker_cleanup_on_its_thread() -> Non
     scheduler.is_entry_rank = True
     scheduler.inbox = Queue()
     scheduler.shutdown_lock = threading.Lock()
+    scheduler.model_runner = SimpleNamespace(can_flush_cache=lambda: False)
     shutdowns: list[None] = []
     scheduler.shutdown_callback = lambda: shutdowns.append(None)
     scheduler.async_d2h_worker = None

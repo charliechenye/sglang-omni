@@ -78,10 +78,7 @@ class P23DeferredCompletionStats(TypedDict):
     deferred_frames: int
     early_talker_forwards: int
     resolved_deferred_frames: int
-    conservative_drains: int
     receipt_failures: int
-    receipt_ready_resolutions: int
-    receipt_blocking_resolutions: int
 
 
 class Qwen3TTSModelInfoWithP23(Qwen3TTSModelInfo):
@@ -137,10 +134,7 @@ class Qwen3TTSModelRunner(ModelRunner):
                 "deferred_frames": 0,
                 "early_talker_forwards": 0,
                 "resolved_deferred_frames": 0,
-                "conservative_drains": 0,
                 "receipt_failures": 0,
-                "receipt_ready_resolutions": 0,
-                "receipt_blocking_resolutions": 0,
             }
             if self.p23_deferred_completion_enabled
             else None
@@ -332,10 +326,6 @@ class Qwen3TTSModelRunner(ModelRunner):
             else:
                 raise RuntimeError("deferred Predictor feedback must be CUDA resident")
         elif pending_frame is not None:
-            counters = self.p23_deferred_completion_counters
-            if pending_frame.speculative_frame.deferred_completion_requested:
-                if counters is not None:
-                    counters["conservative_drains"] += 1
             self.resolve_pending_frame(
                 pending_frame,
                 publish=True,
@@ -454,7 +444,6 @@ class Qwen3TTSModelRunner(ModelRunner):
             or not pending_frame.speculative_frame.completion_recorded
             or pending_frame.staged_decode_history is not None
             or not self.deferred_request_batch_is_supported(forward_batch, requests)
-            or self.model.code_predictor_p16_sampling_fallback_reason() is not None
         ):
             return False
         scheduled_request = requests[0]
@@ -601,12 +590,6 @@ class Qwen3TTSModelRunner(ModelRunner):
         counters = self.p23_deferred_completion_counters
         if speculative_frame.deferred_completion_requested and counters is not None:
             counters["resolved_deferred_frames"] += 1
-            counter_name = (
-                "receipt_ready_resolutions"
-                if speculative_frame.completion_event_ready_at_resolve
-                else "receipt_blocking_resolutions"
-            )
-            counters[counter_name] += 1
         try:
             if self.model.code_predictor_p16_telemetry is not None:
                 self.attribute_p16_frame_telemetry(
@@ -651,28 +634,27 @@ class Qwen3TTSModelRunner(ModelRunner):
         if self.provisional_talker_owner is not None:
             terminate_gpu_worker()
         pending_frame = self.pending_conditional_frame_publication
+        if (
+            pending_frame is None
+            and self.model.code_predictor_conditional_runtime.pending_frame is not None
+        ):
+            terminate_gpu_worker()
         if pending_frame is not None and pending_frame.owner_request_id == request_id:
             self.resolve_pending_frame(
                 pending_frame,
                 publish=succeeded,
-                queue_feedback=False,
-            )
-        if not succeeded:
-            self.on_request_terminal(request_id, succeeded=False)
-
-    def on_request_retracted(self, request_id: str) -> None:
-        pending_frame = self.pending_conditional_frame_publication
-        if pending_frame is not None and pending_frame.owner_request_id == request_id:
-            self.resolve_pending_frame(
-                pending_frame,
-                publish=True,
-                queue_feedback=True,
+                queue_feedback=succeeded,
             )
 
     def shutdown(self) -> None:
         if self.provisional_talker_owner is not None:
             terminate_gpu_worker()
         pending_frame = self.pending_conditional_frame_publication
+        if (
+            pending_frame is None
+            and self.model.code_predictor_conditional_runtime.pending_frame is not None
+        ):
+            terminate_gpu_worker()
         if pending_frame is not None:
             self.resolve_pending_frame(
                 pending_frame, publish=False, queue_feedback=False
@@ -950,11 +932,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                     data.speech_output_tokens += 1
                     return
                 else:
-                    if not pending_frame.speculative_frame.completion_recorded:
-                        self.model.complete_code_predictor_conditional_frame(
-                            pending_frame.speculative_frame,
-                            guard_feedback=False,
-                        )
                     if (
                         req_output.data is not None
                         and data.req.inflight_middle_chunks == 0

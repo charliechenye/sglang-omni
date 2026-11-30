@@ -189,7 +189,6 @@ class ConditionalPendingSpeculativeFrame:
     snapshot_ready_event: torch.cuda.Event | None = None
     completion_recorded: bool = False
     completion_check_started: bool = False
-    completion_event_ready_at_resolve: bool | None = None
     resolved: bool = False
 
 
@@ -1608,8 +1607,6 @@ class PredictorSpeculativeMixin:
         pending_frame.completion_check_started = True
         try:
             completion_event_ready = receipt.completion_event.query()
-            if pending_frame.deferred_completion_requested:
-                pending_frame.completion_event_ready_at_resolve = completion_event_ready
             if not completion_event_ready:
                 receipt.completion_event.synchronize()
             completion_ready = True
