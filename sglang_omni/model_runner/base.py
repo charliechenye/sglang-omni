@@ -949,17 +949,8 @@ class ModelRunner(Generic[RequestDataInput]):
     def on_request_retracted(self, request_id: str) -> None:
         """Hook when a request is retracted and requeued."""
 
-    def before_scheduler_admin(self) -> None:
-        """Drain model-owned asynchronous work before an administrative action."""
-
-    def before_request_terminal_output(self, request_id: str, succeeded: bool) -> None:
-        """Resolve model-owned output before terminal publication or cleanup."""
-
-    def on_request_output_published(self, request_id: str) -> None:
-        """Record model-owned output after it enters the scheduler outbox."""
-
-    def before_scheduler_idle(self) -> None:
-        """Drain model-owned asynchronous work before the scheduler idles."""
+    def before_request_cleanup(self, request_id: str, succeeded: bool) -> None:
+        """Resolve model-owned work before a request's resources are released."""
         return None
 
     def finalize_skip_rids(self, scheduler_output: SchedulerOutput) -> set[str]:

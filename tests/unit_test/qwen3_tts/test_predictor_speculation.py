@@ -1416,7 +1416,14 @@ def test_p16_terminal_receipt_error_is_preserved_and_discards_telemetry() -> Non
     def fail_resolution(_frame: object) -> None:
         raise receipt_error
 
-    pending_frame = SimpleNamespace(speculative_frame=object())
+    pending_frame = SimpleNamespace(
+        owner_request_id="failed",
+        counters_before=None,
+        speculative_frame=SimpleNamespace(
+            deferred_completion_requested=False,
+            resolved=False,
+        ),
+    )
     runner = SimpleNamespace(
         model=SimpleNamespace(
             code_predictor_p16_telemetry=Telemetry(),
@@ -1424,6 +1431,9 @@ def test_p16_terminal_receipt_error_is_preserved_and_discards_telemetry() -> Non
         ),
         pending_conditional_frame_publication=pending_frame,
         has_pending_code_step=True,
+        provisional_talker_owner=None,
+        p23_deferred_completion_counters=None,
+        p23_deferred_completion_diagnostics=None,
         pending_p16_frame_telemetry={"failed": object()},
         pending_p16_finish_reasons={"failed": None},
     )
@@ -1432,8 +1442,8 @@ def test_p16_terminal_receipt_error_is_preserved_and_discards_telemetry() -> Non
         Qwen3TTSModelRunner.on_request_terminal(runner, "failed", succeeded=True)
 
     assert error.value is receipt_error
-    assert runner.pending_conditional_frame_publication is None
-    assert runner.has_pending_code_step is False
+    assert runner.pending_conditional_frame_publication is pending_frame
+    assert runner.has_pending_code_step is True
     assert runner.pending_p16_frame_telemetry == {}
     assert runner.pending_p16_finish_reasons == {}
     assert discarded == ["failed"]

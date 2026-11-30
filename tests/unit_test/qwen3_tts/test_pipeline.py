@@ -8550,6 +8550,7 @@ def test_qwen3_tts_result_adapter_keeps_code_handoff_tensor_native() -> None:
     data = Qwen3TTSSGLangRequestData(
         req=SimpleNamespace(output_ids=[]),
         output_codes=[torch.tensor([1, 2]), torch.tensor([3, 4])],
+        output_codes_ready_events=[None, None],
         ref_code=torch.tensor([[9, 9]]),
         ref_code_len=1,
         speech_input_tokens=9,
@@ -8568,6 +8569,165 @@ def test_qwen3_tts_result_adapter_keeps_code_handoff_tensor_native() -> None:
     assert result.data["finish_reason"] == "stop"
 
 
+def test_qwen3_tts_result_adapter_waits_for_each_frame_before_stacking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final assembly waits for each producer stream before reading frame tensors."""
+    payload = make_payload(inputs="target")
+    first_event = object()
+    second_event = object()
+    waited_events: list[object] = []
+
+    class RecordingStream:
+        def wait_event(self, event: object) -> None:
+            waited_events.append(event)
+
+    recording_stream = RecordingStream()
+
+    def get_device_module(device: torch.device) -> SimpleNamespace:
+        del device
+        return SimpleNamespace(current_stream=lambda _device: recording_stream)
+
+    monkeypatch.setattr(qwen3_request_builders, "has_device_streams", lambda _: True)
+    monkeypatch.setattr(torch, "get_device_module", get_device_module)
+    torch_stack = torch.stack
+
+    def stack_after_producer_wait(
+        tensors: list[torch.Tensor], dim: int = 0
+    ) -> torch.Tensor:
+        assert waited_events == [first_event, second_event]
+        return torch_stack(tensors, dim=dim)
+
+    monkeypatch.setattr(torch, "stack", stack_after_producer_wait)
+    data = Qwen3TTSSGLangRequestData(
+        req=SimpleNamespace(output_ids=[]),
+        output_codes=[torch.tensor([1, 2]), torch.tensor([3, 4])],
+        output_codes_ready_events=[first_event, second_event],
+        stage_payload=payload,
+    )
+
+    result = apply_sglang_qwen3_tts_result(payload, data)
+
+    assert result.data["audio_codes"].tolist() == [[1, 2], [3, 4]]
+
+
+def test_qwen3_tts_stream_builder_waits_before_reference_code_concatenation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streaming adapter waits before reading either codec or reference codes."""
+    payload = make_payload(inputs="target", params={"stream": True})
+    _, _, stream_output_builder = (
+        qwen3_request_builders.make_qwen3_tts_scheduler_adapters(
+            model=None,
+            wrapper=None,
+        )
+    )
+    source_event = object()
+    waited_events: list[object] = []
+
+    class RecordingStream:
+        def wait_event(self, event: object) -> None:
+            waited_events.append(event)
+
+    class ReadyEvent:
+        def record(self, stream: RecordingStream) -> None:
+            assert stream is recording_stream
+
+    recording_stream = RecordingStream()
+    device_module = SimpleNamespace(
+        current_stream=lambda _device: recording_stream,
+        Event=ReadyEvent,
+    )
+    monkeypatch.setattr(qwen3_request_builders, "has_device_streams", lambda _: True)
+    monkeypatch.setattr(torch, "get_device_module", lambda _device: device_module)
+    torch_cat = torch.cat
+
+    def cat_after_producer_wait(
+        tensors: tuple[torch.Tensor, ...] | list[torch.Tensor], dim: int = 0
+    ) -> torch.Tensor:
+        assert waited_events == [source_event]
+        return torch_cat(tensors, dim=dim)
+
+    monkeypatch.setattr(torch, "cat", cat_after_producer_wait)
+    data = Qwen3TTSSGLangRequestData(
+        ref_code=torch.tensor([[9, 9]]),
+        latest_stream_code_chunk=torch.tensor([1, 2]),
+        codes_ready_event=source_event,
+        stream_codec_output=True,
+        stage_payload=payload,
+    )
+
+    (message,) = stream_output_builder(payload.request_id, data, None)
+
+    assert message.data.tolist() == [[9, 9], [1, 2]]
+    assert message.metadata["codes_ready_event"] is data.codes_ready_event
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen3_tts_result_adapter_waits_for_each_real_producer_stream() -> None:
+    """Final codec stacking observes every independent CUDA producer stream."""
+    device = torch.device("cuda")
+    payload = make_payload(inputs="target")
+    first_stream = torch.cuda.Stream(device=device)
+    second_stream = torch.cuda.Stream(device=device)
+    first = torch.empty((2,), device=device, dtype=torch.long)
+    second = torch.empty_like(first)
+    first_ready = torch.cuda.Event()
+    second_ready = torch.cuda.Event()
+    with torch.cuda.stream(first_stream):
+        first.fill_(7)
+        first_ready.record(first_stream)
+    with torch.cuda.stream(second_stream):
+        second.fill_(9)
+        second_ready.record(second_stream)
+
+    data = Qwen3TTSSGLangRequestData(
+        req=SimpleNamespace(output_ids=[]),
+        output_codes=[first, second],
+        output_codes_ready_events=[first_ready, second_ready],
+        stage_payload=payload,
+    )
+
+    result = apply_sglang_qwen3_tts_result(payload, data)
+    torch.cuda.synchronize(device)
+
+    assert result.data["audio_codes"].device == device
+    assert result.data["audio_codes"].cpu().tolist() == [[7, 7], [9, 9]]
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen3_tts_stream_builder_waits_for_real_producer_stream() -> None:
+    """Stream concatenation and conversion wait on the predictor producer event."""
+    device = torch.device("cuda")
+    payload = make_payload(inputs="target", params={"stream": True})
+    _, _, stream_output_builder = (
+        qwen3_request_builders.make_qwen3_tts_scheduler_adapters(
+            model=None,
+            wrapper=None,
+        )
+    )
+    producer_stream = torch.cuda.Stream(device=device)
+    produced_codes = torch.empty((2, 16), device=device, dtype=torch.long)
+    producer_ready = torch.cuda.Event()
+    with torch.cuda.stream(producer_stream):
+        produced_codes.fill_(13)
+        producer_ready.record(producer_stream)
+    data = Qwen3TTSSGLangRequestData(
+        latest_stream_code_chunk=produced_codes,
+        codes_ready_event=producer_ready,
+        stream_codec_output=True,
+        stage_payload=payload,
+    )
+
+    (message,) = stream_output_builder(payload.request_id, data, None)
+    torch.cuda.synchronize(device)
+
+    assert message.data.device == device
+    assert message.data.cpu().tolist() == [[13] * 16, [13] * 16]
+
+
 @pytest.mark.accelerator
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_qwen3_tts_result_adapter_leaves_device_codes_on_the_device() -> None:
@@ -8579,6 +8739,7 @@ def test_qwen3_tts_result_adapter_leaves_device_codes_on_the_device() -> None:
             torch.tensor([1, 2], device=device),
             torch.tensor([3, 4], device=device),
         ],
+        output_codes_ready_events=[None, None],
         ref_code=torch.tensor([[9, 9]], device=device),
         ref_code_len=1,
         stage_payload=payload,
@@ -8618,6 +8779,7 @@ def test_qwen3_tts_vocoder_reads_final_codes_finished_on_the_talker_stream() -> 
                     torch.full((2,), 7, dtype=torch.long, device=device)
                     for _ in range(3)
                 ],
+                output_codes_ready_events=[None, None, None],
                 stage_payload=payload,
             ),
         )
@@ -8714,6 +8876,7 @@ def test_qwen3_tts_another_process_reads_complete_final_codes() -> None:
                         torch.full((2,), 7, dtype=torch.long, device=device)
                         for _ in range(3)
                     ],
+                    output_codes_ready_events=[None, None, None],
                     stage_payload=payload,
                 ),
             )
@@ -8741,6 +8904,7 @@ def test_qwen3_tts_result_adapter_preserves_length_finish_reason(
     request_data = Qwen3TTSSGLangRequestData(
         req=SimpleNamespace(output_ids=[]),
         output_codes=[torch.tensor([1, 2])],
+        output_codes_ready_events=[None],
         stage_payload=payload,
         finish_reason="length",
     )
@@ -8766,6 +8930,7 @@ def test_qwen3_tts_result_adapter_normalizes_scheduler_stop_reason() -> None:
             ),
         ),
         output_codes=[torch.tensor([1, 2])],
+        output_codes_ready_events=[None],
         stage_payload=payload,
     )
 
@@ -8780,6 +8945,7 @@ def test_qwen3_tts_result_adapter_infers_length_at_generation_budget() -> None:
     data = Qwen3TTSSGLangRequestData(
         req=SimpleNamespace(output_ids=[]),
         output_codes=[torch.tensor([1, 2]), torch.tensor([3, 4])],
+        output_codes_ready_events=[None, None],
         stage_payload=payload,
         max_new_tokens=2,
     )
@@ -8805,6 +8971,7 @@ def test_qwen3_tts_vocoder_result_keeps_the_talker_finish_reason() -> None:
         Qwen3TTSSGLangRequestData(
             req=SimpleNamespace(output_ids=[]),
             output_codes=[torch.tensor([1, 2]), torch.tensor([3, 4])],
+            output_codes_ready_events=[None, None],
             stage_payload=payload,
             finish_reason="length",
         ),
@@ -8826,6 +8993,7 @@ def test_qwen3_tts_streaming_vocoder_result_keeps_the_talker_finish_reason() -> 
         Qwen3TTSSGLangRequestData(
             req=SimpleNamespace(output_ids=[]),
             output_codes=[torch.tensor([1, 2]), torch.tensor([3, 4])],
+            output_codes_ready_events=[None, None],
             stage_payload=payload,
             finish_reason="length",
         ),

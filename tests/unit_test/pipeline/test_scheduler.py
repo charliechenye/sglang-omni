@@ -1959,9 +1959,8 @@ def test_stream_builder_failure_preserves_other_requests(
         execute=lambda schedule: runner_output,
         execute_resolve=lambda pending: runner_output,
         on_request_finished=lambda request_id, request_data: None,
-        before_request_terminal_output=lambda request_id, succeeded: None,
+        before_request_cleanup=lambda request_id, succeeded: None,
         on_request_terminal=lambda request_id, succeeded: None,
-        on_request_output_published=lambda request_id: None,
     )
     scheduler.result_adapter = lambda request_data: request_data.output_ids
 
@@ -2149,12 +2148,9 @@ def test_omni_scheduler_flushes_stream_before_terminal_result(monkeypatch) -> No
     scheduler.stream_output_builder = stream_output_builder
     scheduler.result_adapter = result_adapter
     scheduler.model_runner = SimpleNamespace(
-        before_request_terminal_output=lambda request_id, succeeded: calls.append(
-            "resolve"
-        ),
+        before_request_cleanup=lambda request_id, succeeded: calls.append("resolve"),
         on_request_finished=lambda request_id, request_data: None,
         on_request_terminal=lambda request_id, succeeded: None,
-        on_request_output_published=lambda request_id: None,
     )
 
     scheduler.stream_output([req])
@@ -2190,7 +2186,7 @@ def test_terminal_model_runner_error_is_emitted_to_request(monkeypatch) -> None:
 
     scheduler.model_runner = SimpleNamespace(
         on_request_finished=lambda _request_id, _data: None,
-        before_request_terminal_output=lambda request_id, succeeded: None,
+        before_request_cleanup=lambda request_id, succeeded: None,
         on_request_terminal=fail_terminal_callback,
     )
     scheduler.result_adapter = lambda _data: {"text": "must not be published"}
@@ -3217,12 +3213,11 @@ def test_stream_output_sets_finish_reason_and_drains_runner_before_terminal() ->
 
     data = SimpleNamespace(prefill_input_embeds=None, decode_input_embeds=None)
     scheduler.model_runner = SimpleNamespace(
-        before_request_terminal_output=lambda rid, succeeded: calls.append("resolve"),
+        before_request_cleanup=lambda rid, succeeded: calls.append("resolve"),
         on_request_finished=lambda rid, req_data: finish_calls.append(
             (rid, req_data, req_data.finish_reason, scheduler.outbox.qsize())
         ),
         on_request_terminal=lambda rid, succeeded: None,
-        on_request_output_published=lambda rid: None,
     )
     finished_reason = SimpleNamespace(to_json=lambda: {"type": "stop"})
     req = SimpleNamespace(
@@ -3262,7 +3257,7 @@ def test_stream_output_cleans_request_when_runner_finish_hook_fails() -> None:
         raise RuntimeError("finish hook failed")
 
     scheduler.model_runner = SimpleNamespace(
-        before_request_terminal_output=lambda request_id, succeeded: None,
+        before_request_cleanup=lambda request_id, succeeded: None,
         on_request_finished=fail_finish_hook,
         on_request_terminal=lambda request_id, succeeded: None,
     )
@@ -3879,6 +3874,20 @@ def test_off_thread_abort_lands_on_every_tp_rank_in_one_pass(
         ["req-fresh"]
     ] * tp_size
     assert all(scheduler.inbox.empty() for scheduler in ranks)
+
+
+def test_read_only_model_info_does_not_drain_runner_work() -> None:
+    pending_events: list[str] = []
+    scheduler = object.__new__(OmniScheduler)
+    scheduler.model_runner = SimpleNamespace(
+        before_scheduler_admin=lambda: pending_events.append("drain")
+    )
+    scheduler.admin_model_info = lambda: {"success": True, "message": "model info"}
+
+    result = scheduler.run_admin_action(omni_scheduler_module.ADMIN_MODEL_INFO)
+
+    assert result == {"success": True, "message": "model info"}
+    assert pending_events == []
 
 
 @pytest.mark.parametrize("late_follower", [False, True])

@@ -840,6 +840,7 @@ def build_talker(
     draft_path: Path | None = None,
     max_running_requests: int = 1,
     audit_observer: P16AuditCapture | None = None,
+    deferred_completion_enabled: bool = False,
 ) -> tuple[OmniScheduler[Qwen3TTSSGLangRequestData], Qwen3TTSTalker]:
     variable_names = (
         P16_ENABLE_ENV,
@@ -855,8 +856,12 @@ def build_talker(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ[P16_BACKEND_ENV] = backend
-    # note (codex): this validator bypasses the request runner that owns P23.
-    os.environ.pop(P23_DEFERRED_COMPLETION_ENV, None)
+    # The component validator stays P23-off by default. The separate runner
+    # validator opts in and exercises the request-owned deferred lifecycle.
+    if deferred_completion_enabled:
+        os.environ[P23_DEFERRED_COMPLETION_ENV] = "1"
+    else:
+        os.environ.pop(P23_DEFERRED_COMPLETION_ENV, None)
     os.environ.pop("SGLANG_OMNI_QTTS_P16_TELEMETRY_PATH", None)
     if enabled:
         if draft_path is None:

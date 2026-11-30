@@ -66,12 +66,9 @@ class PendingConditionalFramePublication:
     speculative_frame: ConditionalPendingSpeculativeFrame
     eligibility_reason: str | None
     counters_before: dict[str, int] | None
-    deferred_completion_requested: bool = False
     staged_decode_history: torch.Tensor | None = None
     staged_text_row: bool = False
     dispatch_submitted_at_ns: int | None = None
-    lookahead_forward_started_at_ns: int | None = None
-    lookahead_forward_returned_at_ns: int | None = None
 
 
 class Qwen3TTSModelInfo(TypedDict):
@@ -81,21 +78,24 @@ class Qwen3TTSModelInfo(TypedDict):
 
 class P23DeferredCompletionStats(TypedDict):
     deferred_frames: int
-    lookahead_forwards: int
-    stream_publications: int
-    receipt_events_ready_before_resolve: int
-    receipt_event_waits: int
+    early_talker_forwards: int
+    resolved_deferred_frames: int
+    conservative_drains: int
+    receipt_failures: int
+    receipt_ready_resolutions: int
+    receipt_blocking_resolutions: int
+
+
+class P23DeferredCompletionDiagnostics(TypedDict):
     dispatch_to_resolve_ms_total: float
     receipt_wait_ms_total: float
-    dispatch_to_stream_publication_ms_total: float
     lookahead_forward_host_ms_total: float
     guard_snapshot_device_ms_total: float
-    dispatch_to_codec_event_record_ms_total: float
-    inter_frame_predictor_dispatch_ms_total: float
 
 
 class Qwen3TTSModelInfoWithP23(Qwen3TTSModelInfo):
     p23_deferred_completion: P23DeferredCompletionStats
+    p23_deferred_completion_diagnostics: P23DeferredCompletionDiagnostics | None
 
 
 class Qwen3TTSModelRunner(ModelRunner):
@@ -107,11 +107,13 @@ class Qwen3TTSModelRunner(ModelRunner):
         None
     )
     p23_deferred_completion_enabled = False
-    codes_snapshot_stream: torch.cuda.Stream | None = None
     # Resolved in __init__: post_process_outputs records a readiness event per
     # decode step, and the device cannot change under the runner.
     codes_event_module: ModuleType | None = None
     p23_deferred_completion_counters: P23DeferredCompletionStats | None = None
+    p23_deferred_completion_diagnostics: P23DeferredCompletionDiagnostics | None = None
+    provisional_talker_owner: tuple[str, Qwen3TTSSGLangRequestData, int] | None = None
+    p23_forward_started_at_ns: int | None = None
 
     def __init__(
         self,
@@ -134,32 +136,33 @@ class Qwen3TTSModelRunner(ModelRunner):
         self.p23_deferred_completion_enabled = (
             os.environ.get("SGLANG_OMNI_QTTS_P23_DEFERRED_COMPLETION") == "1"
         )
-        self.p23_deferred_completion_counters = {
-            "deferred_frames": 0,
-            "lookahead_forwards": 0,
-            "stream_publications": 0,
-            "receipt_events_ready_before_resolve": 0,
-            "receipt_event_waits": 0,
-            "dispatch_to_resolve_ms_total": 0.0,
-            "receipt_wait_ms_total": 0.0,
-            "dispatch_to_stream_publication_ms_total": 0.0,
-            "lookahead_forward_host_ms_total": 0.0,
-            "guard_snapshot_device_ms_total": 0.0,
-            "dispatch_to_codec_event_record_ms_total": 0.0,
-            "inter_frame_predictor_dispatch_ms_total": 0.0,
-        }
-        self.last_p23_dispatch_identity: tuple[str, int] | None = None
-        self.last_p23_dispatch_at_ns: int | None = None
-        self.pending_p23_stream_dispatch_times_ns: dict[str, int] = {}
-        if (
+        self.p23_deferred_completion_counters = (
+            {
+                "deferred_frames": 0,
+                "early_talker_forwards": 0,
+                "resolved_deferred_frames": 0,
+                "conservative_drains": 0,
+                "receipt_failures": 0,
+                "receipt_ready_resolutions": 0,
+                "receipt_blocking_resolutions": 0,
+            }
+            if self.p23_deferred_completion_enabled
+            else None
+        )
+        diagnostics_enabled = (
             self.p23_deferred_completion_enabled
-            and self.device.type == "cuda"
-            and self.model.code_predictor_p16_enabled
-            and self.model.code_predictor_p16_backend == "conditional"
-        ):
-            self.codes_snapshot_stream = torch.cuda.Stream(device=self.device)
-        else:
-            self.codes_snapshot_stream = None
+            and os.environ.get("SGLANG_OMNI_QTTS_P23_DIAGNOSTICS") == "1"
+        )
+        self.p23_deferred_completion_diagnostics = (
+            {
+                "dispatch_to_resolve_ms_total": 0.0,
+                "receipt_wait_ms_total": 0.0,
+                "lookahead_forward_host_ms_total": 0.0,
+                "guard_snapshot_device_ms_total": 0.0,
+            }
+            if diagnostics_enabled
+            else None
+        )
         self.codes_event_module = (
             torch.get_device_module(self.device)
             if has_device_streams(self.device)
@@ -175,13 +178,14 @@ class Qwen3TTSModelRunner(ModelRunner):
             return base_info
         else:
             pass
-        if self.p23_deferred_completion_counters is None:
-            raise RuntimeError("P23 deferred completion counters are unavailable")
-        else:
-            pass
+        counters = self.p23_deferred_completion_counters
+        assert counters is not None
         return {
             **base_info,
-            "p23_deferred_completion": self.p23_deferred_completion_counters,
+            "p23_deferred_completion": counters,
+            "p23_deferred_completion_diagnostics": (
+                self.p23_deferred_completion_diagnostics
+            ),
         }
 
     def record_p16_failed_frame_counters(
@@ -303,7 +307,15 @@ class Qwen3TTSModelRunner(ModelRunner):
         requests: list[SchedulerRequest],
     ) -> None:
         del schedule_batch
-        self.drain_deferred_completion(publish=True)
+        pending_frame = self.pending_conditional_frame_publication
+        if pending_frame is not None:
+            self.resolve_pending_frame(
+                pending_frame,
+                publish=True,
+                queue_feedback=True,
+            )
+        else:
+            pass
         self.model.prepare_decode_buffers(requests)
         attach_omni_prefill_inputs(
             forward_batch,
@@ -329,31 +341,53 @@ class Qwen3TTSModelRunner(ModelRunner):
         stage_deferred = pending_frame is not None and self.can_stage_deferred_feedback(
             pending_frame, forward_batch, requests
         )
-        if (
-            pending_frame is not None
-            and pending_frame.deferred_completion_requested
-            and stage_deferred
-        ):
-            receipt = pending_frame.speculative_frame.receipt
-            if receipt.device_packet.device.type == "cuda":
-                torch.cuda.current_stream(receipt.device_packet.device).wait_event(
-                    receipt.completion_event
+        if stage_deferred:
+            assert pending_frame is not None
+            self.provisional_talker_owner = (
+                pending_frame.owner_request_id,
+                pending_frame.owner_data,
+                pending_frame.owner_generation_step + 1,
+            )
+            if self.p23_deferred_completion_diagnostics is not None:
+                self.p23_forward_started_at_ns = time.perf_counter_ns()
+            else:
+                pass
+            feedback_ready_event = pending_frame.speculative_frame.feedback_ready_event
+            if feedback_ready_event is None:
+                raise RuntimeError(
+                    "deferred Predictor feedback readiness was not recorded"
                 )
             else:
                 pass
-        elif pending_frame is not None and pending_frame.deferred_completion_requested:
+            feedback_device = (
+                pending_frame.speculative_frame.receipt.device_packet.device
+            )
+            if has_device_streams(feedback_device):
+                torch.get_device_module(feedback_device).current_stream(
+                    feedback_device
+                ).wait_event(feedback_ready_event)
+            else:
+                raise RuntimeError("deferred Predictor feedback must be CUDA resident")
+        elif pending_frame is not None:
+            counters = self.p23_deferred_completion_counters
+            if pending_frame.speculative_frame.deferred_completion_requested:
+                if counters is not None:
+                    counters["conservative_drains"] += 1
+                else:
+                    pass
+            else:
+                pass
             self.resolve_pending_frame(
                 pending_frame,
                 publish=True,
                 queue_feedback=True,
-                fatal_on_failure=False,
             )
         else:
             pass
         self.model.prepare_decode_buffers(requests)
-        if pending_frame is not None and stage_deferred:
+        if stage_deferred:
+            assert pending_frame is not None
             self.stage_deferred_feedback(pending_frame, forward_batch)
-            pending_frame.lookahead_forward_started_at_ns = time.perf_counter_ns()
         else:
             self.write_feedback_buffers(forward_batch, requests)
 
@@ -365,9 +399,20 @@ class Qwen3TTSModelRunner(ModelRunner):
     ) -> None:
         del forward_batch, schedule_batch
         pending_frame = self.pending_conditional_frame_publication
-        if pending_frame is None or pending_frame.staged_decode_history is None:
+        if self.provisional_talker_owner is None:
+            if (
+                pending_frame is not None
+                and pending_frame.staged_decode_history is not None
+            ):
+                terminate_gpu_worker()
+            else:
+                pass
             return
-        elif len(requests) != 1:
+        elif pending_frame is None or pending_frame.staged_decode_history is None:
+            terminate_gpu_worker()
+        else:
+            pass
+        if len(requests) != 1:
             terminate_gpu_worker()
         else:
             pass
@@ -377,25 +422,20 @@ class Qwen3TTSModelRunner(ModelRunner):
             or scheduled_request.data is not pending_frame.owner_data
             or scheduled_request.data.generation_steps
             != pending_frame.owner_generation_step + 1
+            or self.provisional_talker_owner
+            != (
+                pending_frame.owner_request_id,
+                pending_frame.owner_data,
+                pending_frame.owner_generation_step + 1,
+            )
         ):
             terminate_gpu_worker()
         else:
             pass
-        if pending_frame.deferred_completion_requested:
-            if pending_frame.lookahead_forward_started_at_ns is None:
-                raise RuntimeError("deferred Talker forward start time is missing")
-            else:
-                pass
-            pending_frame.lookahead_forward_returned_at_ns = time.perf_counter_ns()
-            counters = self.p23_deferred_completion_counters
-            if counters is None:
-                raise RuntimeError("P23 deferred completion counters are unavailable")
-            else:
-                pass
-            counters["lookahead_forwards"] += 1
-            counters["lookahead_forward_host_ms_total"] += (
-                pending_frame.lookahead_forward_returned_at_ns
-                - pending_frame.lookahead_forward_started_at_ns
+        diagnostics = self.p23_deferred_completion_diagnostics
+        if diagnostics is not None and self.p23_forward_started_at_ns is not None:
+            diagnostics["lookahead_forward_host_ms_total"] += (
+                time.perf_counter_ns() - self.p23_forward_started_at_ns
             ) / 1_000_000
         else:
             pass
@@ -403,15 +443,26 @@ class Qwen3TTSModelRunner(ModelRunner):
             pending_frame,
             publish=True,
             queue_feedback=False,
-            fatal_on_failure=True,
         )
-        if pending_frame.staged_text_row:
-            QwenTalkerModelRunner.pop_left(pending_frame.owner_data.pending_text_queue)
+        try:
+            if pending_frame.staged_text_row:
+                QwenTalkerModelRunner.pop_left(
+                    pending_frame.owner_data.pending_text_queue
+                )
+            else:
+                pass
+            QwenTalkerModelRunner.append_decode_input_history(
+                pending_frame.owner_data, pending_frame.staged_decode_history
+            )
+        except BaseException:
+            terminate_gpu_worker()
+        self.provisional_talker_owner = None
+        self.p23_forward_started_at_ns = None
+        counters = self.p23_deferred_completion_counters
+        if counters is not None:
+            counters["early_talker_forwards"] += 1
         else:
             pass
-        QwenTalkerModelRunner.append_decode_input_history(
-            pending_frame.owner_data, pending_frame.staged_decode_history
-        )
 
     def can_defer_conditional_completion(
         self,
@@ -457,7 +508,6 @@ class Qwen3TTSModelRunner(ModelRunner):
             or self.model.code_predictor_spec_effective_width == 0
             or self.model.code_predictor_spec_fallback_reason is not None
             or self.model.code_predictor_p16_static_fallback_reason is not None
-            or self.model.code_predictor_spec_audit_observer is not None
             or self.model.code_predictor_p16_sampling_fallback_reason() is not None
         ):
             return False
@@ -472,8 +522,8 @@ class Qwen3TTSModelRunner(ModelRunner):
         requests: list[SchedulerRequest],
     ) -> bool:
         if (
-            not pending_frame.deferred_completion_requested
-            or not pending_frame.speculative_frame.private_snapshots_ready
+            not pending_frame.speculative_frame.deferred_completion_requested
+            or pending_frame.speculative_frame.feedback_ready_event is None
             or not pending_frame.speculative_frame.completion_recorded
             or pending_frame.staged_decode_history is not None
             or len(requests) != 1
@@ -528,7 +578,7 @@ class Qwen3TTSModelRunner(ModelRunner):
             pass
         speculative_frame = pending_frame.speculative_frame
         if (
-            not speculative_frame.private_snapshots_ready
+            speculative_frame.feedback_ready_event is None
             or speculative_frame.summed_embeddings.shape[0] != 1
         ):
             raise RuntimeError("Qwen3-TTS guarded feedback snapshot is unavailable")
@@ -556,118 +606,112 @@ class Qwen3TTSModelRunner(ModelRunner):
             self.decode_row_ids(1, forward_batch.input_ids)
         )
 
-    def record_deferred_resolution_metrics(
-        self,
-        pending_frame: PendingConditionalFramePublication,
-        resolution_finished_at_ns: int,
-    ) -> None:
-        speculative_frame = pending_frame.speculative_frame
-        if speculative_frame.completion_event_ready_at_resolve is None:
-            raise RuntimeError("P23 receipt readiness was not recorded")
-        else:
-            pass
-        counters = self.p23_deferred_completion_counters
-        if counters is None or pending_frame.dispatch_submitted_at_ns is None:
-            raise RuntimeError("P23 deferred completion metrics are unavailable")
-        else:
-            pass
-        counters["dispatch_to_resolve_ms_total"] += (
-            resolution_finished_at_ns - pending_frame.dispatch_submitted_at_ns
-        ) / 1_000_000
-        counters["receipt_wait_ms_total"] += speculative_frame.completion_event_wait_ms
-        counters[
-            "guard_snapshot_device_ms_total"
-        ] += speculative_frame.snapshot_guard_device_ms
-        if speculative_frame.completion_event_ready_at_resolve:
-            counters["receipt_events_ready_before_resolve"] += 1
-        else:
-            counters["receipt_event_waits"] += 1
-
     def resolve_pending_frame(
         self,
         pending_frame: PendingConditionalFramePublication,
         *,
         publish: bool,
         queue_feedback: bool,
-        fatal_on_failure: bool,
     ) -> None:
         speculative_frame = pending_frame.speculative_frame
-        if (
-            pending_frame.deferred_completion_requested
-            and not speculative_frame.completion_recorded
-        ):
-            self.model.complete_code_predictor_conditional_frame(
-                speculative_frame,
-                guard_feedback=False,
-            )
-        else:
-            pass
-        deferred_metrics_enabled = (
-            pending_frame.deferred_completion_requested
-            and pending_frame.dispatch_submitted_at_ns is not None
-        )
+        diagnostics_enabled = self.p23_deferred_completion_diagnostics is not None
         try:
-            self.model.resolve_code_predictor_conditional_frame(speculative_frame)
-        except Exception:
-            if deferred_metrics_enabled:
-                self.record_deferred_resolution_metrics(
-                    pending_frame,
-                    time.perf_counter_ns(),
+            if (
+                speculative_frame.deferred_completion_requested
+                and not speculative_frame.completion_recorded
+            ):
+                if diagnostics_enabled:
+                    self.model.complete_code_predictor_conditional_frame(
+                        speculative_frame,
+                        guard_feedback=False,
+                        diagnostics=True,
+                    )
+                else:
+                    self.model.complete_code_predictor_conditional_frame(
+                        speculative_frame,
+                        guard_feedback=False,
+                    )
+            else:
+                pass
+            if diagnostics_enabled:
+                self.model.resolve_code_predictor_conditional_frame(
+                    speculative_frame,
+                    diagnostics=True,
+                )
+            else:
+                self.model.resolve_code_predictor_conditional_frame(speculative_frame)
+            if not speculative_frame.resolved:
+                raise RuntimeError(
+                    "conditional Predictor resolution did not release its receipt"
                 )
             else:
                 pass
-            self.record_p16_failed_frame_counters(pending_frame.counters_before)
-            if fatal_on_failure:
+        except BaseException:
+            counters = self.p23_deferred_completion_counters
+            if counters is not None and speculative_frame.deferred_completion_requested:
+                counters["receipt_failures"] += 1
+            else:
+                pass
+            try:
+                self.record_p16_failed_frame_counters(pending_frame.counters_before)
+            except Exception:
+                logger.exception(
+                    "Failed to record Qwen3-TTS Predictor failure counters"
+                )
+            if speculative_frame.resolved:
+                self.pending_conditional_frame_publication = None
+                self.has_pending_code_step = False
+            else:
+                self.has_pending_code_step = True
+            if self.provisional_talker_owner is not None:
                 terminate_gpu_worker()
             else:
-                raise
-        else:
-            if deferred_metrics_enabled:
-                self.record_deferred_resolution_metrics(
-                    pending_frame,
-                    time.perf_counter_ns(),
-                )
-            else:
                 pass
+            raise
+        try:
+            if speculative_frame.deferred_completion_requested:
+                counters = self.p23_deferred_completion_counters
+                if counters is not None:
+                    counters["resolved_deferred_frames"] += 1
+                    if speculative_frame.completion_event_ready_at_resolve:
+                        counters["receipt_ready_resolutions"] += 1
+                    else:
+                        counters["receipt_blocking_resolutions"] += 1
+                else:
+                    pass
+                diagnostics = self.p23_deferred_completion_diagnostics
+                if diagnostics is not None:
+                    if pending_frame.dispatch_submitted_at_ns is not None:
+                        diagnostics["dispatch_to_resolve_ms_total"] += (
+                            time.perf_counter_ns()
+                            - pending_frame.dispatch_submitted_at_ns
+                        ) / 1_000_000
+                    else:
+                        pass
+                    diagnostics[
+                        "receipt_wait_ms_total"
+                    ] += speculative_frame.completion_event_wait_ms
+                    diagnostics[
+                        "guard_snapshot_device_ms_total"
+                    ] += speculative_frame.snapshot_guard_device_ms
+                else:
+                    pass
             if self.model.code_predictor_p16_telemetry is not None:
                 self.attribute_p16_frame_telemetry(
                     [pending_frame.owner_request_id],
                     pending_frame.counters_before,
                     pending_frame.eligibility_reason,
                 )
-                if pending_frame.deferred_completion_requested and publish:
+                if speculative_frame.deferred_completion_requested and publish:
                     self.record_p16_frame_telemetry(pending_frame.owner_request_id)
                 else:
                     pass
             else:
                 pass
             if publish:
-                snapshot_stream = self.codes_snapshot_stream
-                if (
-                    pending_frame.deferred_completion_requested
-                    and speculative_frame.private_snapshots_ready
-                    and snapshot_stream is not None
-                ):
-                    if self.codes_event_module is None:
-                        raise RuntimeError(
-                            "deferred codec snapshots require CUDA event support"
-                        )
-                    else:
-                        pass
-                    with torch.cuda.device(self.model.predictor_device):
-                        snapshot_stream.wait_event(
-                            speculative_frame.receipt.completion_event
-                        )
-                        with torch.cuda.stream(snapshot_stream):
-                            codes_snapshot = (
-                                speculative_frame.output_codes[:1].detach().clone()
-                            )
-                            codes_ready = self.codes_event_module.Event()
-                            codes_ready.record(snapshot_stream)
-                    speculative_frame.output_codes.record_stream(snapshot_stream)
-                    self.model.code_predictor_conditional_runtime.output_codes_snapshot_release_event = (
-                        codes_ready
-                    )
+                if speculative_frame.deferred_completion_requested:
+                    codes_snapshot = speculative_frame.output_codes[:1]
+                    codes_ready = speculative_frame.receipt.completion_event
                 else:
                     codes_snapshot = speculative_frame.output_codes[:1].detach().clone()
                     if self.codes_event_module is None:
@@ -675,50 +719,74 @@ class Qwen3TTSModelRunner(ModelRunner):
                     else:
                         codes_ready = self.codes_event_module.Event()
                         codes_ready.record()
-                codec_frame = codes_snapshot[0]
-                if codec_frame.ndim != 2 or codec_frame.shape[-1] != 1:
+                if codes_snapshot.ndim != 3 or codes_snapshot.shape[-1] != 1:
                     raise RuntimeError(
                         "conditional Predictor codec frame must have shape [Q, 1]"
                     )
                 else:
                     pass
-                codec_frame = codec_frame[:, 0]
+                codec_frame = codes_snapshot[0, :, 0]
+                if codec_frame.ndim != 1:
+                    raise RuntimeError(
+                        "conditional Predictor codec frame must have shape [Q]"
+                    )
+                else:
+                    pass
                 pending_frame.owner_data.output_codes.append(codec_frame)
-                pending_frame.owner_data.latest_stream_code_chunk = codec_frame
-                pending_frame.owner_data.codes_ready_event = codes_ready
-                stage_payload = pending_frame.owner_data.stage_payload
-                if stage_payload is None:
-                    stream_params = None
-                else:
-                    stream_params = stage_payload.request.params
+                pending_frame.owner_data.output_codes_ready_events.append(codes_ready)
+                previous_stream_chunk = (
+                    pending_frame.owner_data.latest_stream_code_chunk
+                )
                 if (
-                    pending_frame.deferred_completion_requested
-                    and pending_frame.dispatch_submitted_at_ns is not None
-                    and pending_frame.owner_data.stream_codec_output
-                    and isinstance(stream_params, dict)
-                    and stream_params.get("stream")
+                    pending_frame.owner_data.stream_codec_output
+                    and previous_stream_chunk is not None
                 ):
-                    self.pending_p23_stream_dispatch_times_ns[
-                        pending_frame.owner_request_id
-                    ] = pending_frame.dispatch_submitted_at_ns
-                else:
-                    pass
-                if (
-                    pending_frame.deferred_completion_requested
-                    and pending_frame.dispatch_submitted_at_ns is not None
-                ):
-                    counters = self.p23_deferred_completion_counters
-                    if counters is None:
+                    if previous_stream_chunk.device != codec_frame.device:
                         raise RuntimeError(
-                            "P23 deferred completion counters are unavailable"
+                            "Qwen3-TTS pending stream codes are on different devices"
                         )
+                    if previous_stream_chunk.ndim == 1:
+                        previous_stream_rows = previous_stream_chunk.unsqueeze(0)
+                    elif previous_stream_chunk.ndim == 2:
+                        previous_stream_rows = previous_stream_chunk
                     else:
-                        pass
-                    counters["dispatch_to_codec_event_record_ms_total"] += (
-                        time.perf_counter_ns() - pending_frame.dispatch_submitted_at_ns
-                    ) / 1_000_000
+                        raise RuntimeError(
+                            "Qwen3-TTS pending stream codes must have shape [Q] or [T, Q]"
+                        )
+                    if has_device_streams(codec_frame.device):
+                        device_module = torch.get_device_module(codec_frame.device)
+                        current_stream = device_module.current_stream(
+                            codec_frame.device
+                        )
+                        if pending_frame.owner_data.codes_ready_event is not None:
+                            current_stream.wait_event(
+                                pending_frame.owner_data.codes_ready_event
+                            )
+                        else:
+                            pass
+                        if codes_ready is not None:
+                            current_stream.wait_event(codes_ready)
+                        else:
+                            pass
+                        previous_stream_chunk.record_stream(current_stream)
+                        codec_frame.record_stream(current_stream)
+                    else:
+                        device_module = None
+                    combined_stream_chunk = torch.cat(
+                        (previous_stream_rows, codec_frame.unsqueeze(0)), dim=0
+                    )
+                    if device_module is None:
+                        stream_codes_ready = None
+                    else:
+                        stream_codes_ready = device_module.Event()
+                        stream_codes_ready.record(current_stream)
+                    pending_frame.owner_data.latest_stream_code_chunk = (
+                        combined_stream_chunk
+                    )
+                    pending_frame.owner_data.codes_ready_event = stream_codes_ready
                 else:
-                    pass
+                    pending_frame.owner_data.latest_stream_code_chunk = codec_frame
+                    pending_frame.owner_data.codes_ready_event = codes_ready
                 if queue_feedback:
                     embeddings_snapshot = (
                         speculative_frame.summed_embeddings[0, 0].detach().clone()
@@ -730,73 +798,35 @@ class Qwen3TTSModelRunner(ModelRunner):
                     pass
             else:
                 pass
-        finally:
-            self.pending_conditional_frame_publication = None
-            self.has_pending_code_step = False
+        except BaseException:
+            if speculative_frame.resolved:
+                self.pending_conditional_frame_publication = None
+                self.has_pending_code_step = False
+            else:
+                pass
+            if self.provisional_talker_owner is not None:
+                terminate_gpu_worker()
+            else:
+                raise
+        self.pending_conditional_frame_publication = None
+        self.has_pending_code_step = False
 
-    def drain_deferred_completion(self, *, publish: bool) -> None:
-        pending_frame = self.pending_conditional_frame_publication
-        if pending_frame is not None and pending_frame.deferred_completion_requested:
-            self.resolve_pending_frame(
-                pending_frame,
-                publish=publish,
-                queue_feedback=publish,
-                fatal_on_failure=False,
-            )
+    def before_request_cleanup(self, request_id: str, succeeded: bool) -> None:
+        if self.provisional_talker_owner is not None:
+            terminate_gpu_worker()
         else:
             pass
-
-    def before_scheduler_admin(self) -> None:
-        self.drain_deferred_completion(publish=True)
-
-    def before_request_terminal_output(self, request_id: str, succeeded: bool) -> None:
         pending_frame = self.pending_conditional_frame_publication
-        if (
-            pending_frame is not None
-            and pending_frame.deferred_completion_requested
-            and pending_frame.owner_request_id == request_id
-        ):
+        if pending_frame is not None and pending_frame.owner_request_id == request_id:
             self.resolve_pending_frame(
                 pending_frame,
                 publish=succeeded,
                 queue_feedback=False,
-                fatal_on_failure=False,
             )
         else:
             pass
-
-    def on_request_output_published(self, request_id: str) -> None:
-        dispatch_at_ns = self.pending_p23_stream_dispatch_times_ns.pop(request_id, None)
-        if dispatch_at_ns is None:
-            return
-        else:
-            pass
-        counters = self.p23_deferred_completion_counters
-        if counters is None:
-            raise RuntimeError("P23 deferred completion counters are unavailable")
-        else:
-            pass
-        counters["stream_publications"] += 1
-        counters["dispatch_to_stream_publication_ms_total"] += (
-            time.perf_counter_ns() - dispatch_at_ns
-        ) / 1_000_000
-
-    def before_scheduler_idle(self) -> None:
-        self.drain_deferred_completion(publish=True)
-
-    def on_request_retracted(self, request_id: str) -> None:
-        pending_frame = self.pending_conditional_frame_publication
-        if (
-            pending_frame is not None
-            and pending_frame.deferred_completion_requested
-            and pending_frame.owner_request_id == request_id
-        ):
-            self.resolve_pending_frame(
-                pending_frame,
-                publish=True,
-                queue_feedback=True,
-                fatal_on_failure=False,
-            )
+        if not succeeded:
+            self.on_request_terminal(request_id, succeeded=False)
         else:
             pass
 
@@ -978,7 +1008,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                 defer_completion and not predictor_result.completion_recorded
             )
             if deferred_completion_requested:
-                dispatch_submitted_at_ns = time.perf_counter_ns()
                 counters = self.p23_deferred_completion_counters
                 if counters is None:
                     raise RuntimeError(
@@ -986,19 +1015,12 @@ class Qwen3TTSModelRunner(ModelRunner):
                     )
                 else:
                     pass
-                request_identity = (owner_request.request_id, id(owner_data))
-                if (
-                    request_identity == self.last_p23_dispatch_identity
-                    and self.last_p23_dispatch_at_ns is not None
-                ):
-                    counters["inter_frame_predictor_dispatch_ms_total"] += (
-                        dispatch_submitted_at_ns - self.last_p23_dispatch_at_ns
-                    ) / 1_000_000
-                else:
-                    pass
-                self.last_p23_dispatch_identity = request_identity
-                self.last_p23_dispatch_at_ns = dispatch_submitted_at_ns
                 counters["deferred_frames"] += 1
+                diagnostics = self.p23_deferred_completion_diagnostics
+                if diagnostics is not None:
+                    dispatch_submitted_at_ns = time.perf_counter_ns()
+                else:
+                    dispatch_submitted_at_ns = None
             else:
                 dispatch_submitted_at_ns = None
             self.pending_conditional_frame_publication = (
@@ -1011,7 +1033,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                         self.model.code_predictor_spec_frame_ineligibility_reason
                     ),
                     counters_before=counters_before,
-                    deferred_completion_requested=deferred_completion_requested,
                     dispatch_submitted_at_ns=dispatch_submitted_at_ns,
                 )
             )
@@ -1046,7 +1067,6 @@ class Qwen3TTSModelRunner(ModelRunner):
                     pending_frame,
                     publish=False,
                     queue_feedback=False,
-                    fatal_on_failure=False,
                 )
                 self.record_p16_failed_frame_counters(pending_frame.counters_before)
                 raise RuntimeError(
@@ -1063,14 +1083,13 @@ class Qwen3TTSModelRunner(ModelRunner):
                     pending_frame,
                     publish=False,
                     queue_feedback=False,
-                    fatal_on_failure=False,
                 )
                 self.record_p16_failed_frame_counters(pending_frame.counters_before)
                 raise RuntimeError(
                     "conditional Predictor frame output owner changed before resolve"
                 )
             req_output = outputs[sched_req.request_id]
-            if pending_frame.deferred_completion_requested:
+            if pending_frame.speculative_frame.deferred_completion_requested:
                 eos_id = int(self.model.config.codec_eos_token_id)
                 reaches_length_limit = data.max_new_tokens is not None and len(
                     data.output_codes
@@ -1081,24 +1100,40 @@ class Qwen3TTSModelRunner(ModelRunner):
                     and data.req.inflight_middle_chunks == 0
                     and not reaches_length_limit
                 ):
-                    self.model.complete_code_predictor_conditional_frame(
-                        pending_frame.speculative_frame,
-                        guard_feedback=True,
+                    diagnostics_enabled = (
+                        self.p23_deferred_completion_diagnostics is not None
                     )
+                    if diagnostics_enabled:
+                        self.model.complete_code_predictor_conditional_frame(
+                            pending_frame.speculative_frame,
+                            guard_feedback=True,
+                            diagnostics=True,
+                        )
+                    else:
+                        self.model.complete_code_predictor_conditional_frame(
+                            pending_frame.speculative_frame,
+                            guard_feedback=True,
+                        )
                     data.speech_output_tokens += 1
                     return
                 else:
-                    self.model.complete_code_predictor_conditional_frame(
-                        pending_frame.speculative_frame,
-                        guard_feedback=False,
-                    )
+                    if self.p23_deferred_completion_diagnostics is not None:
+                        self.model.complete_code_predictor_conditional_frame(
+                            pending_frame.speculative_frame,
+                            guard_feedback=False,
+                            diagnostics=True,
+                        )
+                    else:
+                        self.model.complete_code_predictor_conditional_frame(
+                            pending_frame.speculative_frame,
+                            guard_feedback=False,
+                        )
             else:
                 pass
             self.resolve_pending_frame(
                 pending_frame,
                 publish=False,
                 queue_feedback=False,
-                fatal_on_failure=False,
             )
         eos_id = int(self.model.config.codec_eos_token_id)
         # Note: (Jiaxin Deng) per-row clones were a c32 decode-loop hot spot;
@@ -1124,6 +1159,7 @@ class Qwen3TTSModelRunner(ModelRunner):
                 self.record_p16_frame_telemetry(sched_req.request_id)
             code_chunk = codes_snap[row_idx]
             sched_req.data.output_codes.append(code_chunk)
+            sched_req.data.output_codes_ready_events.append(codes_ready)
             previous_stream_chunk = sched_req.data.latest_stream_code_chunk
             if sched_req.data.stream_codec_output and previous_stream_chunk is not None:
                 if previous_stream_chunk.device != code_chunk.device:
@@ -1151,7 +1187,12 @@ class Qwen3TTSModelRunner(ModelRunner):
                         current_stream.wait_event(sched_req.data.codes_ready_event)
                     else:
                         pass
+                    if codes_ready is not None:
+                        current_stream.wait_event(codes_ready)
+                    else:
+                        pass
                     previous_stream_chunk.record_stream(current_stream)
+                    code_chunk.record_stream(current_stream)
                 else:
                     device_module = None
                 combined_stream_chunk = torch.cat(
@@ -1184,21 +1225,12 @@ class Qwen3TTSModelRunner(ModelRunner):
     def on_request_terminal(self, request_id: str, succeeded: bool) -> None:
         pending_frame = self.pending_conditional_frame_publication
         completion_error: Exception | None = None
-        if not succeeded:
-            self.pending_p23_stream_dispatch_times_ns.pop(request_id, None)
-        else:
-            pass
-        if (
-            pending_frame is not None
-            and pending_frame.deferred_completion_requested
-            and pending_frame.owner_request_id == request_id
-        ):
+        if pending_frame is not None and pending_frame.owner_request_id == request_id:
             try:
                 self.resolve_pending_frame(
                     pending_frame,
                     publish=False,
                     queue_feedback=False,
-                    fatal_on_failure=False,
                 )
             except Exception as error:
                 completion_error = error

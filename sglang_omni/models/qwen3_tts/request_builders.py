@@ -157,6 +157,7 @@ class Qwen3TTSSGLangRequestData(SGLangARRequestData):
 
     enforce_request_limits: bool = True
     output_codes: list[torch.Tensor] = field(default_factory=list)
+    output_codes_ready_events: list[torch.Event | None] = field(default_factory=list)
     latest_stream_code_chunk: torch.Tensor | None = None
     codes_ready_event: torch.Event | None = None
     stream_ref_sent: bool = False
@@ -2067,6 +2068,26 @@ def apply_sglang_qwen3_tts_result(
     else:
         pass
     code_parts: list[torch.Tensor] = []
+    if data.output_codes:
+        if len(data.output_codes_ready_events) != len(data.output_codes):
+            raise RuntimeError(
+                "Qwen3-TTS output codec frames and readiness events are misaligned"
+            )
+        else:
+            pass
+        for codec_frame, ready_event in zip(
+            data.output_codes,
+            data.output_codes_ready_events,
+            strict=True,
+        ):
+            if ready_event is not None and has_device_streams(codec_frame.device):
+                torch.get_device_module(codec_frame.device).current_stream(
+                    codec_frame.device
+                ).wait_event(ready_event)
+            else:
+                pass
+    else:
+        pass
     if data.ref_code is not None and data.ref_code_len:
         code_parts.append(data.ref_code.to(dtype=torch.long))
     else:
@@ -2078,12 +2099,6 @@ def apply_sglang_qwen3_tts_result(
 
     if code_parts:
         device = code_parts[0].device
-        if data.codes_ready_event is not None and has_device_streams(device):
-            torch.get_device_module(device).current_stream(device).wait_event(
-                data.codes_ready_event
-            )
-        else:
-            pass
         codes = torch.cat(
             [part.to(device=device, dtype=torch.long) for part in code_parts],
             dim=0,
@@ -2158,6 +2173,20 @@ def make_qwen3_tts_scheduler_adapters(
         else:
             pass
         data.latest_stream_code_chunk = None
+        if has_device_streams(codes.device):
+            device_module = torch.get_device_module(codes.device)
+            current_stream = device_module.current_stream(codes.device)
+            if data.codes_ready_event is not None:
+                current_stream.wait_event(data.codes_ready_event)
+            else:
+                pass
+            if codes.device.type != "cpu":
+                codes.record_stream(current_stream)
+            else:
+                pass
+        else:
+            device_module = None
+            current_stream = None
         if codes.ndim == 1:
             codes = codes.unsqueeze(0)
         elif codes.ndim != 2:
@@ -2187,15 +2216,6 @@ def make_qwen3_tts_scheduler_adapters(
                     pass
                 ref_code_len = int(ref_code.shape[0])
                 codes = torch.cat((ref_code, codes), dim=0)
-                # note (luojiaxuan): the step's ready event was recorded before
-                # this cat, so the prefixed chunk needs its own.
-                if has_device_streams(codes.device):
-                    data.codes_ready_event = torch.get_device_module(
-                        codes.device
-                    ).Event()
-                    data.codes_ready_event.record()
-                else:
-                    pass
             else:
                 pass
             metadata["ref_code_len"] = ref_code_len
@@ -2214,15 +2234,18 @@ def make_qwen3_tts_scheduler_adapters(
             pass
 
         codes = codes.detach().to(dtype=torch.long)
-        if data.codes_ready_event is not None:
+        if device_module is not None and current_stream is not None:
+            codes_ready_event = device_module.Event()
+            codes_ready_event.record(current_stream)
+            data.codes_ready_event = codes_ready_event
             # note (luojiaxuan): the vocoder shares this process and reads the
             # chunk on its own stream, so it waits on the event that marks the
             # chunk complete instead of on everything the talker has enqueued.
-            metadata["codes_ready_event"] = data.codes_ready_event
+            metadata["codes_ready_event"] = codes_ready_event
             # note (ratish): a step's chunks share its event and snapshot, so a cross-process send's default stream waits once a step.
-            if data.codes_ready_event is not handed_off_event:
-                hand_off_to_default_stream(codes, data.codes_ready_event)
-                handed_off_event = data.codes_ready_event
+            if codes_ready_event is not handed_off_event:
+                hand_off_to_default_stream(codes, codes_ready_event)
+                handed_off_event = codes_ready_event
             else:
                 pass
         else:

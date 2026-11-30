@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from sglang_omni.models.qwen3_tts.conditional_graph import (
     ConditionalGraphController,
     load_conditional_graph_extension,
+)
+from sglang_omni.models.qwen3_tts.model_runner import (
+    PendingConditionalFramePublication,
+    Qwen3TTSModelRunner,
 )
 from sglang_omni.models.qwen3_tts.sampling_kernels import (
     build_speculative_probability_candidates,
@@ -18,6 +24,13 @@ from sglang_omni.models.qwen3_tts.speculative_acceptance import (
     accept_speculative_candidates_compact,
 )
 from sglang_omni.models.qwen3_tts.speculative_commit import commit_speculative_codes
+from sglang_omni.models.qwen3_tts.speculative_execution import (
+    ConditionalCompletionReceipt,
+    ConditionalPendingSpeculativeFrame,
+    ConditionalPredictorRuntime,
+    PredictorSpeculativeMixin,
+    conditional_receipt_packet_views,
+)
 from sglang_omni.models.qwen3_tts.speculative_prepare import (
     SpeculativeVerifierInputs,
     prepare_speculative_verification_inputs,
@@ -36,6 +49,108 @@ from tests.unit_test.qwen3_tts.test_predictor_cuda_graph import (
 )
 
 pytestmark = pytest.mark.accelerator
+
+
+def conditional_round_ledger(device: torch.device) -> torch.Tensor:
+    ledger = torch.full((14, 9), -1, device=device, dtype=torch.long)
+    depth = 1
+    for round_index in range(14):
+        verify_width = min(4, 15 - depth)
+        next_depth = depth + 1
+        ledger[round_index] = torch.tensor(
+            [
+                0,
+                int(next_depth < 15),
+                verify_width - 1,
+                1,
+                int(verify_width == 1),
+                int(verify_width > 1),
+                verify_width,
+                next_depth,
+                0,
+            ],
+            device=device,
+            dtype=torch.long,
+        )
+        depth = next_depth
+    return ledger
+
+
+def conditional_cuda_receipt(
+    device: torch.device,
+) -> tuple[ConditionalCompletionReceipt, torch.Tensor, torch.Tensor]:
+    device_packet = torch.zeros((128,), device=device, dtype=torch.long)
+    host_packet = torch.empty((128,), dtype=torch.long, pin_memory=True)
+    device_state, device_ledger = conditional_receipt_packet_views(device_packet)
+    host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+    return (
+        ConditionalCompletionReceipt(
+            device_packet=device_packet,
+            host_packet=host_packet,
+            device_state=device_state,
+            device_ledger=device_ledger,
+            host_state=host_state,
+            host_ledger=host_ledger,
+            completion_event=torch.cuda.Event(),
+        ),
+        device_state,
+        device_ledger,
+    )
+
+
+def conditional_resolver_talker(
+    receipt: ConditionalCompletionReceipt,
+    pending_frame: ConditionalPendingSpeculativeFrame,
+    controller: object,
+) -> SimpleNamespace:
+    counters = (
+        "round_count",
+        "full_round_graph_replay_count",
+        "opening_graph_replay_count",
+        "proposed_count",
+        "accepted_count",
+        "committed_count",
+        "bonus_count",
+        "rejection_count",
+        "packed_forward_count",
+        "fused_predictor_forward_count",
+        "draft_head_evaluation_count",
+        "target_head_evaluation_count",
+        "packed_query_slots",
+        "padded_query_slots",
+        "frame_count",
+        "invalid_probability_rows",
+        "cuda_errors",
+    )
+    talker = SimpleNamespace(
+        code_predictor_conditional_runtime=ConditionalPredictorRuntime(
+            controller=controller,
+            receipt=receipt,
+            pending_frame=pending_frame,
+        ),
+        code_predictor_p16_telemetry=None,
+        code_predictor_spec_conditional_graph_launch_count=0,
+        code_predictor_spec_effective_width_histogram={},
+        code_predictor_spec_probability_backend_execution_counts={"split_top_k": 0},
+        code_predictor_spec_acceptance_backend_execution_counts={"compact": 0},
+        code_predictor_spec_correction_forward_watch=False,
+        code_predictor_spec_audit_observer=None,
+        publish_conditional_audit_snapshots=lambda _ledger_rows: None,
+    )
+    for counter in counters:
+        setattr(talker, f"code_predictor_spec_{counter}", 0)
+    return talker
+
+
+def require_h200_conditional_graph(device: torch.device) -> None:
+    device_name = torch.cuda.get_device_properties(device).name
+    cuda_version = torch.version.cuda
+    if (
+        "H200" not in device_name
+        or cuda_version is None
+        or tuple(int(part) for part in cuda_version.split(".")[:2]) < (12, 8)
+    ):
+        pytest.skip("conditional graph bridge requires H200 and CUDA 12.8 or newer")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -88,14 +203,7 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -> None:
     device = torch.device("cuda")
-    device_name = torch.cuda.get_device_properties(device).name
-    cuda_version = torch.version.cuda
-    if (
-        "H200" not in device_name
-        or cuda_version is None
-        or tuple(int(part) for part in cuda_version.split(".")[:2]) < (12, 8)
-    ):
-        pytest.skip("conditional graph bridge requires H200 and CUDA 12.8 or newer")
+    require_h200_conditional_graph(device)
 
     state = torch.zeros((3,), device=device, dtype=torch.int32)
     child_graphs: list[torch.cuda.CUDAGraph] = []
@@ -126,6 +234,198 @@ def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -
     controller.close()
     assert controller.handle == 0
     assert controller.graphs == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_conditional_feedback_guard_agrees_with_host_receipt_validation() -> None:
+    """The actual CUDA guard and production host validator accept/reject together."""
+    device = torch.device("cuda")
+    require_h200_conditional_graph(device)
+    extension = load_conditional_graph_extension()
+
+    for invalid_kind in (None, "state", "ledger"):
+        receipt, device_state, device_ledger = conditional_cuda_receipt(device)
+        device_state.copy_(torch.tensor([15, 14, 0], device=device, dtype=torch.int32))
+        device_ledger.copy_(conditional_round_ledger(device))
+        if invalid_kind == "state":
+            device_state[2] = 7
+        elif invalid_kind == "ledger":
+            device_ledger[0, 1] = 55
+        else:
+            pass
+
+        source = torch.randn((1, 8), device=device, dtype=torch.float32)
+        destination = torch.empty_like(source)
+        extension.guard_feedback(device_state, device_ledger, source, destination)
+
+        pending_frame = ConditionalPendingSpeculativeFrame(
+            output_codes=torch.full((1, 16, 1), 3, device=device, dtype=torch.long),
+            summed_embeddings=torch.zeros((1, 1, 8), device=device),
+            receipt=receipt,
+            completion_recorded=True,
+        )
+
+        class GuardController:
+            def guard_feedback(
+                self,
+                ledger: torch.Tensor,
+                guard_source: torch.Tensor,
+                guard_destination: torch.Tensor,
+            ) -> None:
+                extension.guard_feedback(
+                    device_state, ledger, guard_source, guard_destination
+                )
+
+        talker = conditional_resolver_talker(receipt, pending_frame, GuardController())
+        receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+        receipt.completion_event.record(torch.cuda.current_stream(device))
+        receipt.completion_event.synchronize()
+
+        if invalid_kind is None:
+            torch.testing.assert_close(destination, source, rtol=0, atol=0)
+            codes, embeddings = (
+                PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+                    talker, pending_frame
+                )
+            )
+            assert torch.equal(codes, pending_frame.output_codes)
+            assert embeddings.shape == (1, 1, 8)
+            assert pending_frame.resolved is True
+        else:
+            assert torch.count_nonzero(destination).item() == 0
+            assert int(receipt.host_state[2]) != 0
+            with pytest.raises(RuntimeError, match="device execution failed"):
+                PredictorSpeculativeMixin.resolve_code_predictor_conditional_frame(
+                    talker, pending_frame
+                )
+            assert pending_frame.resolved is True
+            assert talker.code_predictor_conditional_runtime.pending_frame is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_deferred_conditional_snapshots_survive_workspace_reuse() -> None:
+    """Committed codec and guarded-feedback snapshots outlive later graph writes."""
+    device = torch.device("cuda")
+    require_h200_conditional_graph(device)
+    extension = load_conditional_graph_extension()
+    receipt, device_state, device_ledger = conditional_cuda_receipt(device)
+    output_codes = torch.empty((1, 16), device=device, dtype=torch.long)
+    output_embeds = torch.empty((1, 8), device=device, dtype=torch.float32)
+    valid_state = torch.tensor([15, 14, 0], device=device, dtype=torch.int32)
+    valid_ledger = conditional_round_ledger(device)
+
+    class FakeConditionalController:
+        launches = 0
+
+        def launch(self) -> None:
+            self.launches += 1
+            output_codes.fill_(self.launches)
+            output_embeds.fill_(self.launches * 10)
+            device_state.copy_(valid_state)
+            device_ledger.copy_(valid_ledger)
+
+        def guard_feedback(
+            self,
+            ledger: torch.Tensor,
+            source: torch.Tensor,
+            destination: torch.Tensor,
+        ) -> None:
+            extension.guard_feedback(device_state, ledger, source, destination)
+
+    controller = FakeConditionalController()
+    runtime = ConditionalPredictorRuntime(
+        opening_graph=SimpleNamespace(stage=lambda *_args: None),
+        controller=controller,
+        receipt=receipt,
+    )
+    talker = conditional_resolver_talker(
+        receipt,
+        ConditionalPendingSpeculativeFrame(
+            output_codes=output_codes[:1].unsqueeze(-1),
+            summed_embeddings=output_embeds[:1].unsqueeze(1),
+            receipt=receipt,
+        ),
+        controller,
+    )
+    talker.code_predictor_conditional_runtime = runtime
+    talker.code_predictor_p16_backend = "conditional"
+    talker.code_predictor_p16_frame_ineligibility_reason = lambda *_args: None
+    talker.code_predictor_spec_frame_ineligibility_reason = None
+    talker.code_predictor_spec_conditional_graph_launch_count = 0
+    talker.predictor_device = device
+    talker.output_codes = output_codes
+    talker.output_embeds = output_embeds
+    talker.code_predictor_p16_single_position = lambda positions: positions.to(
+        device=device, dtype=torch.long
+    ).reshape(-1)
+    talker.ensure_code_predictor_speculative_workspace = lambda: SimpleNamespace(
+        rng_pool=torch.empty((1,), device=device)
+    )
+
+    request_data = SimpleNamespace(
+        output_codes=[],
+        output_codes_ready_events=[],
+        latest_stream_code_chunk=None,
+        codes_ready_event=None,
+        stream_codec_output=False,
+        pending_feedback_queue=[],
+    )
+    runner = Qwen3TTSModelRunner.__new__(Qwen3TTSModelRunner)
+    runner.model = talker
+    runner.p23_deferred_completion_diagnostics = None
+    runner.p23_deferred_completion_counters = None
+    runner.provisional_talker_owner = None
+    runner.p23_forward_started_at_ns = None
+    runner.has_pending_code_step = True
+    runner.codes_event_module = None
+
+    for frame_index in (1, 2):
+        pending_frame = (
+            PredictorSpeculativeMixin.launch_code_predictor_conditional_frame(
+                talker,
+                torch.tensor([[7]], device=device, dtype=torch.long),
+                torch.zeros((1, 1, 8), device=device),
+                torch.tensor([frame_index], device=device, dtype=torch.long),
+                defer_completion=True,
+            )
+        )
+        assert pending_frame is not None
+        PredictorSpeculativeMixin.complete_code_predictor_conditional_frame(
+            talker, pending_frame, guard_feedback=True
+        )
+        runner.pending_conditional_frame_publication = (
+            PendingConditionalFramePublication(
+                owner_request_id="snapshot-test",
+                owner_data=request_data,
+                owner_generation_step=frame_index - 1,
+                speculative_frame=pending_frame,
+                eligibility_reason=None,
+                counters_before=None,
+            )
+        )
+        runner.resolve_pending_frame(
+            runner.pending_conditional_frame_publication,
+            publish=True,
+            queue_feedback=True,
+        )
+
+    receipt.completion_event.synchronize()
+    assert torch.equal(
+        request_data.output_codes[0],
+        torch.ones((16,), device=device, dtype=torch.long),
+    )
+    assert torch.equal(
+        request_data.output_codes[1],
+        torch.full((16,), 2, device=device, dtype=torch.long),
+    )
+    assert torch.equal(
+        request_data.pending_feedback_queue[0],
+        torch.full((8,), 10, device=device),
+    )
+    assert torch.equal(
+        request_data.pending_feedback_queue[1],
+        torch.full((8,), 20, device=device),
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

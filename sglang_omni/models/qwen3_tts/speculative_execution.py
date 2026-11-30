@@ -186,7 +186,7 @@ class ConditionalPendingSpeculativeFrame:
     summed_embeddings: torch.Tensor
     receipt: ConditionalCompletionReceipt
     deferred_completion_requested: bool = False
-    private_snapshots_ready: bool = False
+    feedback_ready_event: torch.cuda.Event | None = None
     completion_recorded: bool = False
     completion_check_started: bool = False
     completion_event_ready_at_resolve: bool | None = None
@@ -203,8 +203,6 @@ class ConditionalPredictorRuntime:
     controller: ConditionalGraphController | None = None
     receipt: ConditionalCompletionReceipt | None = None
     pending_frame: ConditionalPendingSpeculativeFrame | None = None
-    output_codes_snapshot: torch.Tensor | None = None
-    output_codes_snapshot_release_event: torch.cuda.Event | None = None
     feedback_snapshot: torch.Tensor | None = None
     failed: bool = False
     opening_audit: dict[str, torch.Tensor | int] | None = None
@@ -1513,6 +1511,14 @@ class PredictorSpeculativeMixin:
         try:
             controller.launch()
             self.code_predictor_spec_conditional_graph_launch_count += 1
+            if defer_completion:
+                # The graph output is persistent. Own this frame's codec result
+                # on the producer stream before another Talker forward can run.
+                pending_frame.output_codes = (
+                    self.output_codes[:batch_size].unsqueeze(-1).detach().clone()
+                )
+            else:
+                pass
             if not defer_completion:
                 receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
                 receipt.completion_event.record()
@@ -1535,6 +1541,7 @@ class PredictorSpeculativeMixin:
         pending_frame: ConditionalPendingSpeculativeFrame,
         *,
         guard_feedback: bool,
+        diagnostics: bool = False,
     ) -> None:
         runtime = self.code_predictor_conditional_runtime
         if pending_frame.resolved or runtime.pending_frame is not pending_frame:
@@ -1554,23 +1561,6 @@ class PredictorSpeculativeMixin:
                     controller = runtime.controller
                     feedback_snapshot = runtime.feedback_snapshot
                     current_stream = torch.cuda.current_stream(self.predictor_device)
-                    if runtime.output_codes_snapshot_release_event is not None:
-                        current_stream.wait_event(
-                            runtime.output_codes_snapshot_release_event
-                        )
-                        runtime.output_codes_snapshot_release_event = None
-                    else:
-                        pass
-                    pending_frame.snapshot_timing_start_event = torch.cuda.Event(
-                        enable_timing=True
-                    )
-                    pending_frame.snapshot_timing_start_event.record(current_stream)
-                    if runtime.output_codes_snapshot is None:
-                        runtime.output_codes_snapshot = torch.empty_like(
-                            self.output_codes[:1]
-                        )
-                    else:
-                        pass
                     if feedback_snapshot is None:
                         feedback_snapshot = torch.empty_like(self.output_embeds[:1])
                         runtime.feedback_snapshot = feedback_snapshot
@@ -1582,21 +1572,28 @@ class PredictorSpeculativeMixin:
                         )
                     else:
                         pass
-                    runtime.output_codes_snapshot.copy_(self.output_codes[:1])
-                    pending_frame.output_codes = (
-                        runtime.output_codes_snapshot.unsqueeze(-1)
-                    )
+                    if diagnostics:
+                        pending_frame.snapshot_timing_start_event = torch.cuda.Event(
+                            enable_timing=True
+                        )
+                        pending_frame.snapshot_timing_start_event.record(current_stream)
+                    else:
+                        pass
                     controller.guard_feedback(
                         receipt.device_ledger,
                         self.output_embeds[:1],
                         feedback_snapshot,
                     )
                     pending_frame.summed_embeddings = feedback_snapshot.unsqueeze(1)
-                    pending_frame.private_snapshots_ready = True
-                    pending_frame.snapshot_timing_end_event = torch.cuda.Event(
-                        enable_timing=True
-                    )
-                    pending_frame.snapshot_timing_end_event.record(current_stream)
+                    pending_frame.feedback_ready_event = torch.cuda.Event()
+                    pending_frame.feedback_ready_event.record(current_stream)
+                    if diagnostics:
+                        pending_frame.snapshot_timing_end_event = torch.cuda.Event(
+                            enable_timing=True
+                        )
+                        pending_frame.snapshot_timing_end_event.record(current_stream)
+                    else:
+                        pass
                 else:
                     pass
                 receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
@@ -1613,7 +1610,10 @@ class PredictorSpeculativeMixin:
 
     @torch.no_grad()
     def resolve_code_predictor_conditional_frame(
-        self, pending_frame: ConditionalPendingSpeculativeFrame
+        self,
+        pending_frame: ConditionalPendingSpeculativeFrame,
+        *,
+        diagnostics: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         runtime = self.code_predictor_conditional_runtime
         if pending_frame.resolved:
@@ -1640,12 +1640,12 @@ class PredictorSpeculativeMixin:
             else:
                 pass
             if not completion_event_ready:
-                if pending_frame.deferred_completion_requested:
+                if diagnostics:
                     wait_started_ns = time.perf_counter_ns()
                 else:
-                    wait_started_ns = 0
+                    pass
                 receipt.completion_event.synchronize()
-                if pending_frame.deferred_completion_requested:
+                if diagnostics:
                     pending_frame.completion_event_wait_ms = (
                         time.perf_counter_ns() - wait_started_ns
                     ) / 1_000_000
@@ -1653,7 +1653,7 @@ class PredictorSpeculativeMixin:
                     pass
             else:
                 pass
-            if (
+            if diagnostics and (
                 pending_frame.snapshot_timing_start_event is not None
                 and pending_frame.snapshot_timing_end_event is not None
             ):
