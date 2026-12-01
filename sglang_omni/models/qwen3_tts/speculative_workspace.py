@@ -13,6 +13,8 @@ from sglang_omni.models.qwen3_tts.speculative_acceptance import (
 )
 from sglang_omni.models.qwen3_tts.speculative_prepare import SpeculativeVerifierInputs
 
+MAX_SPECULATIVE_BATCH_SIZE = 64
+
 PredictorGraphSignature: TypeAlias = tuple[
     Literal["argmax", "sampled"], int, bool, bool, bool
 ]
@@ -61,6 +63,11 @@ class PredictorSpeculativeRoundWorkspace:
     proposal_head_offsets: torch.Tensor
     proposal_head_indices: torch.Tensor
     proposal_active_rows: torch.Tensor
+    proposal_query_head_indices: torch.Tensor
+    proposal_query_active_rows: torch.Tensor
+    proposal_query_temperatures: torch.Tensor
+    proposal_query_top_ks: torch.Tensor
+    proposal_query_top_ps: torch.Tensor
     proposal_counts: torch.Tensor
     valid_query_counts: torch.Tensor
     proposal_temperatures: torch.Tensor
@@ -70,12 +77,17 @@ class PredictorSpeculativeRoundWorkspace:
     target_top_ks: torch.Tensor
     target_top_ps: torch.Tensor
     proposal_logits: torch.Tensor
+    proposal_query_logits: torch.Tensor
     target_logits: torch.Tensor
     proposal_probabilities: torch.Tensor
+    proposal_query_probabilities: torch.Tensor
     proposal_token_ids: torch.Tensor
+    proposal_query_token_ids: torch.Tensor
     target_probabilities: torch.Tensor
     target_token_ids: torch.Tensor
     proposal_tokens: torch.Tensor
+    proposal_query_tokens: torch.Tensor
+    verified_hidden_states: torch.Tensor
     acceptance_outputs: SpeculativeAcceptanceBatch
     verifier_inputs: SpeculativeVerifierInputs
     split_candidate_keys: torch.Tensor | None
@@ -103,8 +115,8 @@ class PredictorSpeculativeWorkspace:
         metadata_host: torch.Tensor,
         verifier_input_buffers: dict[int, SpeculativeVerifierInputs],
     ) -> None:
-        if max_batch_size != 1:
-            raise ValueError("P16 speculative workspace supports batch size one")
+        if max_batch_size <= 0:
+            raise ValueError("workspace batch capacity must be positive")
         elif candidate_width <= 0 or split_top_k_chunks <= 0:
             raise ValueError("workspace candidate dimensions must be positive")
         if not 1 <= max_verify_width <= 4:
@@ -140,6 +152,7 @@ class PredictorSpeculativeWorkspace:
             max_batch_size, hidden_size, device=device, dtype=hidden_dtype
         )
         self.active_rows = torch.empty(max_batch_size, device=device, dtype=torch.bool)
+        self.live_rows = torch.empty(max_batch_size, device=device, dtype=torch.bool)
         self.rounds: dict[int, PredictorSpeculativeRoundWorkspace] = {}
         for verify_width in range(1, max_verify_width + 1):
             proposal_width = verify_width - 1
@@ -159,6 +172,21 @@ class PredictorSpeculativeWorkspace:
                 )
             proposal_active_rows = torch.empty(
                 proposal_row_count, device=device, dtype=torch.bool
+            )
+            proposal_query_head_indices = torch.empty(
+                (proposal_width, max_batch_size), device=device, dtype=torch.long
+            )
+            proposal_query_active_rows = torch.empty(
+                (proposal_width, max_batch_size), device=device, dtype=torch.bool
+            )
+            proposal_query_temperatures = torch.empty(
+                (proposal_width, max_batch_size), device=device, dtype=torch.float32
+            )
+            proposal_query_top_ks = torch.empty(
+                (proposal_width, max_batch_size), device=device, dtype=torch.long
+            )
+            proposal_query_top_ps = torch.empty(
+                (proposal_width, max_batch_size), device=device, dtype=torch.float32
             )
             proposal_head_indices = torch.empty(
                 proposal_row_count, device=device, dtype=torch.long
@@ -187,6 +215,12 @@ class PredictorSpeculativeWorkspace:
                 device=device,
                 dtype=hidden_dtype,
             )
+            proposal_query_logits = torch.empty(
+                max_batch_size,
+                vocab_size,
+                device=device,
+                dtype=hidden_dtype,
+            )
             target_logits = torch.empty(
                 target_row_count,
                 vocab_size,
@@ -199,8 +233,20 @@ class PredictorSpeculativeWorkspace:
                 device=device,
                 dtype=torch.float32,
             )
+            proposal_query_probabilities = torch.empty(
+                max_batch_size,
+                candidate_width,
+                device=device,
+                dtype=torch.float32,
+            )
             proposal_token_ids = torch.empty(
                 proposal_row_count,
+                candidate_width,
+                device=device,
+                dtype=torch.int32,
+            )
+            proposal_query_token_ids = torch.empty(
+                max_batch_size,
                 candidate_width,
                 device=device,
                 dtype=torch.int32,
@@ -222,6 +268,16 @@ class PredictorSpeculativeWorkspace:
                 proposal_width,
                 device=device,
                 dtype=torch.long,
+            )
+            proposal_query_tokens = torch.empty(
+                max_batch_size, 1, device=device, dtype=torch.long
+            )
+            verified_hidden_states = torch.empty(
+                max_batch_size,
+                verify_width,
+                hidden_size,
+                device=device,
+                dtype=hidden_dtype,
             )
             committed_tokens = torch.empty(
                 max_batch_size, verify_width, device=device, dtype=torch.long
@@ -246,6 +302,11 @@ class PredictorSpeculativeWorkspace:
                 proposal_head_offsets=proposal_head_offsets,
                 proposal_head_indices=proposal_head_indices,
                 proposal_active_rows=proposal_active_rows,
+                proposal_query_head_indices=proposal_query_head_indices,
+                proposal_query_active_rows=proposal_query_active_rows,
+                proposal_query_temperatures=proposal_query_temperatures,
+                proposal_query_top_ks=proposal_query_top_ks,
+                proposal_query_top_ps=proposal_query_top_ps,
                 proposal_counts=proposal_counts,
                 valid_query_counts=valid_query_counts,
                 proposal_temperatures=proposal_temperatures,
@@ -255,12 +316,17 @@ class PredictorSpeculativeWorkspace:
                 target_top_ks=target_top_ks,
                 target_top_ps=target_top_ps,
                 proposal_logits=proposal_logits,
+                proposal_query_logits=proposal_query_logits,
                 target_logits=target_logits,
                 proposal_probabilities=proposal_probabilities,
+                proposal_query_probabilities=proposal_query_probabilities,
                 proposal_token_ids=proposal_token_ids,
+                proposal_query_token_ids=proposal_query_token_ids,
                 target_probabilities=target_probabilities,
                 target_token_ids=target_token_ids,
                 proposal_tokens=proposal_tokens,
+                proposal_query_tokens=proposal_query_tokens,
+                verified_hidden_states=verified_hidden_states,
                 acceptance_outputs=SpeculativeAcceptanceBatch(
                     committed_tokens=committed_tokens,
                     accepted_draft_counts=accepted_draft_counts,
@@ -284,6 +350,7 @@ class PredictorSpeculativeWorkspace:
             self.semantic_positions,
             self.preceding_hidden,
             self.active_rows,
+            self.live_rows,
             self.metadata_device,
         ]
         if self.uniforms is not None:
@@ -297,6 +364,11 @@ class PredictorSpeculativeWorkspace:
                     round_workspace.proposal_head_offsets,
                     round_workspace.proposal_head_indices,
                     round_workspace.proposal_active_rows,
+                    round_workspace.proposal_query_head_indices,
+                    round_workspace.proposal_query_active_rows,
+                    round_workspace.proposal_query_temperatures,
+                    round_workspace.proposal_query_top_ks,
+                    round_workspace.proposal_query_top_ps,
                     round_workspace.proposal_counts,
                     round_workspace.valid_query_counts,
                     round_workspace.proposal_temperatures,
@@ -306,12 +378,17 @@ class PredictorSpeculativeWorkspace:
                     round_workspace.target_top_ks,
                     round_workspace.target_top_ps,
                     round_workspace.proposal_logits,
+                    round_workspace.proposal_query_logits,
                     round_workspace.target_logits,
                     round_workspace.proposal_probabilities,
+                    round_workspace.proposal_query_probabilities,
                     round_workspace.proposal_token_ids,
+                    round_workspace.proposal_query_token_ids,
                     round_workspace.target_probabilities,
                     round_workspace.target_token_ids,
                     round_workspace.proposal_tokens,
+                    round_workspace.proposal_query_tokens,
+                    round_workspace.verified_hidden_states,
                     round_workspace.acceptance_outputs.committed_tokens,
                     round_workspace.acceptance_outputs.accepted_draft_counts,
                     round_workspace.acceptance_outputs.committed_token_counts,

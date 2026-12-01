@@ -35,6 +35,11 @@ if triton is not None:
         proposal_head_offsets,
         proposal_head_indices,
         proposal_active_rows,
+        proposal_query_head_indices,
+        proposal_query_active_rows,
+        proposal_query_temperatures,
+        proposal_query_top_ks,
+        proposal_query_top_ps,
         proposal_counts,
         valid_query_counts,
         proposal_temperatures,
@@ -46,6 +51,8 @@ if triton is not None:
         DRAFT_WIDTH: tl.constexpr,
         VERIFY_WIDTH: tl.constexpr,
         NUM_CODE_GROUPS: tl.constexpr,
+        BATCH_CAPACITY: tl.constexpr,
+        WRITE_QUERY_LAYOUT: tl.constexpr,
         DRAFT_BLOCK: tl.constexpr,
         VERIFY_BLOCK: tl.constexpr,
     ):
@@ -98,6 +105,35 @@ if triton is not None:
                 top_p,
                 mask=proposal_mask,
             )
+            if WRITE_QUERY_LAYOUT:
+                query_flat_row = proposal_offsets * BATCH_CAPACITY + row
+                tl.store(
+                    proposal_query_head_indices + query_flat_row,
+                    committed_depth + proposal_offset,
+                    mask=proposal_mask,
+                )
+                tl.store(
+                    proposal_query_active_rows + query_flat_row,
+                    proposal_row_is_active,
+                    mask=proposal_mask,
+                )
+                tl.store(
+                    proposal_query_temperatures + query_flat_row,
+                    temperature,
+                    mask=proposal_mask,
+                )
+                tl.store(
+                    proposal_query_top_ks + query_flat_row,
+                    top_k,
+                    mask=proposal_mask,
+                )
+                tl.store(
+                    proposal_query_top_ps + query_flat_row,
+                    top_p,
+                    mask=proposal_mask,
+                )
+            else:
+                pass
         else:
             pass
         query_offsets = tl.arange(0, VERIFY_BLOCK)
@@ -209,6 +245,12 @@ def prepare_speculative_round_metadata(
     target_top_ps: torch.Tensor,
     verify_width: int,
     num_code_groups: int,
+    *,
+    proposal_query_head_indices: torch.Tensor | None = None,
+    proposal_query_active_rows: torch.Tensor | None = None,
+    proposal_query_temperatures: torch.Tensor | None = None,
+    proposal_query_top_ks: torch.Tensor | None = None,
+    proposal_query_top_ps: torch.Tensor | None = None,
 ) -> bool:
     """Prepare dynamic selectors and per-query sampling parameters on device."""
     batch_size = int(committed_depths.shape[0])
@@ -248,6 +290,44 @@ def prepare_speculative_round_metadata(
         raise ValueError("target sampling outputs do not match the verification width")
     else:
         pass
+    query_layout_outputs = (
+        proposal_query_head_indices,
+        proposal_query_active_rows,
+        proposal_query_temperatures,
+        proposal_query_top_ks,
+        proposal_query_top_ps,
+    )
+    write_query_layout = all(tensor is not None for tensor in query_layout_outputs)
+    if (
+        any(tensor is not None for tensor in query_layout_outputs)
+        and not write_query_layout
+    ):
+        raise ValueError(
+            "query-major proposal metadata outputs must be supplied together"
+        )
+    else:
+        pass
+    if write_query_layout:
+        query_output_tensors = tuple(
+            tensor for tensor in query_layout_outputs if tensor is not None
+        )
+        if any(
+            tensor.ndim != 2
+            or tensor.shape[0] != draft_width
+            or tensor.shape[1] < batch_size
+            for tensor in query_output_tensors
+        ):
+            raise ValueError("query-major proposal metadata capacity is invalid")
+        elif any(
+            tensor.device != committed_depths.device for tensor in query_output_tensors
+        ):
+            raise ValueError("query-major proposal metadata must share one device")
+        else:
+            pass
+        query_capacity = int(query_output_tensors[0].shape[1])
+    else:
+        query_capacity = batch_size
+        query_output_tensors = ()
     tensors = (
         committed_depths,
         active_rows,
@@ -265,6 +345,7 @@ def prepare_speculative_round_metadata(
         target_temperatures,
         target_top_ks,
         target_top_ps,
+        *query_output_tensors,
     )
     if any(tensor.device != committed_depths.device for tensor in tensors):
         raise ValueError("speculative round metadata must share one device")
@@ -295,6 +376,23 @@ def prepare_speculative_round_metadata(
         proposal_head_offsets,
         proposal_head_indices,
         proposal_active_rows,
+        (
+            proposal_query_head_indices
+            if proposal_query_head_indices is not None
+            else proposal_head_indices
+        ),
+        (
+            proposal_query_active_rows
+            if proposal_query_active_rows is not None
+            else proposal_active_rows
+        ),
+        (
+            proposal_query_temperatures
+            if proposal_query_temperatures is not None
+            else proposal_temperatures
+        ),
+        proposal_query_top_ks if proposal_query_top_ks is not None else proposal_top_ks,
+        proposal_query_top_ps if proposal_query_top_ps is not None else proposal_top_ps,
         proposal_counts,
         valid_query_counts,
         proposal_temperatures,
@@ -306,6 +404,8 @@ def prepare_speculative_round_metadata(
         DRAFT_WIDTH=draft_width,
         VERIFY_WIDTH=verify_width,
         NUM_CODE_GROUPS=num_code_groups,
+        BATCH_CAPACITY=query_capacity,
+        WRITE_QUERY_LAYOUT=write_query_layout,
         DRAFT_BLOCK=triton.next_power_of_2(max(draft_width, 1)),
         VERIFY_BLOCK=triton.next_power_of_2(verify_width),
         num_warps=4,

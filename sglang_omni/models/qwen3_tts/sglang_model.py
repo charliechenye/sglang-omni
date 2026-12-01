@@ -93,6 +93,7 @@ from sglang_omni.sampling.sampler_compile import (
 from sglang_omni.scheduling.types import SchedulerRequest
 from sglang_omni.utils.predictor_layers import (
     ATTENTION_ROWS,
+    MAX_FUSED_ROWS,
     decode_attention,
     resolve_fused_predictor_layers,
 )
@@ -1422,11 +1423,16 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
                 torch.tensor(values, dtype=buffer.dtype, pin_memory=pin_memory),
                 non_blocking=True,
             )
-        if self.sub_speculative_seed_tensor is not None and batch_size == 1:
+        if (
+            self.sub_speculative_seed_tensor is not None
+            and batch_size <= self.sub_speculative_seed_tensor.shape[0]
+        ):
             self.sub_speculative_seed_tensor[:batch_size].copy_(
                 torch.tensor(sub_seeds, dtype=torch.long, pin_memory=pin_memory),
                 non_blocking=True,
             )
+        else:
+            pass
         self.decode_prep_rids = rids
         self.prepare_code_predictor_speculative_workspace()
 
@@ -2491,6 +2497,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         token_embeds: torch.Tensor,
         positions: torch.Tensor,
         batch_size: int,
+        output: torch.Tensor,
     ) -> torch.Tensor:
         """Run packed Predictor queries only through the production fused stack."""
         if token_embeds.ndim != 3 or token_embeds.shape[0] != batch_size:
@@ -2507,13 +2514,23 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         ):
             raise ValueError("packed Predictor tensors must use the Predictor device")
         fused = self.predictor_fused_layers
-        packed_rows = batch_size * token_embeds.shape[1]
-        if fused is None or not fused.covers(packed_rows):
+        tokens_per_row = int(token_embeds.shape[1])
+        if fused is None or fused.max_rows < tokens_per_row:
             raise RuntimeError("packed Predictor fused scratch capacity is unavailable")
+        else:
+            pass
         if token_embeds.shape[2] != fused.shape.hidden_size:
             raise ValueError(
                 "packed Predictor hidden size does not match fused layer weights"
             )
+        if output.shape != token_embeds.shape:
+            raise ValueError("packed Predictor output does not match its inputs")
+        elif output.device != token_embeds.device or output.dtype != token_embeds.dtype:
+            raise ValueError(
+                "packed Predictor output must share input device and dtype"
+            )
+        else:
+            pass
         attention = self.code_predictor.model.layers[0].self_attn
         if (
             token_embeds.shape[1]
@@ -2521,15 +2538,27 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             > ATTENTION_ROWS
         ):
             raise RuntimeError("packed Predictor exceeds fused attention tile capacity")
-        return fused.forward_packed(
-            layers=self.code_predictor.model.layers,
-            final_norm=self.code_predictor.model.norm,
-            token_embeds=token_embeds,
-            batch_size=batch_size,
-            positions=positions,
-            k_cache=self.predictor_k_cache,
-            v_cache=self.predictor_v_cache,
+        request_tile_size = max(
+            1, min(fused.max_rows, MAX_FUSED_ROWS) // tokens_per_row
         )
+        for row_start in range(0, batch_size, request_tile_size):
+            row_end = min(batch_size, row_start + request_tile_size)
+            tile_batch_size = row_end - row_start
+            tile_start = row_start * tokens_per_row
+            tile_end = row_end * tokens_per_row
+            tile_hidden_states = fused.forward_packed(
+                layers=self.code_predictor.model.layers,
+                final_norm=self.code_predictor.model.norm,
+                token_embeds=token_embeds[row_start:row_end],
+                batch_size=tile_batch_size,
+                positions=positions[tile_start:tile_end],
+                k_cache=self.predictor_k_cache[:, row_start:row_end],
+                v_cache=self.predictor_v_cache[:, row_start:row_end],
+            )
+            output[row_start:row_end].copy_(tile_hidden_states)
+        else:
+            pass
+        return output
 
     @staticmethod
     def predictor_o_proj_add_residual(

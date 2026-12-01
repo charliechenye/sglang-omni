@@ -153,7 +153,9 @@ if triton is not None:
             next_depth = starting_depth + committed_count
             next_kv_length = starting_kv_length + committed_count
             next_active = tl.where(
-                is_invalid, is_active, next_depth < NUM_CODE_GROUPS - 1
+                is_invalid,
+                is_active,
+                is_active & (next_depth < NUM_CODE_GROUPS - 1),
             )
             final_token = tl.load(
                 committed_tokens

@@ -53,6 +53,9 @@ from sglang_omni.models.qwen3_tts.speculative_execution import (
     PredictorSpeculativeAuditObserver,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16WorkerTelemetry
+from sglang_omni.models.qwen3_tts.speculative_workspace import (
+    MAX_SPECULATIVE_BATCH_SIZE,
+)
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.scheduling.engine_factory import (
@@ -510,6 +513,11 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 draft_checkpoint,
                 projected_tables,
                 model.predictor_device,
+                (
+                    1
+                    if p16_backend == "host"
+                    else min(model.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE)
+                ),
             )
             model.configure_code_predictor_p16(True, backend=p16_backend)
             model.code_predictor_p16_enabled = (

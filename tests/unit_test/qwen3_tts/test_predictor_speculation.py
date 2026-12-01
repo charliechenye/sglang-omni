@@ -15,11 +15,16 @@ from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalPendingSpeculativeFrame,
     ConditionalPredictorRuntime,
     PredictorSpeculativeMixin,
+    PredictorSpeculativeOpeningGraph,
     conditional_receipt_packet_views,
 )
+from sglang_omni.models.qwen3_tts.speculative_prepare import SpeculativeVerifierInputs
 from sglang_omni.models.qwen3_tts.speculative_runtime import (
     is_fatal_cuda_capture_error,
     speculative_sampling_fallback_reason,
+)
+from sglang_omni.models.qwen3_tts.speculative_workspace import (
+    PredictorSpeculativeWorkspace,
 )
 from sglang_omni.utils.predictor_layers import (
     fused_predictor_scratch_rows,
@@ -118,7 +123,7 @@ def make_conditional_talker(
         code_predictor_spec_frame_count=0,
         code_predictor_p16_frame_ineligibility_reason=frame_ineligibility_reason,
         predictor_device=torch.device("cpu"),
-        code_predictor_p16_single_position=lambda positions: positions.to(
+        code_predictor_p16_semantic_positions=lambda positions: positions.to(
             dtype=torch.long
         ).reshape(1),
         ensure_code_predictor_speculative_workspace=lambda: workspace,
@@ -540,6 +545,7 @@ def test_opening_pair_writes_two_dimensional_code_output_storage(
         pending_tokens=pending_tokens,
         preceding_hidden=torch.zeros((batch_size, 8), dtype=torch.float32),
         active_rows=torch.zeros((batch_size,), dtype=torch.bool),
+        live_rows=torch.ones((batch_size,), dtype=torch.bool),
     )
     PredictorSpeculativeMixin.execute_speculative_opening_pair(
         FakeTalker(),
@@ -601,18 +607,82 @@ def test_workspace_reservation_does_not_require_live_sampling_metadata() -> None
     "positions",
     [torch.tensor([17], dtype=torch.int32), torch.tensor([[17]], dtype=torch.int32)],
 )
-def test_single_semantic_position_keeps_the_supported_value(
+def test_semantic_positions_keep_the_supported_values(
     positions: torch.Tensor,
 ) -> None:
     talker = SimpleNamespace(predictor_device=torch.device("cpu"))
 
-    normalized = PredictorSpeculativeMixin.code_predictor_p16_single_position(
+    talker.sub_batch_size = 1
+    normalized = PredictorSpeculativeMixin.code_predictor_p16_semantic_positions(
         talker, positions
     )
 
     assert normalized.shape == (1,)
     assert normalized.dtype is torch.long
     assert normalized.tolist() == [17]
+
+
+def test_speculative_workspace_reserves_row_major_batch_capacity() -> None:
+    batch_capacity = 3
+    hidden_size = 4
+    verifier_buffers = {
+        verify_width: SpeculativeVerifierInputs(
+            token_embeddings=torch.empty(batch_capacity, verify_width, hidden_size),
+            positions=torch.empty(batch_capacity * verify_width, dtype=torch.long),
+            target_head_indices=torch.empty(
+                batch_capacity, verify_width, dtype=torch.long
+            ),
+            valid_queries=torch.empty(batch_capacity, verify_width, dtype=torch.bool),
+        )
+        for verify_width in range(1, 5)
+    }
+    workspace = PredictorSpeculativeWorkspace(
+        max_batch_size=batch_capacity,
+        max_verify_width=4,
+        vocab_size=8,
+        hidden_size=hidden_size,
+        hidden_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        max_top_k=4,
+        candidate_width=4,
+        split_top_k_chunks=1,
+        seed_rows=torch.zeros(batch_capacity, dtype=torch.long),
+        uniforms=None,
+        rng_pool=None,
+        metadata_device=torch.empty(batch_capacity, 9, dtype=torch.long),
+        metadata_host=torch.empty(batch_capacity, 9, dtype=torch.long),
+        verifier_input_buffers=verifier_buffers,
+    )
+
+    round_workspace = workspace.rounds[4]
+    assert workspace.max_batch_size == batch_capacity
+    assert round_workspace.proposal_head_offsets.tolist() == [0, 1, 2] * batch_capacity
+    assert round_workspace.proposal_hidden_rows.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+    assert round_workspace.target_logits.shape == (batch_capacity * 4, 8)
+    assert round_workspace.verified_hidden_states.shape == (
+        batch_capacity,
+        4,
+        hidden_size,
+    )
+
+
+def test_opening_graph_pads_non_power_of_two_batch_without_reordering() -> None:
+    graph = PredictorSpeculativeOpeningGraph(
+        4,
+        device=torch.device("cpu"),
+        hidden_size=3,
+        hidden_dtype=torch.float32,
+    )
+    layer0_codes = torch.tensor([[3], [7], [11]], dtype=torch.long)
+    talker_hidden = torch.arange(9, dtype=torch.float32).reshape(3, 1, 3)
+    semantic_positions = torch.tensor([13, 17, 19], dtype=torch.long)
+
+    graph.stage(layer0_codes, talker_hidden, semantic_positions)
+
+    assert graph.layer0_codes[:, 0].tolist() == [3, 7, 11, 0]
+    assert graph.talker_hidden[:3].equal(talker_hidden)
+    assert torch.count_nonzero(graph.talker_hidden[3]) == 0
+    assert graph.semantic_positions.tolist() == [13, 17, 19, 0]
 
 
 def test_predictor_graph_capture_state_stages_and_restores_warmup_sampling() -> None:
@@ -1135,6 +1205,8 @@ def p16_eligibility_talker(
     talker.code_predictor_spec_requested_width = 4 if enabled else 0
     talker.code_predictor_spec_effective_width = 0
     talker.code_predictor_p16_telemetry = telemetry
+    talker.code_predictor_p16_backend = "conditional"
+    talker.predictor_max_batch_size = 64
     talker.code_predictor_p16_enabled = False
     talker.code_predictor_p16_static_fallback_reason = None
     talker.code_predictor_p16_runtime_fallback_reason = lambda: None
@@ -1146,6 +1218,46 @@ def p16_eligibility_talker(
         False,
     )
     return talker
+
+
+def test_prepare_decode_buffers_stages_batched_speculative_seeds_by_request() -> None:
+    from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
+    from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
+
+    talker = p16_eligibility_talker(telemetry=object())
+    for name, dtype in (
+        ("sub_temperature_tensor", torch.float32),
+        ("sub_top_p_tensor", torch.float32),
+        ("sub_top_k_tensor", torch.long),
+        ("semantic_sampling_seed_tensor", torch.long),
+        ("sub_sampling_seed_tensor", torch.long),
+        ("sub_do_sample_tensor", torch.bool),
+    ):
+        setattr(talker, name, torch.empty(2, dtype=dtype))
+    talker.sub_speculative_seed_tensor = torch.empty(2, dtype=torch.long)
+
+    def request(request_id: str, seed: int) -> object:
+        return SimpleNamespace(
+            request_id=request_id,
+            data=Qwen3TTSSGLangRequestData(
+                semantic_sampling_seed=seed + 100,
+                subtalker_dosample=True,
+                subtalker_temperature=0.9,
+                subtalker_top_p=1.0,
+                subtalker_top_k=50,
+                subtalker_sampling_seed=seed,
+            ),
+        )
+
+    first = request("request-a", 17)
+    second = request("request-b", 29)
+    Qwen3TTSTalker.prepare_decode_buffers(talker, [first, second])
+    assert talker.sub_speculative_seed_tensor.tolist() == [17, 29]
+    assert talker.sub_request_ids == ("request-a", "request-b")
+
+    Qwen3TTSTalker.prepare_decode_buffers(talker, [second, first])
+    assert talker.sub_speculative_seed_tensor.tolist() == [29, 17]
+    assert talker.sub_request_ids == ("request-b", "request-a")
 
 
 def test_p16_off_telemetry_stages_metadata_for_feature_independent_eligibility() -> (
@@ -1266,16 +1378,24 @@ def test_enabled_eligible_p16_frame_fails_if_resources_are_missing() -> None:
 
 
 @pytest.mark.parametrize(
-    ("batch_size", "top_k", "expected_reason"),
-    [(2, 50, "unsupported_batch"), (1, 49, "unsupported_sampling")],
+    ("batch_size", "top_k", "backend", "expected_reason"),
+    [
+        (2, 50, "host", "unsupported_batch"),
+        (2, 50, "conditional", None),
+        (1, 49, "conditional", "unsupported_sampling"),
+    ],
 )
 def test_p16_eligibility_reports_staged_unsupported_request(
-    batch_size: int, top_k: int, expected_reason: str
+    batch_size: int,
+    top_k: int,
+    backend: str,
+    expected_reason: str | None,
 ) -> None:
     from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
     from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSTalker
 
     talker = p16_eligibility_talker(telemetry=object())
+    talker.code_predictor_p16_backend = backend
     talker.sub_temperature_tensor = torch.empty(batch_size, dtype=torch.float32)
     talker.sub_top_p_tensor = torch.empty(batch_size, dtype=torch.float32)
     talker.sub_top_k_tensor = torch.empty(batch_size, dtype=torch.long)

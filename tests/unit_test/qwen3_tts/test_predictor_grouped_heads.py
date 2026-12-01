@@ -22,12 +22,26 @@ from sglang_omni.utils.predictor_grouped_heads import (
     not grouped_lm_head_warp_accumulate_available(),
     reason="Triton warp-accumulate kernel is required",
 )
-@pytest.mark.parametrize("verify_width", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    ("batch_size", "verify_width"),
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (2, 4),
+        (4, 4),
+        (8, 4),
+        (16, 4),
+        (32, 4),
+        (64, 4),
+    ],
+)
 def test_warp_accumulate_lm_head_cuda_matches_native_linear(
+    batch_size: int,
     verify_width: int,
 ) -> None:
     torch.manual_seed(17)
-    batch_size = 1
     head_count = 16
     vocab_size = 2048
     hidden_size = 1024
@@ -51,9 +65,10 @@ def test_warp_accumulate_lm_head_cuda_matches_native_linear(
     actual = grouped_lm_head_warp_accumulate(
         hidden, weights, hidden_indices, head_indices, active_rows
     )
-    expected = torch.stack(
-        [F.linear(hidden[row], weights[head_indices[row]]) for row in range(row_count)]
-    )
+    expected = torch.empty_like(actual)
+    for head_index in range(head_count):
+        head_rows = head_indices == head_index
+        expected[head_rows] = F.linear(hidden[head_rows], weights[head_index])
     if row_count > 1:
         expected[-1].zero_()
     else:
@@ -100,3 +115,51 @@ def test_warp_accumulate_lm_head_cuda_matches_native_linear(
     torch.testing.assert_close(
         grouped_probabilities, native_probabilities, atol=3e-5, rtol=3e-4
     )
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not grouped_lm_head_warp_accumulate_available(),
+    reason="Triton warp-accumulate kernel is required",
+)
+def test_warp_accumulate_lm_head_accepts_strided_per_request_selectors() -> None:
+    torch.manual_seed(29)
+    batch_size = 8
+    verify_width = 4
+    head_count = 16
+    vocab_size = 2048
+    hidden_size = 1024
+    hidden = torch.randn(batch_size, hidden_size, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(
+        head_count,
+        vocab_size,
+        hidden_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    head_selector_matrix = (
+        torch.arange(batch_size * verify_width, device="cuda")
+        .reshape(batch_size, verify_width)
+        .remainder(head_count)
+    )
+    active_selector_matrix = torch.ones(
+        batch_size, verify_width, device="cuda", dtype=torch.bool
+    )
+    active_selector_matrix[-1, 2] = False
+    active_rows = active_selector_matrix[:, 2]
+    head_indices = head_selector_matrix[:, 2]
+
+    actual = grouped_lm_head_warp_accumulate(
+        hidden,
+        weights,
+        None,
+        head_indices,
+        active_rows,
+    )
+    expected = torch.stack(
+        [F.linear(hidden[row], weights[head_indices[row]]) for row in range(batch_size)]
+    )
+    expected[-1].zero_()
+
+    torch.testing.assert_close(actual, expected, atol=0.08, rtol=0.02)

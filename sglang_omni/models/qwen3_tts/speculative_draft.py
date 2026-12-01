@@ -49,6 +49,8 @@ class P16DraftRuntime:
     activation: torch.Tensor
     output: torch.Tensor
     output_alternate: torch.Tensor
+    depth_rows: torch.Tensor
+    active_rows: torch.Tensor
 
     @classmethod
     @torch.no_grad()
@@ -57,8 +59,11 @@ class P16DraftRuntime:
         checkpoint: P16DraftCheckpoint,
         projected_codec_tables: torch.Tensor,
         device: torch.device,
+        max_batch_size: int,
     ) -> P16DraftRuntime:
-        if projected_codec_tables.shape != (14, 2048, 1024):
+        if max_batch_size <= 0 or max_batch_size > 64:
+            raise ValueError("P16 draft batch capacity must be in [1, 64]")
+        elif projected_codec_tables.shape != (14, 2048, 1024):
             raise ValueError(
                 "P16 requires fourteen projected 2048 by 1024 codec tables"
             )
@@ -127,11 +132,17 @@ class P16DraftRuntime:
             output_weight=output_weight,
             output_bias=output_bias,
             embedding_depth_lut=embedding_depth_lut,
-            activation=torch.empty((1, 1024), device=device, dtype=torch.bfloat16),
-            output=torch.empty((1, 1024), device=device, dtype=torch.bfloat16),
-            output_alternate=torch.empty(
-                (1, 1024), device=device, dtype=torch.bfloat16
+            activation=torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
             ),
+            output=torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            ),
+            output_alternate=torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            ),
+            depth_rows=torch.empty(max_batch_size, device=device, dtype=torch.long),
+            active_rows=torch.empty(max_batch_size, device=device, dtype=torch.bool),
         )
 
     @torch.no_grad()
@@ -139,15 +150,19 @@ class P16DraftRuntime:
         self,
         hidden_state: torch.Tensor,
         token_id: torch.Tensor,
-        depth: int,
+        depth: int | torch.Tensor,
         *,
+        active_rows: torch.Tensor | None = None,
         activation_output: torch.Tensor | None = None,
         hidden_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if depth < 1 or depth > 14:
-            raise ValueError("P16 draft depth must be in [1, 14]")
-        elif hidden_state.shape != (1, 1024) or token_id.shape != (1,):
-            raise ValueError("P16 draft inputs must be one hidden row and one token")
+        if hidden_state.ndim != 2 or hidden_state.shape[1] != 1024:
+            raise ValueError("P16 draft hidden states must have shape [batch, 1024]")
+        else:
+            pass
+        batch_size = int(hidden_state.shape[0])
+        if token_id.shape != (batch_size,):
+            raise ValueError("P16 pending tokens must contain one token per row")
         elif (
             hidden_state.dtype is not torch.bfloat16 or token_id.dtype is not torch.long
         ):
@@ -159,13 +174,54 @@ class P16DraftRuntime:
             or token_id.device != hidden_state.device
         ):
             raise ValueError("P16 draft inputs must share the draft device")
+        elif batch_size > self.activation.shape[0]:
+            raise ValueError("P16 draft inputs exceed the reserved batch capacity")
         elif triton is None or tl is None:
             raise RuntimeError("P16 draft execution requires Triton")
         else:
             pass
+        if isinstance(depth, int):
+            if depth < 1 or depth > 14:
+                raise ValueError("P16 draft depth must be in [1, 14]")
+            else:
+                pass
+            self.depth_rows[:batch_size].fill_(depth)
+            depth_values = self.depth_rows[:batch_size]
+        elif (
+            depth.shape == (batch_size,)
+            and depth.dtype is torch.long
+            and depth.device == hidden_state.device
+        ):
+            self.depth_rows[:batch_size].copy_(depth)
+            depth_values = self.depth_rows[:batch_size]
+        else:
+            raise ValueError("P16 draft depths must contain one int64 value per row")
+        if active_rows is None:
+            self.active_rows[:batch_size].fill_(True)
+            active_row_values = self.active_rows[:batch_size]
+        elif (
+            active_rows.shape == (batch_size,)
+            and active_rows.dtype is torch.bool
+            and active_rows.device == hidden_state.device
+        ):
+            self.active_rows[:batch_size].copy_(active_rows)
+            active_row_values = self.active_rows[:batch_size]
+        else:
+            raise ValueError("P16 draft active mask must contain one boolean per row")
+        if any(
+            tensor.device != hidden_state.device or not tensor.is_contiguous()
+            for tensor in (depth_values, active_row_values)
+        ):
+            raise ValueError(
+                "P16 draft selectors must be contiguous on the input device"
+            )
+        else:
+            pass
         activation = self.activation if activation_output is None else activation_output
         output = self.output if hidden_output is None else hidden_output
-        if activation.shape != (1, 1024) or output.shape != (1, 1024):
+        if activation.shape[0] < batch_size or activation.shape[1:] != (1024,):
+            raise ValueError("P16 draft activation buffer has an invalid shape")
+        elif output.shape[0] < batch_size or output.shape[1:] != (1024,):
             raise ValueError("P16 draft output buffers have an invalid shape")
         elif (
             activation.dtype is not torch.bfloat16 or output.dtype is not torch.bfloat16
@@ -178,28 +234,30 @@ class P16DraftRuntime:
             raise ValueError("P16 draft output buffers must share the input device")
         else:
             pass
-        input_projection[(1024,)](
+        input_projection[(1024, batch_size)](
             hidden_state,
             token_id,
             self.embedding_depth_lut,
             self.hidden_weight,
             activation,
-            DEPTH=depth,
+            depth_values,
+            active_row_values,
             WIDTH=1024,
             BLOCK_ROWS=1,
             num_warps=4,
         )
-        output_projection[(256,)](
+        output_projection[(256, batch_size)](
             hidden_state,
             activation,
             self.output_weight,
             self.output_bias,
             output,
+            active_row_values,
             WIDTH=1024,
             OUTPUTS_PER_CTA=4,
             num_warps=4,
         )
-        return output
+        return output[:batch_size]
 
 
 def load_p16_draft_checkpoint(
@@ -290,18 +348,37 @@ if triton is not None:
         embedding_depth_lut,
         hidden_weight,
         activation,
-        DEPTH: tl.constexpr,
+        depth_rows,
+        active_rows,
         WIDTH: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
     ):
         rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+        batch_row = tl.program_id(1)
         hidden_offsets = tl.arange(0, 1024)
-        token_id = tl.load(token_ids).to(tl.int32)
-        table_row = (DEPTH - 1) * 2048 + tl.minimum(tl.maximum(token_id, 0), 2047)
-        hidden = tl.load(hidden_states + hidden_offsets).to(tl.float32)
-        embedding_depth = tl.load(embedding_depth_lut + table_row * WIDTH + rows).to(
-            tl.float32
+        is_active = tl.load(active_rows + batch_row)
+        token_id = tl.load(token_ids + batch_row).to(tl.int32)
+        depth = tl.load(depth_rows + batch_row).to(tl.int32)
+        valid_lookup = (
+            is_active
+            & (depth >= 1)
+            & (depth <= 14)
+            & (token_id >= 0)
+            & (token_id < 2048)
         )
+        safe_depth = tl.where(valid_lookup, depth - 1, 0)
+        safe_token_id = tl.where(valid_lookup, token_id, 0)
+        table_row = safe_depth * 2048 + safe_token_id
+        hidden = tl.load(
+            hidden_states + batch_row * WIDTH + hidden_offsets,
+            mask=is_active,
+            other=0.0,
+        ).to(tl.float32)
+        embedding_depth = tl.load(
+            embedding_depth_lut + table_row * WIDTH + rows,
+            mask=valid_lookup,
+            other=0.0,
+        ).to(tl.float32)
         weight_rows = tl.load(
             hidden_weight + rows[:, None] * 1024 + hidden_offsets[None, :],
             mask=rows[:, None] < WIDTH,
@@ -310,7 +387,11 @@ if triton is not None:
         projected = tl.sum(weight_rows * hidden[None, :], axis=1) + embedding_depth
         projected_bf16 = projected.to(tl.bfloat16).to(tl.float32)
         silu = (projected_bf16 / (1.0 + tl.exp(-projected_bf16))).to(tl.bfloat16)
-        tl.store(activation + rows, silu, mask=rows < WIDTH)
+        tl.store(
+            activation + batch_row * WIDTH + rows,
+            silu,
+            mask=(rows < WIDTH) & valid_lookup,
+        )
 
     @triton.jit
     def output_projection(
@@ -319,22 +400,37 @@ if triton is not None:
         output_weight,
         output_bias,
         output,
+        active_rows,
         WIDTH: tl.constexpr,
         OUTPUTS_PER_CTA: tl.constexpr,
     ):
         output_offsets = tl.program_id(0) * OUTPUTS_PER_CTA + tl.arange(
             0, OUTPUTS_PER_CTA
         )
+        batch_row = tl.program_id(1)
         width_offsets = tl.arange(0, WIDTH)
-        activation_values = tl.load(activation + width_offsets).to(tl.float32)
+        is_active = tl.load(active_rows + batch_row)
+        activation_values = tl.load(
+            activation + batch_row * WIDTH + width_offsets,
+            mask=is_active,
+            other=0.0,
+        ).to(tl.float32)
         weight_values = tl.load(
             output_weight + output_offsets[:, None] * WIDTH + width_offsets[None, :]
         ).to(tl.float32)
-        hidden_values = tl.load(hidden_states + output_offsets).to(tl.float32)
+        hidden_values = tl.load(
+            hidden_states + batch_row * WIDTH + output_offsets,
+            mask=is_active,
+            other=0.0,
+        ).to(tl.float32)
         bias_values = tl.load(output_bias + output_offsets).to(tl.float32)
         residual = (hidden_values + bias_values).to(tl.bfloat16).to(tl.float32)
         result = tl.sum(weight_values * activation_values[None, :], axis=1) + residual
-        tl.store(output + output_offsets, result.to(tl.bfloat16))
+        tl.store(
+            output + batch_row * WIDTH + output_offsets,
+            result.to(tl.bfloat16),
+            mask=is_active,
+        )
 
 else:
     input_projection = None

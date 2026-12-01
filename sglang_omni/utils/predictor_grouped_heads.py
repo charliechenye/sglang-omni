@@ -35,18 +35,20 @@ if triton is not None:
         outputs_per_cta: tl.constexpr,
         block_hidden: tl.constexpr,
         implicit_hidden_indices: tl.constexpr,
+        head_stride: tl.constexpr,
+        active_stride: tl.constexpr,
     ):
         row = tl.program_id(0)
         output_offsets = tl.program_id(1) * outputs_per_cta + tl.arange(
             0, outputs_per_cta
         )
         hidden_offsets = tl.arange(0, block_hidden)
-        is_active = tl.load(active_rows + row)
+        is_active = tl.load(active_rows + row * active_stride)
         if implicit_hidden_indices:
             hidden_index = row
         else:
             hidden_index = tl.load(hidden_indices + row)
-        head_index = tl.load(head_indices + row)
+        head_index = tl.load(head_indices + row * head_stride)
         is_valid = (
             is_active
             & (hidden_index >= 0)
@@ -168,8 +170,6 @@ def grouped_lm_head_warp_accumulate(
             or not hidden_states.is_contiguous()
             or not packed_weights.is_contiguous()
             or (hidden_indices is not None and not hidden_indices.is_contiguous())
-            or not head_indices.is_contiguous()
-            or not active_rows.is_contiguous()
         ):
             raise RuntimeError("grouped CUDA LM-head inputs are unsupported")
         else:
@@ -193,6 +193,8 @@ def grouped_lm_head_warp_accumulate(
             WARP_ACCUMULATE_OUTPUTS_PER_CTA,
             WARP_ACCUMULATE_BLOCK_HIDDEN,
             hidden_indices is None,
+            head_indices.stride(0),
+            active_rows.stride(0),
             num_warps=4,
         )
     else:
