@@ -732,6 +732,82 @@ class PlaybackTimelineBuffer:
         self.cancelled_unplayed_samples: int = 0
         self.played_samples_by_item_id: dict[str, int] = {}
         self.truncated_item_ids: set[str] = set()
+        self.paused_at_sample_index_by_response_id: dict[str, int] = {}
+
+    def pause_response(self, response_id: str, paused_at_seconds: float) -> None:
+        self.paused_at_sample_index_by_response_id[response_id] = max(
+            self.render_cursor_samples,
+            int(round(paused_at_seconds * self.sample_rate_hz)),
+        )
+
+    def resume_response(self, response_id: str, resumed_at_seconds: float) -> None:
+        pause_sample_index = self.paused_at_sample_index_by_response_id.pop(
+            response_id, None
+        )
+        if pause_sample_index is None:
+            return
+        else:
+            pass
+        resumed_sample_index = max(
+            self.render_cursor_samples,
+            int(round(resumed_at_seconds * self.sample_rate_hz)),
+        )
+        held_audio_segments: list[QueuedAudioSegment] = []
+        retained_audio_segments: list[QueuedAudioSegment] = []
+        for segment in self.queued_segments:
+            if segment.response_id == response_id:
+                prefix_sample_count = max(
+                    0,
+                    min(
+                        len(segment.samples),
+                        pause_sample_index - segment.start_sample_index,
+                    ),
+                )
+                if prefix_sample_count:
+                    retained_audio_segments.append(
+                        QueuedAudioSegment(
+                            start_sample_index=segment.start_sample_index,
+                            samples=segment.samples[:prefix_sample_count],
+                            response_id=segment.response_id,
+                            item_id=segment.item_id,
+                        )
+                    )
+                else:
+                    pass
+                if prefix_sample_count < len(segment.samples):
+                    held_audio_segments.append(
+                        QueuedAudioSegment(
+                            start_sample_index=(
+                                segment.start_sample_index + prefix_sample_count
+                            ),
+                            samples=segment.samples[prefix_sample_count:],
+                            response_id=segment.response_id,
+                            item_id=segment.item_id,
+                        )
+                    )
+                else:
+                    pass
+            else:
+                retained_audio_segments.append(segment)
+        next_sample_index = max(
+            [self.render_cursor_samples, resumed_sample_index]
+            + [
+                segment.start_sample_index + len(segment.samples)
+                for segment in retained_audio_segments
+            ]
+        )
+        for segment in held_audio_segments:
+            retained_audio_segments.append(
+                QueuedAudioSegment(
+                    start_sample_index=next_sample_index,
+                    samples=segment.samples,
+                    response_id=segment.response_id,
+                    item_id=segment.item_id,
+                )
+            )
+            next_sample_index += len(segment.samples)
+        self.queued_segments = retained_audio_segments
+        self.tail_samples = next_sample_index
 
     def append_audio(
         self,
@@ -784,6 +860,7 @@ class PlaybackTimelineBuffer:
         affected_item_ids: list[str] = []
         dropped_samples_by_item_id: dict[str, int] = {}
         kept_ahead_samples_by_item_id: dict[str, int] = {}
+        paused_response_ids_to_clear: set[str] = set()
         for segment in self.queued_segments:
             matches_target = (
                 (target_response_id is None and target_item_id is None)
@@ -798,11 +875,19 @@ class PlaybackTimelineBuffer:
                 continue
             else:
                 pass
+            if segment.response_id in self.paused_at_samples_by_response_id:
+                paused_response_ids_to_clear.add(segment.response_id)
+                segment_cutoff_sample_index = min(
+                    cutoff_sample_index,
+                    self.paused_at_sample_index_by_response_id[segment.response_id],
+                )
+            else:
+                segment_cutoff_sample_index = cutoff_sample_index
             keep_count = max(
                 0,
                 min(
                     len(segment.samples),
-                    cutoff_sample_index - segment.start_sample_index,
+                    segment_cutoff_sample_index - segment.start_sample_index,
                 ),
             )
             dropped_count = len(segment.samples) - keep_count
@@ -846,6 +931,12 @@ class PlaybackTimelineBuffer:
             affected_item_ids.append(target_item_id)
         else:
             pass
+        if target_response_id is not None:
+            paused_response_ids_to_clear.add(target_response_id)
+        else:
+            pass
+        for response_id in paused_response_ids_to_clear:
+            self.paused_at_sample_index_by_response_id.pop(response_id, None)
         self.queued_segments = retained_segments
         self.tail_samples = max(
             [self.render_cursor_samples]
@@ -894,8 +985,18 @@ class PlaybackTimelineBuffer:
         for segment in self.queued_segments:
             segment_offset = segment.start_sample_index
             segment_samples = segment.samples
+            pause_sample_index = self.paused_at_sample_index_by_response_id.get(
+                segment.response_id
+            )
+            rendered_end_sample_index = (
+                min(end_sample_index, pause_sample_index)
+                if pause_sample_index is not None
+                else end_sample_index
+            )
             overlap_start = max(start_sample_index, segment_offset)
-            overlap_end = min(end_sample_index, segment_offset + len(segment_samples))
+            overlap_end = min(
+                rendered_end_sample_index, segment_offset + len(segment_samples)
+            )
             if overlap_end > overlap_start:
                 overlap_count = overlap_end - overlap_start
                 rendered[
@@ -914,7 +1015,7 @@ class PlaybackTimelineBuffer:
                     pass
             else:
                 pass
-            if segment_offset + len(segment_samples) > end_sample_index:
+            if segment_offset + len(segment_samples) > overlap_end:
                 if overlap_end > segment_offset:
                     remaining_segments.append(
                         QueuedAudioSegment(
@@ -1567,6 +1668,52 @@ async def run_realtime_scenario(
                                     pass
                             else:
                                 pass
+                        elif (
+                            endpoint_spec.protocol == "turn_based"
+                            and event_type == "sglang.response.paused"
+                        ):
+                            raw_response_id = parsed_event.get("response_id")
+                            if (
+                                not isinstance(raw_response_id, str)
+                                or not raw_response_id
+                            ):
+                                raise ProtocolSessionError(
+                                    "sglang.response.paused missing response_id"
+                                )
+                            elif (
+                                raw_response_id
+                                in playback_buffer.paused_at_sample_index_by_response_id
+                            ):
+                                raise ProtocolSessionError(
+                                    "Duplicate sglang.response.paused"
+                                )
+                            else:
+                                playback_buffer.pause_response(
+                                    raw_response_id, arrival_seconds
+                                )
+                        elif (
+                            endpoint_spec.protocol == "turn_based"
+                            and event_type == "sglang.response.resumed"
+                        ):
+                            raw_response_id = parsed_event.get("response_id")
+                            if (
+                                not isinstance(raw_response_id, str)
+                                or not raw_response_id
+                            ):
+                                raise ProtocolSessionError(
+                                    "sglang.response.resumed missing response_id"
+                                )
+                            elif (
+                                raw_response_id
+                                not in playback_buffer.paused_at_sample_index_by_response_id
+                            ):
+                                raise ProtocolSessionError(
+                                    "sglang.response.resumed has no matching pause"
+                                )
+                            else:
+                                playback_buffer.resume_response(
+                                    raw_response_id, arrival_seconds
+                                )
                         elif event_type == audio_delta_event_type:
                             raw_delta = parsed_event.get("delta")
                             raw_response_id = parsed_event.get("response_id")

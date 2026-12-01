@@ -352,7 +352,7 @@ def reconstruct_output(
                 "playout_start_sample": len(playout) // 2,
             }
             if isinstance(response_id, str) and response_id in paused_audio:
-                paused_audio[response_id].append((pcm, chunk))
+                paused_audio[response_id].append(chunk)
             else:
                 playout_start = max(len(playout) // 2, receive_sample)
                 chunk["playout_start_sample"] = playout_start

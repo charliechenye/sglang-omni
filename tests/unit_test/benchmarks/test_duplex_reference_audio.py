@@ -93,6 +93,7 @@ class AudioFixture(unittest.TestCase):
         trace_text: str,
         expected_input_sha256: str | None = None,
         send_receipts: list[dict[str, JsonValue]] | None = None,
+        trace_format: TraceFormat = TraceFormat.PCM16,
     ) -> tuple[dict[str, JsonValue], bytes | None, NDArray[np.int16] | None]:
         variant_directory = self.root / f"v{len(list(self.root.iterdir()))}"
         variant_directory.mkdir()
@@ -110,7 +111,7 @@ class AudioFixture(unittest.TestCase):
             else expected_input_sha256
         )
         return reference_audio.analyze_variant(
-            variant_directory, TraceFormat.PCM16, expected_input_sha256
+            variant_directory, trace_format, expected_input_sha256
         )
 
 
@@ -291,6 +292,89 @@ class WindowEligibility(AudioFixture):
         np.testing.assert_array_equal(out, expect)
         self.assertTrue(record["boundary"]["playout_active_at_T"])
         self.assertAlmostEqual(record["boundary"]["queued_audio_cropped_s"], 0.15)
+
+        trace = make_session_trace(
+            self.pcm,
+            audio_deltas=[
+                (0.05, make_constant_pcm(0.2, SAMPLE_RATE, 1)),
+                (0.15, make_constant_pcm(0.05, SAMPLE_RATE, 2)),
+            ],
+        )
+        records = list(map(json.loads, trace.splitlines()))
+        records.extend(
+            [
+                {
+                    "direction": "receive",
+                    "time_s": TRACE_ORIGIN_S + 0.1,
+                    "event": {
+                        "type": "sglang.response.paused",
+                        "response_id": "r1",
+                    },
+                },
+                {
+                    "direction": "receive",
+                    "time_s": TRACE_ORIGIN_S + 0.25,
+                    "event": {
+                        "type": "sglang.response.resumed",
+                        "response_id": "r1",
+                    },
+                },
+            ]
+        )
+        turn_based_trace = "".join(
+            json.dumps(record) + "\n"
+            for record in sorted(records, key=lambda record: record["time_s"])
+        )
+        record, _, out = self.analyze(
+            self.pcm,
+            turn_based_trace,
+            trace_format=TraceFormat.TURN_BASED_PCM16,
+        )
+        expect = np.zeros(8000, "<i2")
+        expect[800:1600] = 1
+        expect[4000:6400] = 1
+        expect[6400:7200] = 2
+        np.testing.assert_array_equal(out, expect)
+        self.assertEqual(record["output"]["barge_in_cuts"], 0)
+
+        cancelled_records = [
+            item
+            for item in records
+            if item["event"].get("type")
+            not in ("sglang.response.paused", "sglang.response.resumed")
+        ]
+        cancelled_records.extend(
+            [
+                {
+                    "direction": "receive",
+                    "time_s": TRACE_ORIGIN_S + 0.1,
+                    "event": {
+                        "type": "sglang.response.paused",
+                        "response_id": "r1",
+                    },
+                },
+                {
+                    "direction": "receive",
+                    "time_s": TRACE_ORIGIN_S + 0.15,
+                    "event": {
+                        "type": "response.done",
+                        "response": {"id": "r1", "status": "cancelled"},
+                    },
+                },
+            ]
+        )
+        cancelled_trace = "".join(
+            json.dumps(item) + "\n"
+            for item in sorted(cancelled_records, key=lambda item: item["time_s"])
+        )
+        record, _, out = self.analyze(
+            self.pcm,
+            cancelled_trace,
+            trace_format=TraceFormat.TURN_BASED_PCM16,
+        )
+        expect[1600:] = 0
+        np.testing.assert_array_equal(out, expect)
+        self.assertEqual(record["output"]["barge_in_cuts"], 1)
 
     def test_native_rate_resampled_to_exact_input_count(self) -> None:
         pcm = make_input_pcm(7999)

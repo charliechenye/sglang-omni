@@ -1160,6 +1160,15 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
             },
             {
                 "direction": "receive",
+                "time_s": 10.6,
+                "event": {
+                    "type": "response.output_audio.delta",
+                    "response_id": "resp_0",
+                    "delta": encode(samples(600, 3)),
+                },
+            },
+            {
+                "direction": "receive",
                 "time_s": 10.71,
                 "event": {
                     "type": "sglang.response.resumed",
@@ -1182,26 +1191,29 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
     summary = reconstruct_output(tmp_path, profile=TURN_BASED)
 
     assert summary["errors"] == []
-    assert summary["media_samples"] == 4800
+    assert summary["media_samples"] == 5400
     assert summary["barge_in"]["cuts"] == 0
     playout = json.loads((tmp_path / "playout.json").read_text())
     assert [chunk["playout_start_sample"] for chunk in playout["chunks"]] == [
         12000,
         17040,
         19200,
+        19800,
     ]
     played, rate = soundfile.read(str(tmp_path / "output-playout.wav"), dtype="int16")
-    assert rate == OUTPUT_RATE and len(played) == 21600
+    assert rate == OUTPUT_RATE and len(played) == 22200
     assert not played[:12000].any()
     assert (played[12000:12240] == 1).all()
     assert not played[12240:17040].any()
     assert (played[17040:19200] == 1).all()
-    assert (played[19200:] == 2).all()
+    assert (played[19200:19800] == 3).all()
+    assert (played[19800:] == 2).all()
     media, media_rate = soundfile.read(
         str(tmp_path / "output-media.wav"), dtype="int16"
     )
     assert media_rate == OUTPUT_RATE
-    assert (media[:2400] == 1).all() and (media[2400:] == 2).all()
+    assert (media[:2400] == 1).all()
+    assert (media[2400:3000] == 3).all() and (media[3000:] == 2).all()
 
     records = [record for record in records if record["direction"] == "send"]
     records.extend(
@@ -1225,6 +1237,15 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
             },
             {
                 "direction": "receive",
+                "time_s": 10.55,
+                "event": {
+                    "type": "response.output_audio.delta",
+                    "response_id": "resp_0",
+                    "delta": encode(samples(600, 3)),
+                },
+            },
+            {
+                "direction": "receive",
                 "time_s": 10.6,
                 "event": {
                     "type": "response.done",
@@ -1238,7 +1259,7 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
     summary = reconstruct_output(tmp_path, profile=TURN_BASED)
 
     assert summary["errors"] == []
-    assert summary["media_samples"] == 2400
+    assert summary["media_samples"] == 3000
     assert summary["barge_in"]["cuts"] == 1
     cancelled, rate = soundfile.read(
         str(tmp_path / "output-playout.wav"), dtype="int16"
@@ -1250,7 +1271,7 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
         str(tmp_path / "output-media.wav"), dtype="int16"
     )
     assert media_rate == OUTPUT_RATE
-    assert (media == 1).all()
+    assert (media[:2400] == 1).all() and (media[2400:] == 3).all()
 
 
 def make_turn_based_run(
