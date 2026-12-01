@@ -198,9 +198,9 @@ async def test_what_was_heard_keeps_rewriting_the_answer_later_prompts_read():
             transcript_chunk("question", True),
             speech_call(),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=1),
             control_chunk(SPEECH_STOPPED, t_ms=1200),
-            transcript_chunk("wait", True, utterance_end_ms=1200),
+            transcript_chunk("wait", True, speech_id=1),
         ],
     )
     assert turn_events(outputs)[-3:] == [
@@ -367,9 +367,9 @@ async def test_an_interrupted_text_without_a_call_is_cut_like_a_call():
             text_chunk(SPEECH, 1),
             control_chunk(TURN_DONE, turn=1),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=1),
             control_chunk(SPEECH_STOPPED, t_ms=1200),
-            transcript_chunk("wait", True, utterance_end_ms=1200),
+            transcript_chunk("wait", True, speech_id=1),
             control_chunk(REPLY_DELIVERED, turn=1, audio_ms=1100),
         ],
     )
@@ -439,7 +439,7 @@ async def test_a_manual_utterance_waits_for_the_active_reply_to_finish():
             transcript_chunk("question", True),
             speech_call(),
             control_chunk(COMMIT, t_start_ms=120),
-            transcript_chunk("next", True, utterance_end_ms=120),
+            transcript_chunk("next", True),
         ],
     )
     assert len(prompts(outputs)) == 1
@@ -576,9 +576,9 @@ async def test_only_a_cut_speech_adds_a_note_to_the_prompt_the_client_set():
                 )
                 for text_end, audio_ms in SPEECH_PROGRESS_POINTS
             ],
-            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=1),
             control_chunk(SPEECH_STOPPED, t_ms=1200),
-            transcript_chunk("last", True, utterance_end_ms=1200),
+            transcript_chunk("last", True, speech_id=1),
             control_chunk(REPLY_DELIVERED, turn=2, audio_ms=1100),
         ],
     )
@@ -1073,9 +1073,9 @@ async def test_a_speech_cut_while_the_model_writes_keeps_what_was_heard():
             transcript_chunk("question", True),
             *speech_pieces(['{"text": "One two.', "\\nThree four."]),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=1),
             control_chunk(SPEECH_STOPPED, t_ms=1200),
-            transcript_chunk("wait", True, utterance_end_ms=1200),
+            transcript_chunk("wait", True, speech_id=1),
         ],
     )
     assert turn_events(outputs)[-3:] == [
@@ -1104,9 +1104,9 @@ async def test_false_barge_in_preserves_a_streaming_speech_call():
         [
             transcript_chunk("question", True),
             *speech_pieces(['{"te', 'xt": "One']),
-            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=1),
             control_chunk(SPEECH_STOPPED, t_ms=200),
-            transcript_chunk(" \n", True, utterance_end_ms=200),
+            transcript_chunk(" \n", True, speech_id=1),
             *speech_pieces([" two."]),
             speech_call(text="One two."),
         ],

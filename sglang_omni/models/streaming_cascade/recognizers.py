@@ -35,10 +35,8 @@ from sglang_omni.models.streaming_cascade.base import (
 )
 from sglang_omni.proto.session import TimedChunk
 from sglang_omni.proto.streams import (
-    AUDIO,
-    COMMIT,
     SESSION_INPUT_SAMPLE_RATE_HZ,
-    SPEECH_STOPPED,
+    SPEECH_STARTED,
     control_type,
 )
 from sglang_omni.scheduling.session import ChunkEmitter
@@ -53,7 +51,7 @@ class OpenUtterance:
         emit: ChunkEmitter,
     ) -> None:
         self.audio: asyncio.Queue[TimedChunk | None] = asyncio.Queue()
-        self.utterance_end_ms: float | None = None
+        self.speech_id: int | None = None
         self.task = asyncio.ensure_future(self.pump(transcribe, emit))
 
     async def pump(
@@ -63,7 +61,7 @@ class OpenUtterance:
     ) -> None:
         async for transcript in transcribe(iterate(self.audio)):
             if (
-                self.utterance_end_ms is not None
+                self.speech_id is not None
                 and isinstance(transcript.payload, dict)
                 and transcript.payload["is_final"] is True
             ):
@@ -72,7 +70,7 @@ class OpenUtterance:
                         transcript,
                         payload={
                             **transcript.payload,
-                            "utterance_end_ms": self.utterance_end_ms,
+                            "speech_id": self.speech_id,
                         },
                     )
                 )
@@ -86,8 +84,7 @@ class OpenUtterance:
         else:
             self.audio.put_nowait(chunk)
 
-    async def finish(self, utterance_end_ms: float | None) -> None:
-        self.utterance_end_ms = utterance_end_ms
+    async def finish(self) -> None:
         self.audio.put_nowait(None)
         await self.task
 
@@ -114,24 +111,17 @@ class UtteranceRecognizer(StreamComponent):
         self, inputs: AsyncIterator[TimedChunk], emit: ChunkEmitter
     ) -> None:
         current: OpenUtterance | None = None
-        latest_audio_end_ms = 0.0
         try:
             async for chunk in inputs:
-                if chunk.modality == AUDIO:
-                    latest_audio_end_ms = chunk.t_start_ms + chunk.duration_ms
+                event_type = control_type(chunk)
+                for action in self.segmenter.step(chunk):
+                    current = await self.act(action, current, emit)
+                if event_type == SPEECH_STARTED and current is not None:
+                    current.speech_id = int(chunk.payload["speech_id"])
                 else:
                     pass
-                event_type = control_type(chunk)
-                if event_type == SPEECH_STOPPED:
-                    utterance_end_ms = float(chunk.payload["t_ms"])
-                elif event_type == COMMIT:
-                    utterance_end_ms = chunk.t_start_ms
-                else:
-                    utterance_end_ms = None
-                for action in self.segmenter.step(chunk):
-                    current = await self.act(action, current, emit, utterance_end_ms)
             for action in self.segmenter.finish():
-                current = await self.act(action, current, emit, latest_audio_end_ms)
+                current = await self.act(action, current, emit)
         finally:
             if current is not None:
                 await current.cancel()
@@ -143,17 +133,16 @@ class UtteranceRecognizer(StreamComponent):
         action: TimedChunk | str,
         current: OpenUtterance | None,
         emit: ChunkEmitter,
-        utterance_end_ms: float | None,
     ) -> OpenUtterance | None:
         if action == OPEN_UTTERANCE:
             return OpenUtterance(self.utterance, emit)
         elif action == EMPTY_UTTERANCE:
-            emit(transcript_chunk("", True, utterance_end_ms=utterance_end_ms))
+            emit(transcript_chunk("", True))
             return current
         elif current is None:
             raise RuntimeError(f"recognizer received {action!r} outside an utterance")
         elif action == FINISH_UTTERANCE:
-            await current.finish(utterance_end_ms)
+            await current.finish()
             return None
         else:
             current.feed(action)

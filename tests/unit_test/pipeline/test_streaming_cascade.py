@@ -346,10 +346,12 @@ async def test_speech_that_resumes_before_the_reply_is_heard_interrupts_it(
 ):
     config, _, _, messages = backends
     async with conversation(config) as session:
-        await session.command(SPEECH_STARTED, t_ms=session.clock)
+        await session.command(SPEECH_STARTED, t_ms=session.clock, speech_id=1)
         await session.audio()
         stopped = control_chunk(SPEECH_STOPPED, session.clock, t_ms=session.clock)
-        resumed = control_chunk(SPEECH_STARTED, session.clock, t_ms=session.clock)
+        resumed = control_chunk(
+            SPEECH_STARTED, session.clock, t_ms=session.clock, speech_id=2
+        )
         if is_reply_open:
             await session.append(stopped)
             await session.until(

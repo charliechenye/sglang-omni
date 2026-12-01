@@ -1294,6 +1294,8 @@ Send 16 kHz mono PCM16 audio at real-time pace as `{"type": "input_audio_buffer.
 
 Speech detection and conversational interruption are separate decisions. Speech start during an active Cascade reply suspends server-side audio delivery while the existing LLM and TTS requests continue. Speech stop alone neither resumes nor cancels the reply; the dialog waits for the corresponding final ASR transcript. Audio already delivered cannot be recalled, so a client may continue playing PCM it already received during tentative barge-in. `max_output_lead_ms` bounds how far ahead that audio may be.
 
+Each automatic speech start receives a monotonically increasing, Session-local `speech_id`, which its final Cascade transcript carries. Padded speech-start timestamps remain media coordinates, not utterance identities. Manual input has no automatic speech ID. This internal metadata does not change the external Realtime event contract or require client changes.
+
 A successful empty or whitespace-only final transcript resolves its input without changing conversation history, creating a turn, or issuing another model request. Once no newer input remains unresolved, delivery resumes from the same reply's queued output and response identity. An ASR failure is not an empty transcript. A non-empty transcript associated with a pending barge-in confirms interruption and uses the existing cancellation, turn-fencing, and history-truncation path. Ordinary queued utterances keep their existing behavior, manual commit does not itself interrupt, and `response.cancel` remains immediate.
 
 Dialog owns the conversational decision; DeliveryPacer suspends and resumes delivery in its existing queues while preserving PCM order and pacing. The internal `reply.paused` and `reply.resumed` controls are consumed by Session Graph and are not published or sent to model services. The model execution APIs and external Realtime protocol remain unchanged.
@@ -1938,7 +1940,7 @@ The Session opens its nodes upstream first and closes them downstream first. A c
 | `pcm16` | `audio` | 16 kHz mono signed 16-bit PCM |
 | `pcm_f32le` | `audio` | 24 kHz mono float32 PCM |
 | `image_frame` | `image` | One JPEG or PNG camera frame, at the time of the audio unit it came with |
-| `transcript` | `transcript` | `{"text", "is_final"}`; one final transcript per utterance; Cascade final transcripts may include the `utterance_end_ms` metadata to associate the transcript with its input speech boundary; other transcript producers need not provide it |
+| `transcript` | `transcript` | `{"text", "is_final"}`; one final transcript per utterance; a final Cascade transcript carries the `speech_id` of its automatic speech start; manual transcripts have no automatic speech ID |
 | `messages` | `text` | `{"messages": [{"role", "content"}, ...]}` |
 | `text_delta` | `text` | `{"text"}`, one increment of the reply |
 | `tool_call` | `tool` | `{"calls": [{"id", "name", "arguments"}, ...]}`; the generator asks for these tools |

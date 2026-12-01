@@ -365,8 +365,8 @@ class Dialog(StreamComponent):
         self.language: str | None = None
         # note (luojiaxuan): From a speech.started to the speech.stopped or commit that ends the utterance; the node that reports speech also stops it at the end of the input.
         self.is_user_speaking = False
-        self.pending_input_boundaries: deque[float] = deque()
-        self.resolved_input_boundary_ms = -math.inf
+        self.latest_speech_id = 0
+        self.resolved_speech_id = 0
         self.paused_reply_turn: int | None = None
         # note (luojiaxuan): Whether the graph reports the audio it delivered of a reply this dialog interrupts; a graph without audio does not.
         self.awaits_delivery = True
@@ -402,8 +402,8 @@ class Dialog(StreamComponent):
             self.heard_ms = previous.heard_ms
             self.language = previous.language
             self.is_user_speaking = previous.is_user_speaking
-            self.pending_input_boundaries = previous.pending_input_boundaries
-            self.resolved_input_boundary_ms = previous.resolved_input_boundary_ms
+            self.latest_speech_id = previous.latest_speech_id
+            self.resolved_speech_id = previous.resolved_speech_id
             self.paused_reply_turn = previous.paused_reply_turn
         else:
             pass
@@ -447,31 +447,18 @@ class Dialog(StreamComponent):
     def handle(self, chunk: TimedChunk) -> None:
         assert self.emit is not None
         if chunk.format == TRANSCRIPT_FORMAT and chunk.payload["is_final"]:
-            boundary = chunk.payload.get("utterance_end_ms")
-            assert not self.pending_input_boundaries or isinstance(
-                boundary, (int, float)
-            ), "final transcript is missing its utterance boundary"
-            confirmed_barge_in = False
-            if isinstance(boundary, (int, float)):
-                boundary_ms = float(boundary)
-                confirmed_barge_in = bool(
-                    self.pending_input_boundaries
-                    and self.pending_input_boundaries[0] <= boundary_ms
-                )
-                while (
-                    self.pending_input_boundaries
-                    and self.pending_input_boundaries[0] <= boundary_ms
-                ):
-                    self.pending_input_boundaries.popleft()
-                self.resolved_input_boundary_ms = max(
-                    self.resolved_input_boundary_ms, boundary_ms
-                )
+            speech_id = chunk.payload.get("speech_id")
+            confirmed_barge_in = (
+                speech_id is not None and speech_id > self.resolved_speech_id
+            )
+            if speech_id is not None:
+                self.resolved_speech_id = max(self.resolved_speech_id, speech_id)
             else:
                 pass
             text = str(chunk.payload["text"]).strip()
             if not text:
                 if (
-                    not self.pending_input_boundaries
+                    self.latest_speech_id <= self.resolved_speech_id
                     and self.paused_reply_turn is not None
                 ):
                     if self.announced_turn == self.paused_reply_turn:
@@ -529,10 +516,10 @@ class Dialog(StreamComponent):
                 )
                 self.end_reply(len(self.messages) - 1, reply, self.reply_style_starts)
         elif control_type(chunk) == SPEECH_STARTED:
-            self.is_user_speaking = True
-            boundary_ms = float(chunk.payload["t_ms"])
-            if boundary_ms >= self.resolved_input_boundary_ms:
-                self.pending_input_boundaries.append(boundary_ms)
+            speech_id = int(chunk.payload["speech_id"])
+            if speech_id > self.resolved_speech_id:
+                self.latest_speech_id = max(self.latest_speech_id, speech_id)
+                self.is_user_speaking = True
                 if self.reply is not None and self.paused_reply_turn != self.reply_turn:
                     self.paused_reply_turn = self.reply_turn
                     if self.announced_turn == self.reply_turn:
@@ -900,7 +887,7 @@ class Dialog(StreamComponent):
         while (
             self.reply is None
             and self.waiting
-            and not self.pending_input_boundaries
+            and self.latest_speech_id <= self.resolved_speech_id
             and (
                 not self.awaits_delivery
                 or self.delivered_ms is not None
@@ -914,7 +901,7 @@ class Dialog(StreamComponent):
             and self.reply is None
             and not self.waiting
             and not self.is_user_speaking
-            and not self.pending_input_boundaries
+            and self.latest_speech_id <= self.resolved_speech_id
         ):
             self.follow_up()
         else:

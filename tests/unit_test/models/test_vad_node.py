@@ -111,6 +111,13 @@ class Node:
             (o.payload["type"], o.payload["t_ms"], o.t_start_ms) for o in self.outputs
         ]
 
+    def speech_ids(self) -> list[int]:
+        return [
+            o.payload["speech_id"]
+            for o in self.outputs
+            if o.payload["type"] == SPEECH_STARTED
+        ]
+
 
 def scripted(script):
     """VAD hooks whose sessions detect from `script`, and the detectors they built."""
@@ -143,6 +150,7 @@ def test_boundaries_follow_the_input_timeline_and_commit_resets_the_detector():
         (SPEECH_STARTED, 5000, 5000),
         (SPEECH_STOPPED, 5000, 5000),
     ]
+    assert node.speech_ids() == [1, 2, 3]
     assert detectors[0].resets == 1 and detectors[0].script == []
     with pytest.raises(ValueError, match="pcm16"):
         node.append(TimedChunk(AUDIO, 0, 100, 2, QUIET, format="pcm_f32le"))
@@ -223,7 +231,7 @@ def test_the_vad_stage_waits_800_ms_of_silence_unless_its_factory_sets_another(
 
 
 def test_a_null_turn_detection_turns_the_detector_off_until_a_later_configure():
-    hooks, detectors = scripted([[(True, 1600)], [(False, 0)]])
+    hooks, detectors = scripted([[(True, 1600)], [(True, 0)]])
     node = Node(hooks, "a", params={"turn_detection": None})
     node.audio(1000)
     node.audio(1100, eos=True)
@@ -235,7 +243,14 @@ def test_a_null_turn_detection_turns_the_detector_off_until_a_later_configure():
     node.control(CONFIGURE, turn_detection=None)
     node.audio(2100, eos=True)
     assert node.boundaries() == [(SPEECH_STARTED, 2100, 2100)]
-    assert detectors[0].script == [[(False, 0)]] and detectors[0].resets == 1
+    node.control(CONFIGURE, turn_detection={"silence_duration_ms": 800})
+    node.audio(2200)
+    assert node.boundaries() == [
+        (SPEECH_STARTED, 2100, 2100),
+        (SPEECH_STARTED, 2200, 2200),
+    ]
+    assert node.speech_ids() == [1, 2]
+    assert detectors[0].script == [] and detectors[0].resets == 1
 
 
 class AnySoundIsSpeech(SileroSpeechDetector):
@@ -294,6 +309,9 @@ def test_a_voice_much_quieter_than_the_last_utterance_starts_no_speech(
         )
     )
     assert [(kind, t_ms) for kind, t_ms, _ in node.boundaries()] == boundaries
+    assert node.speech_ids() == list(
+        range(1, 1 + sum(kind == SPEECH_STARTED for kind, _ in boundaries))
+    )
 
 
 def test_the_vad_stage_ignores_background_voices_unless_its_factory_sets_null():

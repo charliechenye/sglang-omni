@@ -221,6 +221,13 @@ class Node:
             if control_type(chunk) in (SPEECH_STARTED, SPEECH_STOPPED)
         ]
 
+    def speech_ids(self) -> list[int]:
+        return [
+            chunk.payload["speech_id"]
+            for chunk in self.outputs
+            if control_type(chunk) == SPEECH_STARTED
+        ]
+
 
 def replay_partitioned_audio(pcm: bytes, partition_samples: Sequence[int]) -> Node:
     node = Node([0.1, 0.99], eagerness="high")
@@ -260,6 +267,7 @@ def test_resumption_before_or_in_the_deadline_frame_keeps_the_turn_open(
     else:
         node.frames(1184, [True])
     assert node.boundaries() == [(SPEECH_STARTED, 0)]
+    assert node.speech_ids() == [1]
     assert node.session.is_open
 
 
@@ -278,6 +286,7 @@ def test_deadline_commits_before_later_resumption_inside_one_200_ms_append() -> 
         (SPEECH_STARTED, 1248),
         (SPEECH_STOPPED, 1376),
     ]
+    assert node.speech_ids() == [1, 2]
     assert len(node.model.scored_pcm) == 1
 
 
@@ -353,6 +362,7 @@ def test_resumed_utterance_ownership_is_invariant_to_pcm_append_partition() -> N
             (event_type, round(time_ms * SAMPLE_RATE_HZ / 1000))
             for event_type, time_ms in node.boundaries()
         ]
+        assert node.speech_ids() == [1, 2]
         forwarded_pcm = b"".join(
             chunk.payload
             for chunk in node.outputs
@@ -413,6 +423,7 @@ def test_multiple_boundaries_in_one_append_are_consumed_in_order() -> None:
     for partition in partitions:
         node = replay_partitioned_audio(pcm, partition)
         assert node.boundaries() == expected_boundaries
+        assert node.speech_ids() == [1]
         assert [
             (event_type, round(time_ms * SAMPLE_RATE_HZ / 1000))
             for event_type, time_ms in node.boundaries()
@@ -589,6 +600,12 @@ def test_server_vad_matches_standalone_vad_across_append_partitions() -> None:
         ]
         assert fused.boundaries() == expected
         assert standalone_boundaries == expected
+        assert fused.speech_ids() == [1, 2]
+        assert [
+            chunk.payload["speech_id"]
+            for chunk in standalone_outputs
+            if chunk.payload["type"] == SPEECH_STARTED
+        ] == [1, 2]
         assert fused.model.scored_pcm == []
         standalone_hooks.close(standalone_identity)
 
@@ -665,10 +682,12 @@ def test_switching_a_held_semantic_pause_to_server_vad_waits_for_server_silence(
     if resume_before_deadline:
         node.frames(1184, [False, False, True])
         assert node.boundaries() == [(SPEECH_STARTED, 0)]
+        assert node.speech_ids() == [1]
         assert node.session.is_open
     else:
         node.frames(1184, [False] * 16)
         assert node.boundaries() == [(SPEECH_STARTED, 0)]
+        assert node.speech_ids() == [1]
         assert node.session.is_open
         node.frames(1696, [False])
         assert node.boundaries() == [(SPEECH_STARTED, 0), (SPEECH_STOPPED, 928)]
@@ -765,6 +784,7 @@ def test_manual_mode_preserves_an_open_turn_until_commit_and_reenable_is_causal(
         (SPEECH_STARTED, 1000),
         (SPEECH_STOPPED, 1160),
     ]
+    assert node.speech_ids() == [1, 2]
 
 
 def test_manual_eos_flushes_pcm_without_an_automatic_speech_stop() -> None:
@@ -849,6 +869,7 @@ def test_commit_resets_origin_progress_and_semantic_history() -> None:
     node.control(COMMIT)
     node.frames(10000, [True] * 5)
     assert node.boundaries() == [(SPEECH_STARTED, 400), (SPEECH_STARTED, 10000)]
+    assert node.speech_ids() == [1, 2]
     assert node.model.scored_seconds == []
 
 
@@ -1006,6 +1027,11 @@ async def test_the_dialog_waits_for_a_final_transcript_to_interrupt_a_paused_rep
         for chunk in held_pause_then_end()
         if control_type(chunk) in (SPEECH_STARTED, SPEECH_STOPPED)
     ]
+    assert [
+        chunk.payload["speech_id"]
+        for chunk in boundaries
+        if control_type(chunk) == SPEECH_STARTED
+    ] == [1]
     dialog = build({"kind": "dialog"})
     outputs = await drain(
         dialog,
@@ -1017,8 +1043,10 @@ async def test_the_dialog_waits_for_a_final_transcript_to_interrupt_a_paused_rep
             transcript_chunk(
                 "follow up",
                 True,
-                utterance_end_ms=max(
-                    float(chunk.payload["t_ms"]) for chunk in boundaries
+                speech_id=next(
+                    chunk.payload["speech_id"]
+                    for chunk in boundaries
+                    if control_type(chunk) == SPEECH_STARTED
                 ),
             ),
         ],
