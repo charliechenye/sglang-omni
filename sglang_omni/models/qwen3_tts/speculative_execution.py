@@ -71,6 +71,7 @@ from sglang_omni.utils.predictor_grouped_heads import (
 )
 from sglang_omni.utils.predictor_layers import (
     FusedPredictorLayers,
+    FullBatchPredictorGemm,
     p16_fused_predictor_scratch_rows,
 )
 from sglang_omni.utils.process import terminate_gpu_worker
@@ -85,6 +86,8 @@ _SPECULATIVE_WORKSPACE_MAX_TOP_K = _P16_TOP_K
 _PREDICTOR_GRAPH_WARMUP_PASSES = 2
 P16_CAPTURE_SEED = 1
 _CONDITIONAL_RECEIPT_PACKET_WORDS = 128
+P26Component: TypeAlias = Literal["verifier", "draft", "heads"]
+P26_COMPONENT_NAMES = frozenset(("verifier", "draft", "heads"))
 
 
 def conditional_receipt_packet_views(
@@ -318,6 +321,79 @@ class ConditionalBatchedGraph:
 
 
 class PredictorSpeculativeMixin:
+    def configure_code_predictor_p26(
+        self, components: frozenset[P26Component]
+    ) -> None:
+        self.code_predictor_p26_components = components
+        if components and (
+            not self.code_predictor_p16_enabled
+            or self.code_predictor_p16_backend != "conditional"
+        ):
+            raise RuntimeError("P26 components require enabled conditional P16")
+        else:
+            batch_capacity = min(
+                self.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE
+            )
+        full_batch_runtime: FullBatchPredictorGemm | None = None
+        for component in components:
+            match component:
+                case "verifier":
+                    fused_layers = self.predictor_fused_layers
+                    if fused_layers is None:
+                        raise RuntimeError(
+                            "P26 verifier requires fused Predictor layer shapes"
+                        )
+                    else:
+                        full_batch_runtime = FullBatchPredictorGemm(
+                            fused_layers.shape,
+                            self.code_predictor.model.layers,
+                            batch_capacity,
+                            self.predictor_device,
+                            self.predictor_k_cache.dtype,
+                        )
+                case "draft":
+                    draft_runtime = self.code_predictor_p16_draft
+                    if draft_runtime is None:
+                        raise RuntimeError(
+                            "P26 draft GEMM requires the P16 draft runtime"
+                        )
+                    else:
+                        draft_runtime.reserve_batched_gemm(batch_capacity)
+                case "heads":
+                    raise RuntimeError("P26 grouped LM-head GEMM is unavailable")
+        self.code_predictor_p26_full_batch_runtime = full_batch_runtime
+
+    def code_predictor_p26_enabled_for_batch(
+        self, component: P26Component, batch_size: int
+    ) -> bool:
+        return (
+            component in self.code_predictor_p26_components
+            and self.code_predictor_p16_enabled
+            and self.code_predictor_p16_backend == "conditional"
+            and batch_size > 1
+        )
+
+    def code_predictor_p26_full_batch_forward(
+        self,
+        *,
+        token_embeds: torch.Tensor,
+        positions: torch.Tensor,
+        batch_size: int,
+    ) -> torch.Tensor:
+        runtime = self.code_predictor_p26_full_batch_runtime
+        if runtime is None:
+            raise RuntimeError("P26 full-batch Predictor GEMM was not reserved")
+        else:
+            return runtime.forward_packed(
+                layers=self.code_predictor.model.layers,
+                final_norm=self.code_predictor.model.norm,
+                token_embeds=token_embeds,
+                batch_size=batch_size,
+                positions=positions,
+                k_cache=self.predictor_k_cache,
+                v_cache=self.predictor_v_cache,
+            )
+
     def code_predictor_p16_runtime_fallback_reason(self) -> str | None:
         """Check model/device capabilities without requiring P16 to be enabled."""
         if not current_platform.is_cuda() or self.predictor_device.type != "cuda":

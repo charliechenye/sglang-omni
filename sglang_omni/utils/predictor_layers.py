@@ -633,6 +633,104 @@ if HAS_TRITON:
         else:
             pass
 
+    @triton.jit
+    def full_batch_qk_norm_rope_store_kernel(
+        QKV,
+        Q_OUT,
+        COS_SIN,
+        POSITIONS,
+        K_CACHE,
+        V_CACHE,
+        q_norm_weight,
+        k_norm_weight,
+        cache_stride_row,
+        cache_stride_slot,
+        cache_stride_head,
+        cache_size: tl.constexpr,
+        rope_position_count: tl.constexpr,
+        tokens_per_row: tl.constexpr,
+        head_dim: tl.constexpr,
+        query_heads: tl.constexpr,
+        key_value_heads: tl.constexpr,
+        qkv_width: tl.constexpr,
+        norm_epsilon,
+    ):
+        row = tl.program_id(0)
+        head = tl.program_id(1)
+        half = head_dim // 2
+        half_indices = tl.arange(0, head_dim // 2)
+        position = tl.load(POSITIONS + row)
+        position_limit: tl.constexpr = min(cache_size, rope_position_count)
+        position_valid = (position >= 0) & (position < position_limit)
+        safe_position = tl.minimum(tl.maximum(position, 0), position_limit - 1)
+        cache_row = row // tokens_per_row
+        cache_base = (
+            cache_row * cache_stride_row
+            + safe_position * cache_stride_slot
+        )
+        if head < query_heads + key_value_heads:
+            if head < query_heads:
+                weight = q_norm_weight
+            else:
+                weight = k_norm_weight
+            qkv_base = row * qkv_width + head * head_dim
+            low = tl.load(QKV + qkv_base + half_indices).to(tl.float32)
+            high = tl.load(QKV + qkv_base + half + half_indices).to(tl.float32)
+            sum_squares = tl.sum(low * low, 0) + tl.sum(high * high, 0)
+            rstd = libdevice.rsqrt(sum_squares / head_dim + norm_epsilon)
+            norm_low = (
+                low * rstd * tl.load(weight + half_indices).to(tl.float32)
+            ).to(tl.bfloat16).to(tl.float32)
+            norm_high = (
+                high * rstd * tl.load(weight + half + half_indices).to(tl.float32)
+            ).to(tl.bfloat16).to(tl.float32)
+            rope_base = safe_position * head_dim
+            cos = tl.load(COS_SIN + rope_base + half_indices)
+            sin = tl.load(COS_SIN + rope_base + half + half_indices)
+            rotated_low = (norm_low * cos - norm_high * sin).to(tl.bfloat16)
+            rotated_high = (norm_low * sin + norm_high * cos).to(tl.bfloat16)
+            if head < query_heads:
+                q_base = row * (query_heads * head_dim) + head * head_dim
+                tl.store(
+                    Q_OUT + q_base + half_indices,
+                    rotated_low,
+                    mask=position_valid,
+                )
+                tl.store(
+                    Q_OUT + q_base + half + half_indices,
+                    rotated_high,
+                    mask=position_valid,
+                )
+            else:
+                key_head = head - query_heads
+                key_base = cache_base + key_head * cache_stride_head
+                tl.store(
+                    K_CACHE + key_base + half_indices,
+                    rotated_low,
+                    mask=position_valid,
+                )
+                tl.store(
+                    K_CACHE + key_base + half + half_indices,
+                    rotated_high,
+                    mask=position_valid,
+                )
+        else:
+            value_head = head - query_heads - key_value_heads
+            value_base = row * qkv_width + head * head_dim
+            value_low = tl.load(QKV + value_base + half_indices)
+            value_high = tl.load(QKV + value_base + half + half_indices)
+            cache_base += value_head * cache_stride_head
+            tl.store(
+                V_CACHE + cache_base + half_indices,
+                value_low,
+                mask=position_valid,
+            )
+            tl.store(
+                V_CACHE + cache_base + half + half_indices,
+                value_high,
+                mask=position_valid,
+            )
+
 else:
     pass
 
@@ -1467,6 +1565,225 @@ class FusedPredictorLayers:
             )
         normed = final_norm(residual)
         return normed.reshape(batch_size, num_tokens, hidden_size)
+
+
+class FullBatchPredictorGemm:
+    """Run packed Predictor rows layer-major with shared BF16 GEMM weights."""
+
+    def __init__(
+        self,
+        shape: PredictorLayerShape,
+        layers: torch.nn.ModuleList,
+        max_batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        self.shape = shape
+        self.max_batch_size = max_batch_size
+        self.max_rows = max_batch_size * 4
+        query_size = shape.num_q_heads * shape.head_dim
+        qkv_size = query_size + 2 * shape.num_kv_heads * shape.head_dim
+        self.q = torch.empty((self.max_rows, query_size), device=device, dtype=dtype)
+        self.attention_output = torch.empty_like(self.q)
+        self.residual = torch.empty(
+            (self.max_rows, shape.hidden_size), device=device, dtype=dtype
+        )
+        self.norm_input_bf16 = torch.empty_like(self.residual)
+        self.norm_input_fp32 = torch.empty_like(self.residual, dtype=torch.float32)
+        self.norm_rstd = torch.empty(
+            (self.max_rows, 1), device=device, dtype=torch.float32
+        )
+        self.qkv_projection_fp32 = torch.empty(
+            (self.max_rows, qkv_size), device=device, dtype=torch.float32
+        )
+        self.qkv_projection_bf16 = torch.empty(
+            (self.max_rows, qkv_size), device=device, dtype=dtype
+        )
+        self.gate_up_projection_fp32 = torch.empty(
+            (self.max_rows, 2 * shape.intermediate_size),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.gate_up_projection_bf16 = torch.empty(
+            (self.max_rows, 2 * shape.intermediate_size),
+            device=device,
+            dtype=dtype,
+        )
+        self.activation_fp32 = torch.empty(
+            (self.max_rows, shape.intermediate_size),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.activation_bf16 = torch.empty_like(self.activation_fp32, dtype=dtype)
+        self.projection_fp32 = torch.empty(
+            (self.max_rows, shape.hidden_size), device=device, dtype=torch.float32
+        )
+        self.projection_bf16 = torch.empty_like(self.projection_fp32, dtype=dtype)
+        self.input_norm_weights_fp32 = torch.stack(
+            [layer.input_layernorm.weight.detach().float() for layer in layers]
+        ).to(device=device)
+        self.post_attention_norm_weights_fp32 = torch.stack(
+            [layer.post_attention_layernorm.weight.detach().float() for layer in layers]
+        ).to(device=device)
+
+    @torch.no_grad()
+    def forward_packed(
+        self,
+        *,
+        layers: torch.nn.ModuleList,
+        final_norm: torch.nn.Module,
+        token_embeds: torch.Tensor,
+        batch_size: int,
+        positions: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        tokens_per_row = int(token_embeds.shape[1])
+        rows = batch_size * tokens_per_row
+        shape = self.shape
+        hidden_size = shape.hidden_size
+        if token_embeds.ndim != 3 or token_embeds.shape != (
+            batch_size,
+            tokens_per_row,
+            hidden_size,
+        ):
+            raise ValueError("full-batch Predictor embeddings have an invalid shape")
+        elif rows > self.max_rows or batch_size > self.max_batch_size:
+            raise ValueError("full-batch Predictor inputs exceed reserved capacity")
+        elif positions.shape != (rows,) or positions.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError("full-batch Predictor positions must align with rows")
+        elif tokens_per_row not in (2, 4):
+            raise ValueError("full-batch Predictor supports opening W2 and verifier W4")
+        else:
+            hidden_states = token_embeds.reshape(rows, hidden_size)
+        residual = self.residual[:rows]
+        residual.copy_(hidden_states)
+        for layer_index, layer in enumerate(layers):
+            attention = layer.self_attn
+            layer_k_cache = k_cache[layer_index, :batch_size]
+            layer_v_cache = v_cache[layer_index, :batch_size]
+            input_rstd = self.normalize_for_projection(
+                residual,
+                self.input_norm_weights_fp32[layer_index],
+                float(layer.input_layernorm.variance_epsilon),
+                rows,
+            )
+            torch.mm(
+                self.norm_input_bf16[:rows],
+                attention.qkv_proj.weight.T,
+                torch.float32,
+                out=self.qkv_projection_fp32[:rows],
+            )
+            self.qkv_projection_fp32[:rows].mul_(input_rstd)
+            self.qkv_projection_bf16[:rows].copy_(
+                self.qkv_projection_fp32[:rows]
+            )
+            full_batch_qk_norm_rope_store_kernel[
+                (rows, shape.num_q_heads + 2 * shape.num_kv_heads)
+            ](
+                self.qkv_projection_bf16,
+                self.q,
+                attention.rotary_emb.cos_sin_cache,
+                positions,
+                layer_k_cache,
+                layer_v_cache,
+                attention.q_norm.weight,
+                attention.k_norm.weight,
+                layer_k_cache.stride(0),
+                layer_k_cache.stride(1),
+                layer_k_cache.stride(2),
+                layer_k_cache.shape[1],
+                attention.rotary_emb.cos_sin_cache.shape[0],
+                tokens_per_row,
+                shape.head_dim,
+                shape.num_q_heads,
+                shape.num_kv_heads,
+                self.qkv_projection_bf16.shape[1],
+                attention.q_norm.variance_epsilon,
+                num_warps=4,
+            )
+            decode_attention(
+                q=self.q[:rows],
+                tokens_per_row=tokens_per_row,
+                k_cache=layer_k_cache,
+                v_cache=layer_v_cache,
+                positions=positions,
+                attention_output=self.attention_output[:rows],
+            )
+            torch.mm(
+                self.attention_output[:rows],
+                attention.o_proj.weight.T,
+                torch.float32,
+                out=self.projection_fp32[:rows],
+            )
+            self.projection_bf16[:rows].copy_(self.projection_fp32[:rows])
+            self.norm_input_fp32[:rows].copy_(self.projection_bf16[:rows])
+            self.norm_input_fp32[:rows].add_(residual)
+            residual.copy_(self.norm_input_fp32[:rows])
+
+            post_attention_rstd = self.normalize_for_projection(
+                residual,
+                self.post_attention_norm_weights_fp32[layer_index],
+                float(layer.post_attention_layernorm.variance_epsilon),
+                rows,
+            )
+            torch.mm(
+                self.norm_input_bf16[:rows],
+                layer.mlp.gate_up_proj.weight.T,
+                torch.float32,
+                out=self.gate_up_projection_fp32[:rows],
+            )
+            self.gate_up_projection_fp32[:rows].mul_(post_attention_rstd)
+            self.gate_up_projection_bf16[:rows].copy_(
+                self.gate_up_projection_fp32[:rows]
+            )
+            intermediate_size = shape.intermediate_size
+            gate = self.gate_up_projection_bf16[:rows, :intermediate_size]
+            up = self.gate_up_projection_bf16[:rows, intermediate_size:]
+            self.activation_fp32[:rows].copy_(gate)
+            sigmoid = self.gate_up_projection_fp32[:rows, :intermediate_size]
+            sigmoid.copy_(self.activation_fp32[:rows])
+            sigmoid.neg_().exp_().add_(1.0).reciprocal_()
+            self.activation_fp32[:rows].mul_(sigmoid)
+            self.activation_fp32[:rows].mul_(up)
+            self.activation_bf16[:rows].copy_(self.activation_fp32[:rows])
+            torch.mm(
+                self.activation_bf16[:rows],
+                layer.mlp.down_proj.weight.T,
+                torch.float32,
+                out=self.projection_fp32[:rows],
+            )
+            self.projection_bf16[:rows].copy_(self.projection_fp32[:rows])
+            self.norm_input_fp32[:rows].copy_(self.projection_bf16[:rows])
+            self.norm_input_fp32[:rows].add_(residual)
+            residual.copy_(self.norm_input_fp32[:rows])
+        return final_norm(residual).reshape(batch_size, tokens_per_row, hidden_size)
+
+    def normalize_for_projection(
+        self,
+        hidden_states: torch.Tensor,
+        norm_weight_fp32: torch.Tensor,
+        epsilon: float,
+        row_count: int,
+    ) -> torch.Tensor:
+        normalization_fp32 = self.norm_input_fp32[:row_count]
+        normalization_fp32.copy_(hidden_states)
+        normalization_fp32.square_()
+        rstd = self.norm_rstd[:row_count]
+        torch.sum(
+            normalization_fp32,
+            dim=-1,
+            keepdim=True,
+            out=rstd,
+        )
+        rstd.div_(self.shape.hidden_size).add_(epsilon).rsqrt_()
+        normalization_fp32.copy_(hidden_states)
+        normalization_fp32.mul_(norm_weight_fp32)
+        self.norm_input_bf16[:row_count].copy_(normalization_fp32)
+        return rstd
 
 
 def resolve_fused_predictor_layers(

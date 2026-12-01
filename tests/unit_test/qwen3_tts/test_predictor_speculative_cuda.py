@@ -45,11 +45,15 @@ from sglang_omni.models.qwen3_tts.speculative_rng import (
     speculative_uniforms,
     speculative_uniforms_frame_pool,
 )
-from sglang_omni.utils.predictor_layers import MAX_FUSED_ROWS
+from sglang_omni.utils.predictor_layers import (
+    FullBatchPredictorGemm,
+    MAX_FUSED_ROWS,
+)
 from sglang_omni.vendor.sglang.layers import RMSNorm
 from tests.unit_test.qwen3_tts.test_predictor_cuda_graph import (
     DTYPE,
     FUSED_HIDDEN,
+    BF16_GEMM_ROUNDING,
     real_shape_layer,
     real_shape_talker,
 )
@@ -565,6 +569,121 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes(
         atol=2e-2,
         rtol=2e-2,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(("batch_size", "verify_width"), [(3, 2), (3, 4), (64, 2), (64, 4)])
+@torch.inference_mode()
+def test_full_batch_predictor_gemm_matches_tiled_hidden_and_kv(
+    batch_size: int,
+    verify_width: int,
+) -> None:
+    device = torch.device("cuda")
+    torch.manual_seed(286)
+    layers = [real_shape_layer(device) for _ in range(5)]
+    final_norm = RMSNorm(FUSED_HIDDEN, eps=1e-6).to(device=device, dtype=DTYPE)
+    reference = real_shape_talker(device, layers, final_norm, fused=True)
+    fused = reference.predictor_fused_layers
+    assert fused is not None
+    runtime = FullBatchPredictorGemm(
+        fused.shape,
+        layers,
+        64,
+        device,
+        DTYPE,
+    )
+    query_embeddings = torch.randn(
+        (batch_size, verify_width, FUSED_HIDDEN), device=device, dtype=DTYPE
+    )
+    position_values = [
+        [
+            2 + row_index % 7 + query_index
+            if query_index <= row_index % verify_width
+            else -1
+            for query_index in range(verify_width)
+        ]
+        for row_index in range(batch_size)
+    ]
+    positions = torch.tensor(position_values, device=device, dtype=torch.long).reshape(
+        -1
+    )
+    initial_keys = torch.randn_like(reference.predictor_k_cache)
+    initial_values = torch.randn_like(reference.predictor_v_cache)
+    candidate_keys = initial_keys.clone()
+    candidate_values = initial_values.clone()
+    reference.predictor_k_cache.copy_(initial_keys)
+    reference.predictor_v_cache.copy_(initial_values)
+
+    actual = runtime.forward_packed(
+        layers=layers,
+        final_norm=final_norm,
+        token_embeds=query_embeddings,
+        batch_size=batch_size,
+        positions=positions,
+        k_cache=candidate_keys,
+        v_cache=candidate_values,
+    )
+    expected = torch.empty_like(query_embeddings)
+    tile_batch_size = max(1, min(fused.max_rows, MAX_FUSED_ROWS) // verify_width)
+    for row_start in range(0, batch_size, tile_batch_size):
+        row_end = min(batch_size, row_start + tile_batch_size)
+        row_start_flat = row_start * verify_width
+        row_end_flat = row_end * verify_width
+        expected[row_start:row_end].copy_(
+            fused.forward_packed(
+                layers=layers,
+                final_norm=final_norm,
+                token_embeds=query_embeddings[row_start:row_end],
+                batch_size=row_end - row_start,
+                positions=positions[row_start_flat:row_end_flat],
+                k_cache=reference.predictor_k_cache[:, row_start:row_end],
+                v_cache=reference.predictor_v_cache[:, row_start:row_end],
+            )
+        )
+    valid_queries = positions.view(batch_size, verify_width) >= 0
+    hidden_difference = (
+        actual[valid_queries].float() - expected[valid_queries].float()
+    ).abs()
+    torch.testing.assert_close(
+        actual[valid_queries],
+        expected[valid_queries],
+        **BF16_GEMM_ROUNDING,
+        msg=f"maximum valid hidden difference: {hidden_difference.max().item()}",
+    )
+
+    valid_slots = torch.zeros(
+        (batch_size, candidate_keys.shape[2]), device=device, dtype=torch.bool
+    )
+    valid_positions = positions.view(batch_size, verify_width)
+    valid_slots.scatter_(
+        1,
+        valid_positions.clamp_min(0),
+        valid_queries,
+    )
+    changed_cache_slots = valid_slots[None, :, :, None, None].expand_as(candidate_keys)
+    key_difference = (
+        candidate_keys[changed_cache_slots].float()
+        - reference.predictor_k_cache[changed_cache_slots].float()
+    ).abs()
+    value_difference = (
+        candidate_values[changed_cache_slots].float()
+        - reference.predictor_v_cache[changed_cache_slots].float()
+    ).abs()
+    torch.testing.assert_close(
+        candidate_keys[changed_cache_slots],
+        reference.predictor_k_cache[changed_cache_slots],
+        **BF16_GEMM_ROUNDING,
+        msg=f"maximum valid key difference: {key_difference.max().item()}",
+    )
+    torch.testing.assert_close(
+        candidate_values[changed_cache_slots],
+        reference.predictor_v_cache[changed_cache_slots],
+        **BF16_GEMM_ROUNDING,
+        msg=f"maximum valid value difference: {value_difference.max().item()}",
+    )
+    unchanged_cache_slots = ~changed_cache_slots
+    assert torch.equal(candidate_keys[unchanged_cache_slots], initial_keys[unchanged_cache_slots])
+    assert torch.equal(candidate_values[unchanged_cache_slots], initial_values[unchanged_cache_slots])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

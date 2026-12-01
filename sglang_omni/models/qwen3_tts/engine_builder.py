@@ -50,6 +50,8 @@ from sglang_omni.models.qwen3_tts.speculative_draft import (
 )
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     P16_CAPTURE_SEED,
+    P26_COMPONENT_NAMES,
+    P26Component,
     PredictorSpeculativeAuditObserver,
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16WorkerTelemetry
@@ -101,6 +103,42 @@ P16_NUM_CODE_GROUPS = 16
 P16_VOCAB_SIZE = 2048
 P16_CONDITIONAL_MIN_CUDA_VERSION = (12, 8)
 P16_CONDITIONAL_CUDA_VERSION_FALLBACK = "conditional-graph-requires-cuda-12.8"
+P26_COMPONENTS_ENV = "SGLANG_QWEN3_TTS_P26_COMPONENTS"
+
+
+def parse_p26_components(value: str | None) -> frozenset[P26Component]:
+    if value is None or value.strip() == "":
+        return frozenset()
+    else:
+        selected_components: set[P26Component] = set()
+        for component_value in value.split(","):
+            match component_value.strip():
+                case "verifier":
+                    selected_components.add("verifier")
+                case "draft":
+                    selected_components.add("draft")
+                case "heads":
+                    selected_components.add("heads")
+                case _:
+                    raise ValueError(
+                        f"{P26_COMPONENTS_ENV} contains unknown component "
+                        f"{component_value!r}; allowed values are "
+                        f"{sorted(P26_COMPONENT_NAMES)}"
+                    )
+        return frozenset(selected_components)
+
+
+def validate_p26_components(
+    components: frozenset[P26Component],
+    p16_enabled: bool,
+    p16_backend: Literal["host", "conditional"],
+) -> frozenset[P26Component]:
+    if not components or (p16_enabled and p16_backend == "conditional"):
+        return components
+    else:
+        raise ValueError(
+            f"{P26_COMPONENTS_ENV} requires enabled conditional P16 speculation"
+        )
 
 
 def p16_model_fallback_reason(
@@ -436,6 +474,11 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
             p16_backend = "conditional"
         else:
             raise ValueError(f"{P16_BACKEND_ENV} must be host or conditional")
+        p26_components = validate_p26_components(
+            parse_p26_components(os.environ.get(P26_COMPONENTS_ENV)),
+            p16_enabled,
+            p16_backend,
+        )
         resolved_checkpoint_path = Path(checkpoint_dir).resolve()
         telemetry_path = os.environ.get(P16_TELEMETRY_PATH_ENV)
         p16_static_fallback_reason: str | None = None
@@ -539,6 +582,8 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
                 logger.warning(
                     f"P16 enabled but this Qwen3-TTS worker will use native Predictor decoding: {p16_fallback_reason}"
                 )
+        model.configure_code_predictor_p26(p26_components)
+        logger.info("Qwen3-TTS P26 GEMM components: %s", sorted(p26_components))
         if telemetry_path is not None:
             model.code_predictor_p16_telemetry = P16WorkerTelemetry(
                 telemetry_path,

@@ -71,6 +71,7 @@ from sglang_omni.models.qwen3_tts.speculative_draft import P16DraftRuntime
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalPendingSpeculativeFrame,
     ConditionalPredictorRuntime,
+    P26Component,
     PredictorSpeculativeAuditObserver,
     PredictorSpeculativeMixin,
     PredictorSpeculativeOpeningGraph,
@@ -93,6 +94,7 @@ from sglang_omni.sampling.sampler_compile import (
 from sglang_omni.scheduling.types import SchedulerRequest
 from sglang_omni.utils.predictor_layers import (
     ATTENTION_ROWS,
+    FullBatchPredictorGemm,
     MAX_FUSED_ROWS,
     decode_attention,
     resolve_fused_predictor_layers,
@@ -1224,6 +1226,10 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         ] = set()
         self.code_predictor_spec_graph_pool = None
         self.code_predictor_p16_backend: Literal["host", "conditional"] = "host"
+        self.code_predictor_p26_components: frozenset[P26Component] = frozenset()
+        self.code_predictor_p26_full_batch_runtime: (
+            FullBatchPredictorGemm | None
+        ) = None
         self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
         self.code_predictor_spec_conditional_graph_launch_count = 0
         self.code_predictor_spec_lm_head_weights: torch.Tensor | None = None
@@ -2413,6 +2419,12 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             assert (num_tokens, cache_len) == (2, 0), "pair tables hold slots 0 and 1"
             positions = self.predictor_pair_positions[: 2 * batch_size]
             cache_slots = self.predictor_pair_cache_slots[: 2 * batch_size]
+        if batch_size > 1 and self.code_predictor_p26_full_batch_runtime is not None:
+            return self.code_predictor_p26_full_batch_forward(
+                token_embeds=token_embeds,
+                positions=positions,
+                batch_size=batch_size,
+            )
         num_rows = batch_size * num_tokens
         if (
             self.predictor_cutedsl_layers is not None
@@ -2531,6 +2543,14 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
             )
         else:
             pass
+        if batch_size > 1 and self.code_predictor_p26_full_batch_runtime is not None:
+            full_batch_hidden_states = self.code_predictor_p26_full_batch_forward(
+                token_embeds=token_embeds,
+                positions=positions,
+                batch_size=batch_size,
+            )
+            output.copy_(full_batch_hidden_states)
+            return output
         attention = self.code_predictor.model.layers[0].self_attn
         if (
             token_embeds.shape[1]

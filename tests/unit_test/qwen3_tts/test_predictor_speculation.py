@@ -10,6 +10,7 @@ from typing import Literal
 import pytest
 import torch
 
+from sglang_omni.models.qwen3_tts.engine_builder import parse_p26_components
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalCompletionReceipt,
     ConditionalPendingSpeculativeFrame,
@@ -842,6 +843,31 @@ def test_static_head_layout_result_is_not_recomputed_per_frame(monkeypatch) -> N
     reason = PredictorSpeculativeMixin.code_predictor_p16_runtime_fallback_reason
     assert reason(talker) == "unsupported-draft-head-layout"
     assert reason(talker) == "unsupported-draft-head-layout"
+
+
+def test_p26_components_are_opt_in_and_keep_the_batch_one_path() -> None:
+    assert parse_p26_components(None) == frozenset()
+    assert parse_p26_components("") == frozenset()
+    for component in ("verifier", "draft", "heads"):
+        selected_components = parse_p26_components(component)
+        assert selected_components == frozenset((component,))
+        talker = SimpleNamespace(
+            code_predictor_p26_components=selected_components,
+            code_predictor_p16_enabled=True,
+            code_predictor_p16_backend="conditional",
+        )
+        assert not PredictorSpeculativeMixin.code_predictor_p26_enabled_for_batch(
+            talker, component, 1
+        )
+        assert PredictorSpeculativeMixin.code_predictor_p26_enabled_for_batch(
+            talker, component, 2
+        )
+        for other_component in ("verifier", "draft", "heads"):
+            if other_component == component:
+                continue
+            assert not PredictorSpeculativeMixin.code_predictor_p26_enabled_for_batch(
+                talker, other_component, 2
+            )
 
 
 def test_conditional_close_keeps_resources_when_controller_destroy_fails() -> None:
