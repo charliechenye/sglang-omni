@@ -131,6 +131,8 @@ def init_sync_request_build_state(scheduler: OmniScheduler) -> None:
     scheduler.enable_lmcache = False
     scheduler.sliding_window_size = None
     scheduler.chunked_prefill_size = None
+    vars(scheduler).setdefault("chunked_req", None)
+    vars(scheduler).setdefault("_pending_chunked_abort_req", None)
     if not hasattr(scheduler, "max_queued_requests"):
         scheduler.max_queued_requests = None
     if not hasattr(scheduler, "deferred_request_payloads"):
@@ -2006,50 +2008,59 @@ def test_omni_scheduler_abort_marks_running_request_for_finish(monkeypatch) -> N
     assert model_path_ends == [("req-run", "aborted")]
 
 
+@pytest.mark.parametrize(
+    ("enable_async_decode", "enable_overlap", "chunked_owner"),
+    [
+        (False, False, False),
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
 def test_owned_runner_abort_at_batch_boundary_retires_pending_frame_owner(
     monkeypatch: pytest.MonkeyPatch,
+    enable_async_decode: bool,
+    enable_overlap: bool,
+    chunked_owner: bool,
 ) -> None:
-    """An inbox abort drains its owner before native selection can decode it again."""
-    pending_frame = {"owner": "req-a"}
-    feedback = {"req-a": object(), "req-b": object()}
-    req_b_feedback = feedback["req-b"]
+    """Synchronous cancellation resolves before release; async ownership stays deferred."""
+    pending_owner = ["req-a"]
     cleanup_events: list[tuple[str, bool]] = []
     terminal_events: list[tuple[str, bool]] = []
+    release_events: list[tuple[str, bool]] = []
+    detach_events: list[str] = []
+    event_order: list[str] = []
 
     def before_request_cleanup(request_id: str, succeeded: bool) -> None:
         cleanup_events.append((request_id, succeeded))
-        if pending_frame["owner"] == request_id:
-            pending_frame["owner"] = None
-            feedback.pop(request_id)
+        event_order.append("resolve")
+        if pending_owner[0] == request_id:
+            pending_owner[0] = None
         else:
             pass
 
     model_runner = SimpleNamespace(
         requires_scheduler_thread_ownership=lambda: True,
-        can_flush_cache=lambda: pending_frame["owner"] is None,
+        can_flush_cache=lambda: pending_owner[0] is None,
         before_request_cleanup=before_request_cleanup,
-        on_request_terminal=lambda request_id, succeeded: terminal_events.append(
-            (request_id, succeeded)
-        ),
     )
-    req_a = make_abortable_req("req-a", kv=ReqKvInfo())
+
+    def on_request_terminal(request_id: str, succeeded: bool) -> None:
+        terminal_events.append((request_id, succeeded))
+        event_order.append("terminal")
+
+    model_runner.on_request_terminal = on_request_terminal
+    req_a = make_abortable_req("req-a", kv=ReqKvInfo(req_pool_idx=1))
     req_b = make_abortable_req("req-b", kv=ReqKvInfo())
-
-    class ActiveBatch:
-        def __init__(self) -> None:
-            self.reqs = [req_a, req_b]
-            self.batch_is_full = False
-
-        def is_empty(self) -> bool:
-            return not self.reqs
-
-        def filter_batch(self) -> None:
-            self.reqs = [req for req in self.reqs if not req.finished()]
-
-    batch = ActiveBatch()
+    batch = ScheduleBatch(reqs=[req_a, req_b], batch_is_full=False)
+    if chunked_owner:
+        batch.reqs = [req_b]
+    else:
+        pass
     scheduler = object.__new__(OmniScheduler)
     scheduler.running = True
-    scheduler.enable_overlap = False
+    scheduler.enable_overlap = enable_overlap
+    scheduler.enable_async_decode = enable_async_decode
     scheduler.enable_plain_fallback = False
     scheduler.model_runner = model_runner
     scheduler.scheduler_thread_id = threading.get_ident()
@@ -2059,7 +2070,10 @@ def test_owned_runner_abort_at_batch_boundary_retires_pending_frame_owner(
     scheduler.running_batch = batch
     scheduler.cur_batch = batch
     scheduler.last_batch = None
-    scheduler.chunked_req = None
+    scheduler.chunked_req = req_a if chunked_owner else None
+    scheduler._pending_chunked_abort_req = (  # noqa: leading-underscore  # upstream scheduler contract
+        req_a if chunked_owner else None
+    )
     scheduler.waiting_queue = []
     scheduler.inbox = Queue()
     scheduler.outbox = Queue()
@@ -2082,27 +2096,69 @@ def test_owned_runner_abort_at_batch_boundary_retires_pending_frame_owner(
     scheduler.tree_cache = None
     scheduler.pending_batches = lambda: []
     init_sync_request_build_state(scheduler)
+    scheduler.enable_overlap = enable_overlap
+    scheduler.enable_async_decode = enable_async_decode
+
+    def release_kv_cache(request, _cache, *, checkpoint: bool) -> None:
+        release_events.append((request.rid, checkpoint))
+        event_order.append("release")
+
+    def detach_request_data(request) -> None:
+        detach_events.append(request.rid)
+        event_order.append("detach")
+
+    monkeypatch.setattr(omni_scheduler_module, "release_kv_cache", release_kv_cache)
+    monkeypatch.setattr(
+        omni_scheduler_module,
+        "detach_request_data",
+        detach_request_data,
+    )
 
     assert OmniScheduler.recv_requests(scheduler) == []
-    assert req_a.finished()
-    assert not req_b.finished()
-    assert pending_frame["owner"] is None
-    assert feedback == {"req-b": req_b_feedback}
-    assert cleanup_events == [("req-a", False)]
-    assert terminal_events == [("req-a", False)]
+    immediate = not enable_async_decode and not enable_overlap
+    if immediate:
+        assert req_a.finished()
+        assert not req_b.finished()
+        assert pending_owner == [None]
+        assert cleanup_events == [("req-a", False)]
+        assert terminal_events == [("req-a", False)]
+        assert release_events == [("req-a", not chunked_owner)]
+        assert detach_events == ["req-a"]
+        assert scheduler.chunked_req is None
+        assert (
+            scheduler._pending_chunked_abort_req is None
+        )  # noqa: leading-underscore  # upstream scheduler contract
+        assert event_order == ["resolve", "terminal", "release", "detach"]
 
-    def select_batch(_scheduler, running_batch, _last_batch):
-        running_batch.filter_batch()
-        assert [req.rid for req in running_batch.reqs] == ["req-b"]
-        assert all(req.rid in feedback for req in running_batch.reqs)
-        return NextBatchPlan(batch_to_run=running_batch, running_batch=running_batch)
+        def select_batch(_scheduler, running_batch, _last_batch):
+            running_batch.reqs = [
+                request for request in running_batch.reqs if not request.finished()
+            ]
+            return NextBatchPlan(
+                batch_to_run=running_batch,
+                running_batch=running_batch,
+            )
 
-    monkeypatch.setattr(
-        sglang_scheduler_module.Scheduler, "get_next_batch_to_run", select_batch
-    )
-    selected = scheduler.get_next_batch_to_run()
-
-    assert [req.rid for req in selected.reqs] == ["req-b"]
+        monkeypatch.setattr(
+            sglang_scheduler_module.Scheduler,
+            "get_next_batch_to_run",
+            select_batch,
+        )
+        selected_batch = scheduler.get_next_batch_to_run()
+        assert [request.rid for request in selected_batch.reqs] == ["req-b"]
+    else:
+        assert not req_a.finished()
+        assert req_a.to_finish.to_json()["type"] == "abort"
+        assert req_a in batch.reqs
+        assert pending_owner == ["req-a"]
+        assert cleanup_events == []
+        assert terminal_events == []
+        assert release_events == []
+        assert detach_events == []
+        assert scheduler.chunked_req is None
+        assert (
+            scheduler._pending_chunked_abort_req is None
+        )  # noqa: leading-underscore  # upstream scheduler contract
     assert scheduler.aborted_request_ids == {"req-a"}
     assert scheduler.outbox.empty()
 

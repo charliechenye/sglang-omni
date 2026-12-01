@@ -1399,15 +1399,7 @@ class OmniScheduler(Generic[RequestDataT]):
                         IncomingMessage(request_id=timeout_abort.rid, type="abort")
                     )
                 else:
-                    model_runner = self.model_runner
-                    self.abort(
-                        timeout_abort.rid,
-                        defer_running_cleanup=(
-                            self.enable_overlap
-                            or model_runner is None
-                            or not model_runner.requires_scheduler_thread_ownership()
-                        ),
-                    )
+                    self.abort_at_batch_boundary(timeout_abort.rid)
         else:
             pass
         recv_msgs = self.recv_scheduler_messages()
@@ -1417,15 +1409,7 @@ class OmniScheduler(Generic[RequestDataT]):
                 self.running = False
                 break
             elif msg.type == "abort":
-                model_runner = self.model_runner
-                self.abort(
-                    msg.request_id,
-                    defer_running_cleanup=(
-                        self.enable_overlap
-                        or model_runner is None
-                        or not model_runner.requires_scheduler_thread_ownership()
-                    ),
-                )
+                self.abort_at_batch_boundary(msg.request_id)
                 continue
             elif msg.type == "admin":
                 self.tp_admin_results.append(self.run_admin_action_safely(*msg.data))
@@ -1454,6 +1438,16 @@ class OmniScheduler(Generic[RequestDataT]):
                 pass
 
         return new_reqs
+
+    def abort_at_batch_boundary(self, request_id: str) -> None:
+        model_runner = self.model_runner
+        immediate = (
+            model_runner is not None
+            and model_runner.requires_scheduler_thread_ownership()
+            and not self.enable_overlap
+            and not self.enable_async_decode
+        )
+        self.abort(request_id, defer_running_cleanup=not immediate)
 
     def recv_scheduler_messages(self) -> list[IncomingMessage]:
         if self.tp_size == 1:
@@ -4264,7 +4258,24 @@ class OmniScheduler(Generic[RequestDataT]):
                     self.beam_coordinator.abort_group(req)
                 else:
                     pass
-                self.release_request_kv_cache(req)
+                chunked_request = self.chunked_req
+                pending_chunked_abort_request = (
+                    self._pending_chunked_abort_req  # noqa: leading-underscore  # upstream scheduler contract
+                )
+                is_chunked_request = (
+                    req is chunked_request or req is pending_chunked_abort_request
+                )
+                if req is chunked_request:
+                    self.chunked_req = None
+                else:
+                    pass
+                if req is pending_chunked_abort_request:
+                    self._pending_chunked_abort_req = (
+                        None  # noqa: leading-underscore  # upstream scheduler contract
+                    )
+                else:
+                    pass
+                self.release_request_kv_cache(req, checkpoint=not is_chunked_request)
                 detach_request_data(req)
         else:
             pass
@@ -4952,8 +4963,9 @@ class OmniScheduler(Generic[RequestDataT]):
         self, request_id: str, batch_to_abort: ScheduleBatch | None = None
     ) -> list[Req]:
         """Include a failed batch even when it has not been published to the loop."""
-        matches = []
+        matches: list[Req] = []
         seen: set[int] = set()
+        candidate_requests: list[Req] = []
         for batch in (
             self.running_batch,
             self.cur_batch,
@@ -4965,21 +4977,26 @@ class OmniScheduler(Generic[RequestDataT]):
                 continue
             else:
                 pass
-            for req in batch.reqs:
-                if req.rid != request_id or id(req) in seen:
-                    continue
+            candidate_requests.extend(batch.reqs)
+        if self.chunked_req is not None:
+            candidate_requests.append(self.chunked_req)
+        else:
+            pass
+        for req in candidate_requests:
+            if req.rid != request_id or id(req) in seen:
+                continue
+            else:
+                pass
+            seen.add(id(req))
+            matches.append(req)
+            if not req.finished():
+                if req.to_finish is None:
+                    req.to_finish = FINISH_ABORT()
                 else:
                     pass
-                seen.add(id(req))
-                matches.append(req)
-                if not req.finished():
-                    if req.to_finish is None:
-                        req.to_finish = FINISH_ABORT()
-                    else:
-                        pass
-                    req.update_finish_state()
-                else:
-                    pass
+                req.update_finish_state()
+            else:
+                pass
         return matches
 
     def run_abort_callback(self, request_id: str) -> None:
@@ -5008,12 +5025,12 @@ class OmniScheduler(Generic[RequestDataT]):
             return exc
         return None
 
-    def release_request_kv_cache(self, req: Req) -> None:
+    def release_request_kv_cache(self, req: Req, *, checkpoint: bool = True) -> None:
         if not req.kv.holds_kv and not req.kv.holds_mamba:
             return
         else:
             pass
-        release_kv_cache(req, self.tree_cache, checkpoint=True)
+        release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     # note (0xtoward): with autograd on, writes to reused buffers leak every step.
     @DynamicGradMode()
