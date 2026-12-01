@@ -304,7 +304,7 @@ Models that take camera input during a session, such as MiniCPM-o and the Qwen3-
 
 ### Turn detection and interruption
 
-Turn-based sessions may use client commits, `server_vad`, or semantic VAD when the deployment provides it. For barge-in, stop queued playback and ignore later audio deltas for the canceled response. If the listener heard only part of the reply, send the model-specific truncate event so conversation history matches what was played.
+Turn-based sessions may use client commits, `server_vad`, or semantic VAD when the deployment provides it. In the streaming Cascade, speech start pauses playback tentatively; an empty final transcript resumes the same response, while a non-empty transcript associated with that speech confirms interruption. Lossless recovery requires a client that retains queued PCM and handles SGLang's pause and resume events; the Cascade frontend supports them. Other turn-based endpoints may cancel immediately on speech start. If the listener heard only part of a reply, send the model-specific truncate event so conversation history matches what was played.
 
 ## Memory and Concurrency
 

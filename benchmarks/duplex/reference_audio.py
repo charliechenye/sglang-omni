@@ -424,6 +424,10 @@ def analyze_variant(
                             cursor + len(audio_samples), len(playout)
                         )
                         if stop_sample_index > cursor:
+                            if first_audio_s is None:
+                                first_audio_s = cursor / out_rate
+                            else:
+                                pass
                             playout[cursor:stop_sample_index] = audio_samples[
                                 : stop_sample_index - cursor
                             ]
@@ -498,6 +502,10 @@ def analyze_variant(
                         start_sample_index + len(pcm16), len(playout)
                     )
                     if stop_sample_index > start_sample_index:
+                        if first_audio_s is None:
+                            first_audio_s = start_sample_index / rate
+                        else:
+                            pass
                         playout[start_sample_index:stop_sample_index] = pcm16[
                             : stop_sample_index - start_sample_index
                         ]
@@ -506,11 +514,6 @@ def analyze_variant(
                     cursor = start_sample_index + len(pcm16)
                 chunks["in_window"] += 1
                 chunks["in_window_samples"] += len(pcm16)
-                first_audio_s = (
-                    start_sample_index / rate
-                    if first_audio_s is None
-                    else first_audio_s
-                )
                 last_audio_s = at(time_s)
             else:
                 pass

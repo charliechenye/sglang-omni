@@ -27,6 +27,7 @@ from sglang_omni.models.streaming_cascade.generators import (
 )
 from sglang_omni.proto.session import TimedChunk
 from sglang_omni.proto.streams import (
+    COMMIT,
     INTERRUPT,
     MESSAGES,
     PCM_F32,
@@ -426,25 +427,26 @@ async def test_speech_over_the_first_prompt_joins_the_utterances_as_a_plain_repl
 
 
 @pytest.mark.asyncio
-async def test_a_confirmed_utterance_waits_for_delivery_before_the_next_prompt():
+async def test_a_manual_utterance_waits_for_the_active_reply_to_finish():
     dialog = speech_dialog()
     outputs = await drain(
         dialog,
         [
             transcript_chunk("question", True),
             speech_call(),
-            transcript_chunk("next", True),
+            control_chunk(COMMIT, t_start_ms=120),
+            transcript_chunk("next", True, utterance_end_ms=120),
         ],
     )
     assert len(prompts(outputs)) == 1
-    outputs = await drain(dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=0)])
-    [prompt] = prompts(outputs)
+    assert INTERRUPT not in turn_events(outputs)
+    assert TURN_INTERRUPTED not in turn_events(outputs)
+
+    outputs += await drain(dialog, [control_chunk(TURN_DONE, turn=1)])
+    [prompt] = prompts(outputs)[1:]
     assert prompt[-1].content == "next"
-    assert answers(prompt)["call_1"] == {
-        "status": "interrupted",
-        "heard_prefix": "",
-    }
-    assert turn_events(outputs) == [(TURN_STARTED, 2)]
+    assert answers(prompt)["call_1"] == COMPLETED
+    assert turn_events(outputs)[-2:] == [(TURN_QUEUED, 2), (TURN_STARTED, 2)]
 
 
 @pytest.mark.asyncio

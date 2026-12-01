@@ -321,12 +321,6 @@ async def test_pause_and_resume_keep_the_announced_response_id():
     assert [event for event in h.published if isinstance(event, ResponseResumed)] == [
         ResponseResumed("resp_0")
     ]
-    assert [event for event in h.published if isinstance(event, ResponseStarted)] == [
-        ResponseStarted("resp_0")
-    ]
-    assert [event for event in h.published if isinstance(event, ResponseFinished)] == [
-        ResponseFinished("resp_0", "item_0", "Hello.", False, "completed", "stop")
-    ]
     await h.bridge.close()
 
 

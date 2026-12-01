@@ -4456,61 +4456,6 @@ def test_playback_truncation_accounting_zero_audio_and_eos_guards(
     assert len(floor_records) == 1
     assert floor_records[0].audio_end_milliseconds == 100
 
-    paused_buffer = PlaybackTimelineBuffer(1000)
-    paused_buffer.append_audio(
-        0.0,
-        np.ones(500, dtype=np.float32),
-        response_id="resp_paused",
-        item_id="item_paused",
-    )
-    prefix_samples = paused_buffer.render_interval(0, 200)
-    paused_buffer.pause_response("resp_paused", 0.2)
-    pause_silence_samples = paused_buffer.render_interval(200, 400)
-    paused_buffer.append_audio(
-        0.25,
-        np.full(100, 2.0, dtype=np.float32),
-        response_id="resp_paused",
-        item_id="item_paused",
-    )
-    paused_buffer.render_interval(400, 500)
-    paused_buffer.resume_response("resp_paused", 0.5)
-    resumed_audio_samples = paused_buffer.render_interval(500, 900)
-    assert np.all(prefix_samples == 1.0)
-    assert not np.any(pause_silence_samples)
-    assert paused_buffer.played_samples_by_item_id["item_paused"] == 600
-    assert np.all(resumed_audio_samples[:300] == 1.0)
-    assert np.all(resumed_audio_samples[300:] == 2.0)
-
-    cancelled_pause_buffer = PlaybackTimelineBuffer(1000)
-    cancelled_pause_buffer.append_audio(
-        0.0,
-        np.ones(500, dtype=np.float32),
-        response_id="resp_cancelled_pause",
-        item_id="item_cancelled_pause",
-    )
-    cancelled_pause_buffer.render_interval(0, 200)
-    cancelled_pause_buffer.pause_response("resp_cancelled_pause", 0.2)
-    cancelled_pause_buffer.render_interval(200, 400)
-    cancelled_pause_buffer.append_audio(
-        0.25,
-        np.full(100, 2.0, dtype=np.float32),
-        response_id="resp_cancelled_pause",
-        item_id="item_cancelled_pause",
-    )
-    cancelled_pause_buffer.render_interval(400, 500)
-    cancelled_records = cancelled_pause_buffer.cancel_unplayed(
-        0.5,
-        target_response_id="resp_cancelled_pause",
-        target_item_id="item_cancelled_pause",
-    )
-    assert len(cancelled_records) == 1
-    assert cancelled_records[0].audio_end_milliseconds == 200
-    assert cancelled_pause_buffer.cancelled_unplayed_samples == 400
-    assert (
-        "resp_cancelled_pause"
-        not in cancelled_pause_buffer.paused_at_sample_index_by_response_id
-    )
-
     zero_buffer = PlaybackTimelineBuffer(24000)
     assert (
         zero_buffer.cancel_unplayed(

@@ -293,42 +293,43 @@ class WindowEligibility(AudioFixture):
         self.assertTrue(record["boundary"]["playout_active_at_T"])
         self.assertAlmostEqual(record["boundary"]["queued_audio_cropped_s"], 0.15)
 
-        trace = make_session_trace(
-            self.pcm,
-            audio_deltas=[
-                (0.05, make_constant_pcm(0.2, SAMPLE_RATE, 1)),
-                (0.15, make_constant_pcm(0.05, SAMPLE_RATE, 2)),
-            ],
+    def test_turn_based_pause_preserves_played_audio_and_cancels_queued_audio(
+        self,
+    ) -> None:
+        def event(
+            offset_s: float, kind: str, **fields: JsonValue
+        ) -> dict[str, JsonValue]:
+            return {
+                "direction": "receive",
+                "time_s": TRACE_ORIGIN_S + offset_s,
+                "event": {"type": kind, **fields},
+            }
+
+        base = list(
+            map(
+                json.loads,
+                make_session_trace(
+                    self.pcm,
+                    audio_deltas=[
+                        (0.05, make_constant_pcm(0.2, SAMPLE_RATE, 1)),
+                        (0.15, make_constant_pcm(0.05, SAMPLE_RATE, 2)),
+                    ],
+                ).splitlines(),
+            )
         )
-        records = list(map(json.loads, trace.splitlines()))
-        records.extend(
-            [
-                {
-                    "direction": "receive",
-                    "time_s": TRACE_ORIGIN_S + 0.1,
-                    "event": {
-                        "type": "sglang.response.paused",
-                        "response_id": "r1",
-                    },
-                },
-                {
-                    "direction": "receive",
-                    "time_s": TRACE_ORIGIN_S + 0.25,
-                    "event": {
-                        "type": "sglang.response.resumed",
-                        "response_id": "r1",
-                    },
-                },
-            ]
-        )
-        turn_based_trace = "".join(
-            json.dumps(record) + "\n"
-            for record in sorted(records, key=lambda record: record["time_s"])
-        )
-        record, _, out = self.analyze(
-            self.pcm,
-            turn_based_trace,
-            trace_format=TraceFormat.TURN_BASED_PCM16,
+
+        def analyze(events: list[dict[str, JsonValue]]):
+            trace = "".join(
+                json.dumps(row) + "\n"
+                for row in sorted([*base, *events], key=lambda row: row["time_s"])
+            )
+            return self.analyze(
+                self.pcm, trace, trace_format=TraceFormat.TURN_BASED_PCM16
+            )
+
+        paused = event(0.1, "sglang.response.paused", response_id="r1")
+        record, _, out = analyze(
+            [paused, event(0.25, "sglang.response.resumed", response_id="r1")]
         )
         expect = np.zeros(8000, "<i2")
         expect[800:1600] = 1
@@ -337,44 +338,53 @@ class WindowEligibility(AudioFixture):
         np.testing.assert_array_equal(out, expect)
         self.assertEqual(record["output"]["barge_in_cuts"], 0)
 
-        cancelled_records = [
-            item
-            for item in records
-            if item["event"].get("type")
-            not in ("sglang.response.paused", "sglang.response.resumed")
-        ]
-        cancelled_records.extend(
+        record, _, out = analyze(
             [
-                {
-                    "direction": "receive",
-                    "time_s": TRACE_ORIGIN_S + 0.1,
-                    "event": {
-                        "type": "sglang.response.paused",
-                        "response_id": "r1",
-                    },
-                },
-                {
-                    "direction": "receive",
-                    "time_s": TRACE_ORIGIN_S + 0.15,
-                    "event": {
-                        "type": "response.done",
-                        "response": {"id": "r1", "status": "cancelled"},
-                    },
-                },
+                paused,
+                event(
+                    0.16, "response.done", response={"id": "r1", "status": "cancelled"}
+                ),
             ]
-        )
-        cancelled_trace = "".join(
-            json.dumps(item) + "\n"
-            for item in sorted(cancelled_records, key=lambda item: item["time_s"])
-        )
-        record, _, out = self.analyze(
-            self.pcm,
-            cancelled_trace,
-            trace_format=TraceFormat.TURN_BASED_PCM16,
         )
         expect[1600:] = 0
         np.testing.assert_array_equal(out, expect)
         self.assertEqual(record["output"]["barge_in_cuts"], 1)
+
+    def test_first_playout_starts_when_paused_audio_is_actually_resumed(self) -> None:
+        def event(offset_s: float, kind: str) -> dict[str, JsonValue]:
+            return {
+                "direction": "receive",
+                "time_s": TRACE_ORIGIN_S + offset_s,
+                "event": {"type": kind, "response_id": "r1"},
+            }
+
+        for audio_at_s, expected_start_s in ((0.15, 0.25), (0.3, 0.3)):
+            with self.subTest(audio_at_s=audio_at_s):
+                trace = make_session_trace(
+                    self.pcm,
+                    audio_deltas=[
+                        (audio_at_s, make_constant_pcm(0.05, SAMPLE_RATE, 5))
+                    ],
+                )
+                records = [
+                    *map(json.loads, trace.splitlines()),
+                    event(0.1, "sglang.response.paused"),
+                    event(0.25, "sglang.response.resumed"),
+                ]
+                trace = "".join(
+                    json.dumps(row) + "\n"
+                    for row in sorted(records, key=lambda row: row["time_s"])
+                )
+                record, _, out = self.analyze(
+                    self.pcm, trace, trace_format=TraceFormat.TURN_BASED_PCM16
+                )
+                start_sample = round(expected_start_s * SAMPLE_RATE)
+                self.assertAlmostEqual(
+                    record["output"]["first_playout_start_s"], expected_start_s
+                )
+                self.assertEqual(record["output"]["packets_in_window"], 1)
+                self.assertFalse(np.any(out[:start_sample]))
+                self.assertTrue(np.all(out[start_sample : start_sample + 800] == 5))
 
     def test_native_rate_resampled_to_exact_input_count(self) -> None:
         pcm = make_input_pcm(7999)

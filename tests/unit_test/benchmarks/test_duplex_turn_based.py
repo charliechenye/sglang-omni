@@ -1134,59 +1134,45 @@ def test_reconstruction_cuts_playout_at_a_cancelled_response(
 def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
     tmp_path: Path,
 ) -> None:
-    records = [
+    def receive(time_s: float, kind: str, **fields: JsonValue) -> dict[str, JsonValue]:
+        return {
+            "direction": "receive",
+            "time_s": time_s,
+            "event": {"type": kind, **fields},
+        }
+
+    sends = [
         record
         for record in reconstruction_records("completed")
         if record["direction"] == "send"
     ]
-    records.extend(
-        [
-            {
-                "direction": "receive",
-                "time_s": 10.5,
-                "event": {
-                    "type": "response.output_audio.delta",
-                    "response_id": "resp_0",
-                    "delta": encode(samples(2400, 1)),
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.51,
-                "event": {
-                    "type": "sglang.response.paused",
-                    "response_id": "resp_0",
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.6,
-                "event": {
-                    "type": "response.output_audio.delta",
-                    "response_id": "resp_0",
-                    "delta": encode(samples(600, 3)),
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.71,
-                "event": {
-                    "type": "sglang.response.resumed",
-                    "response_id": "resp_0",
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.8,
-                "event": {
-                    "type": "response.output_audio.delta",
-                    "response_id": "resp_0",
-                    "delta": encode(samples(2400, 2)),
-                },
-            },
-        ]
-    )
-    write_trace(tmp_path / "continuous.jsonl", records)
+    paused_audio = [
+        receive(
+            10.5,
+            "response.output_audio.delta",
+            response_id="resp_0",
+            delta=encode(samples(2400, 1)),
+        ),
+        receive(10.51, "sglang.response.paused", response_id="resp_0"),
+        receive(
+            10.55,
+            "response.output_audio.delta",
+            response_id="resp_0",
+            delta=encode(samples(600, 3)),
+        ),
+    ]
+    resumed_records = [
+        *sends,
+        *paused_audio,
+        receive(10.71, "sglang.response.resumed", response_id="resp_0"),
+        receive(
+            10.8,
+            "response.output_audio.delta",
+            response_id="resp_0",
+            delta=encode(samples(2400, 2)),
+        ),
+    ]
+    write_trace(tmp_path / "continuous.jsonl", resumed_records)
 
     summary = reconstruct_output(tmp_path, profile=TURN_BASED)
 
@@ -1215,46 +1201,16 @@ def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
     assert (media[:2400] == 1).all()
     assert (media[2400:3000] == 3).all() and (media[3000:] == 2).all()
 
-    records = [record for record in records if record["direction"] == "send"]
-    records.extend(
-        [
-            {
-                "direction": "receive",
-                "time_s": 10.5,
-                "event": {
-                    "type": "response.output_audio.delta",
-                    "response_id": "resp_0",
-                    "delta": encode(samples(2400, 1)),
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.51,
-                "event": {
-                    "type": "sglang.response.paused",
-                    "response_id": "resp_0",
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.55,
-                "event": {
-                    "type": "response.output_audio.delta",
-                    "response_id": "resp_0",
-                    "delta": encode(samples(600, 3)),
-                },
-            },
-            {
-                "direction": "receive",
-                "time_s": 10.6,
-                "event": {
-                    "type": "response.done",
-                    "response": {"id": "resp_0", "status": "cancelled"},
-                },
-            },
-        ]
-    )
-    write_trace(tmp_path / "continuous.jsonl", records)
+    cancelled_records = [
+        *sends,
+        *paused_audio,
+        receive(
+            10.6,
+            "response.done",
+            response={"id": "resp_0", "status": "cancelled"},
+        ),
+    ]
+    write_trace(tmp_path / "continuous.jsonl", cancelled_records)
 
     summary = reconstruct_output(tmp_path, profile=TURN_BASED)
 

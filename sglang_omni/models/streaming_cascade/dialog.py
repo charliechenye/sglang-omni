@@ -451,8 +451,13 @@ class Dialog(StreamComponent):
             assert not self.pending_input_boundaries or isinstance(
                 boundary, (int, float)
             ), "final transcript is missing its utterance boundary"
+            confirmed_barge_in = False
             if isinstance(boundary, (int, float)):
                 boundary_ms = float(boundary)
+                confirmed_barge_in = bool(
+                    self.pending_input_boundaries
+                    and self.pending_input_boundaries[0] <= boundary_ms
+                )
                 while (
                     self.pending_input_boundaries
                     and self.pending_input_boundaries[0] <= boundary_ms
@@ -479,7 +484,7 @@ class Dialog(StreamComponent):
                 else:
                     pass
             else:
-                if self.reply is not None:
+                if confirmed_barge_in and self.reply is not None:
                     self.interrupt_reply()
                 else:
                     pass

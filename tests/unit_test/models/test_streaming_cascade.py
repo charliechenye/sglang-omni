@@ -690,10 +690,12 @@ async def test_a_reply_interrupted_before_any_audio_leaves_no_answer():
         dialog,
         [
             transcript_chunk("I tried several times,", True),
-            control_chunk(SPEECH_STARTED, t_ms=0),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=500),
+            transcript_chunk(
+                "and this is my fourth attempt.", True, utterance_end_ms=500
+            ),
             control_chunk(REPLY_DELIVERED, turn=1, audio_ms=0),
-            control_chunk(SPEECH_STOPPED),
-            transcript_chunk("and this is my fourth attempt.", True),
             text_chunk("Sorry to hear that.", 2),
             control_chunk(TURN_DONE, turn=2),
         ],
@@ -773,22 +775,22 @@ async def test_utterances_over_unheard_replies_in_a_row_join_one_user_message():
             ),
             control_chunk(TURN_DONE, turn=1),
             transcript_chunk("second", True),
-            control_chunk(SPEECH_STARTED, t_ms=0),
+            control_chunk(SPEECH_STARTED, t_ms=100),
             control_chunk(REPLY_DELIVERED, turn=2, audio_ms=0),
-            control_chunk(SPEECH_STOPPED),
-            transcript_chunk("third", True),
-            control_chunk(SPEECH_STARTED, t_ms=0),
+            control_chunk(SPEECH_STOPPED, t_ms=200),
+            transcript_chunk("third", True, utterance_end_ms=200),
+            control_chunk(SPEECH_STARTED, t_ms=300),
             control_chunk(REPLY_DELIVERED, turn=3, audio_ms=0),
-            control_chunk(SPEECH_STOPPED),
-            transcript_chunk("fourth", True),
+            control_chunk(SPEECH_STOPPED, t_ms=400),
+            transcript_chunk("fourth", True, utterance_end_ms=400),
             text_chunk("Reply four.", 4),
             lambda: dialog.control(
                 control_chunk(REPLY_PROGRESS, turn=4, text_end=11, audio_ms=1000)
             ),
-            control_chunk(SPEECH_STARTED, t_ms=0),
+            control_chunk(SPEECH_STARTED, t_ms=500),
             control_chunk(REPLY_DELIVERED, turn=4, audio_ms=1000),
-            control_chunk(SPEECH_STOPPED),
-            transcript_chunk("fifth", True),
+            control_chunk(SPEECH_STOPPED, t_ms=600),
+            transcript_chunk("fifth", True, utterance_end_ms=600),
         ],
     )
     system = ("system", dialog.config.system_prompt)
@@ -996,20 +998,23 @@ async def test_a_reply_that_finished_stays_whole_without_a_truncate():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "resumed, note, history",
+    "reply, ending, note, history",
     [
         (
-            "before_the_reply_opens",
+            "before_its_audio",
+            SPEECH_STOPPED,
             "",
-            [("user", "Ten companies.")],
+            [("user", "Ten companies. That let you teach English online.")],
         ),
         (
             "before_its_audio",
+            COMMIT,
             "",
             [("user", "Ten companies. That let you teach English online.")],
         ),
         (
             "after_its_first_sentence",
+            SPEECH_STOPPED,
             f" {CUT_REPLY_NOTE}",
             [
                 ("user", "Ten companies."),
@@ -1019,71 +1024,64 @@ async def test_a_reply_that_finished_stays_whole_without_a_truncate():
         ),
     ],
 )
-async def test_speech_that_resumes_after_the_utterance_ended_waits_for_its_final_transcript(
-    resumed, note, history
+async def test_speech_over_a_reply_waits_for_the_final_transcript(
+    reply, ending, note, history
 ):
     dialog = build({"kind": "dialog"})
-    question = transcript_chunk("Ten companies.", True)
     speech = control_chunk(SPEECH_STARTED, t_ms=1800)
-    reply = {
-        "before_the_reply_opens": [speech, question],
+    end_boundary = (
+        control_chunk(COMMIT, t_start_ms=4000)
+        if ending == COMMIT
+        else control_chunk(SPEECH_STOPPED, t_ms=4000)
+    )
+    reply_outputs = {
         "before_its_audio": [
-            question,
             text_chunk(REPLY, 1),
             speech,
+            end_boundary,
+            transcript_chunk(
+                "That let you teach English online.", True, utterance_end_ms=4000
+            ),
             control_chunk(REPLY_DELIVERED, turn=1, audio_ms=0),
         ],
         "after_its_first_sentence": [
-            question,
             text_chunk(REPLY, 1),
             lambda: dialog.control(
                 control_chunk(REPLY_PROGRESS, turn=1, text_end=8, audio_ms=1000)
             ),
             speech,
+            end_boundary,
+            transcript_chunk(
+                "That let you teach English online.", True, utterance_end_ms=4000
+            ),
             control_chunk(REPLY_DELIVERED, turn=1, audio_ms=1000),
         ],
-    }[resumed]
+    }[reply]
     outputs = await drain(
         dialog,
         [
             control_chunk(SPEECH_STARTED, t_ms=0),
             control_chunk(SPEECH_STOPPED, t_ms=1000),
-            *reply,
-            control_chunk(SPEECH_STOPPED, t_ms=4000),
-            transcript_chunk(
-                "That let you teach English online.", True, utterance_end_ms=4000
-            ),
+            transcript_chunk("Ten companies.", True, utterance_end_ms=1000),
+            *reply_outputs,
         ],
     )
-    if resumed == "before_the_reply_opens":
-        assert [control_type(output) for output in outputs if output.turn == 1] == [
-            TURN_QUEUED,
-            TURN_STARTED,
-            None,
-        ]
-        assert [control_type(output) for output in outputs if output.turn == 2] == [
-            TURN_QUEUED
-        ]
-    else:
-        assert [control_type(output) for output in outputs if output.turn == 1] == [
-            TURN_QUEUED,
-            TURN_STARTED,
-            None,
-            REPLY_PAUSED,
-            INTERRUPT,
-            TURN_INTERRUPTED,
-        ]
-        assert [control_type(output) for output in outputs if output.turn == 2] == [
-            TURN_QUEUED,
-            TURN_STARTED,
-            None,
-        ]
+    assert [control_type(output) for output in outputs if output.turn == 1] == [
+        TURN_QUEUED,
+        TURN_STARTED,
+        None,
+        REPLY_PAUSED,
+        INTERRUPT,
+        TURN_INTERRUPTED,
+    ]
+    assert [control_type(output) for output in outputs if output.turn == 2] == [
+        TURN_QUEUED,
+        TURN_STARTED,
+        None,
+    ]
     assert [
         (message.role, message.content) for message in messages_of(outputs[-1])
-    ] == [
-        ("system", dialog.config.system_prompt + note),
-        *history,
-    ]
+    ] == [("system", dialog.config.system_prompt + note), *history]
 
 
 @pytest.mark.asyncio
@@ -1095,7 +1093,7 @@ async def test_a_reply_opens_once_the_speech_of_its_utterance_ended(end):
         [
             control_chunk(SPEECH_STARTED, t_ms=0),
             control_chunk(end, t_ms=1000),
-            transcript_chunk("question", True),
+            transcript_chunk("question", True, utterance_end_ms=1000),
             text_chunk("Hello world.", 1),
             control_chunk(TURN_DONE, turn=1),
         ],
