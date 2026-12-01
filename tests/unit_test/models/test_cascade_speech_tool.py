@@ -210,19 +210,23 @@ async def test_what_was_heard_keeps_rewriting_the_answer_later_prompts_read():
     ]
     assert answers(dialog.messages)["call_1"]["heard_prefix"] == ""
 
-    await drain(dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=2300)])
+    outputs = await drain(
+        dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=2300)]
+    )
     assert answers(dialog.messages)["call_1"] == {
         "status": "interrupted",
         "heard_prefix": "One two.\nThree four.",
     }
-
-    outputs = await drain(dialog, [transcript_chunk("next", True)])
     assert answers(prompts(outputs)[0])["call_1"]["heard_prefix"] == (
         "One two.\nThree four."
     )
-    # A report that arrives after the next reply began still reaches the prompts after it.
+
     await drain(dialog, [control_chunk(TRUNCATE, turn=1, t_ms=1200)])
     assert answers(dialog.messages)["call_1"]["heard_prefix"] == "One two."
+    await drain(dialog, [transcript_chunk("next", True)])
+    outputs = await drain(dialog, [control_chunk(TURN_DONE, turn=2)])
+    # A report that arrives after the next reply began still reaches later prompts.
+    assert answers(prompts(outputs)[0])["call_1"]["heard_prefix"] == "One two."
     assert json.loads(dialog.messages[2].tool_calls[0].function.arguments) == {
         "text": SPEECH
     }

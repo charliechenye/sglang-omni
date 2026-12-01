@@ -134,15 +134,13 @@ class DeliveryPacer:
 
     def pop_ready_unsent(self) -> Budgeted | None:
         for index, (output, size) in enumerate(self.unsent):
-            if not self.is_pause_held(output) and (
-                index == 0 or output.kind == "control"
-            ):
+            if self.is_pause_held(output):
+                continue
+            elif index == 0 or output.kind == "control":
                 del self.unsent[index]
                 return output, size
-            elif not self.is_pause_held(output):
-                break
             else:
-                pass
+                break
         return None
 
     def sent(self, output: OutputChunk) -> None:

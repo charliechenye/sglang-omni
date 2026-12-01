@@ -137,6 +137,33 @@ def profile_config(profile: str) -> StreamingCascadePipelineConfig:
 
 @pytest.mark.asyncio
 async def test_overlapping_inputs_resolve_in_order_and_cancel_cannot_be_resumed():
+    resumed = build({"kind": "dialog"})
+    resumed_outputs = await drain(
+        resumed,
+        [
+            transcript_chunk("question", True),
+            text_chunk("Original answer.", 1),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=150),
+        ],
+    )
+    assert REPLY_RESUMED not in [control_type(output) for output in resumed_outputs]
+    resumed_history = history(resumed)
+    resumed_outputs += await drain(
+        resumed, [transcript_chunk(" \n", True, utterance_end_ms=150)]
+    )
+    assert [control_type(output) for output in resumed_outputs].count(REPLY_PAUSED) == 1
+    assert [control_type(output) for output in resumed_outputs].count(
+        REPLY_RESUMED
+    ) == 1
+    assert not any(
+        control_type(output) in (INTERRUPT, TURN_INTERRUPTED, TURN_EMPTY)
+        for output in resumed_outputs
+    )
+    assert len(prompts(resumed_outputs)) == 1
+    assert history(resumed) == resumed_history == [("user", "question")]
+    assert resumed.reply == ["Original answer."] and resumed.reply_turn == 1
+
     dialog = build({"kind": "dialog"})
     outputs = await drain(
         dialog,
@@ -608,7 +635,7 @@ async def test_an_utterance_waiting_when_its_reply_is_interrupted_hears_what_was
         # note (luojiaxuan): The user is still speaking when the second reply begins, so it ends before its first text.
         stop = [control_chunk(SPEECH_STARTED, t_ms=0)]
         second = [control_chunk(REPLY_DELIVERED, turn=2, audio_ms=0)]
-        rest = [control_chunk(SPEECH_STOPPED)]
+        rest = [control_chunk(SPEECH_STOPPED, t_ms=1500)]
     outputs = await drain(
         dialog,
         [
@@ -621,7 +648,11 @@ async def test_an_utterance_waiting_when_its_reply_is_interrupted_hears_what_was
             *second,
             control_chunk(TRUNCATE, turn=1, t_ms=heard_ms),
             *rest,
-            transcript_chunk("third", True),
+            (
+                transcript_chunk("third", True, utterance_end_ms=1500)
+                if interrupt == SPEECH_STARTED
+                else transcript_chunk("third", True)
+            ),
         ],
     )
     system = ("system", dialog.config.system_prompt)

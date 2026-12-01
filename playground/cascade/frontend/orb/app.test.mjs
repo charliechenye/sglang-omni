@@ -9,7 +9,6 @@ const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8").rep
 // The settings panel is the realtime page's module, served under this page's path by playground/cascade/app.py.
 const settingsSource = readFileSync(new URL("../../../realtime/frontend/orb/settings.js", import.meta.url), "utf8");
 const pageSource = readFileSync(new URL("./index.html", import.meta.url), "utf8");
-const workletSource = readFileSync(new URL("./worklet.js", import.meta.url), "utf8");
 
 // The page with a settings panel that answers the given session options; locks records what the page asked the panel to lock
 // and panelOptions what it constructed the panel with.
@@ -140,52 +139,4 @@ test("the page sends only output_modalities while the panel is empty and the cho
     audio: { input: { turn_detection: { type: "semantic_vad", eagerness: "high" } } },
     sglang: { sampling: { temperature: 0.2, max_new_tokens_per_unit: 128 } },
   });
-});
-
-test("playback pauses on the next sample, accepts audio while paused, and resumes exactly there", () => {
-  const processors = {};
-  const context = vm.createContext({
-    sampleRate: 100,
-    AudioWorkletProcessor: class {
-      constructor() {
-        this.port = { onmessage: null, messages: [], postMessage(message) { this.messages.push(message); } };
-      }
-    },
-    registerProcessor: (name, processor) => { processors[name] = processor; },
-  });
-  vm.runInContext(workletSource, context);
-  const playback = new processors["playback-processor"]({ processorOptions: { initialSamples: 1 } });
-  const process = (count) => {
-    const output = new Float32Array(count);
-    playback.process([], [[output]]);
-    return [...output];
-  };
-
-  playback.port.onmessage({ data: { type: "push", responseId: "resp_1", samples: Float32Array.from([0.1, 0.2, 0.3]) } });
-  assert.deepEqual(process(1), [Math.fround(0.1)]);
-  playback.port.onmessage({ data: { type: "pause", responseId: "resp_1" } });
-  playback.port.onmessage({ data: { type: "push", responseId: "resp_1", samples: Float32Array.from([0.4]) } });
-  assert.deepEqual(process(2), [0, 0]);
-
-  playback.port.onmessage({ data: { type: "resume", responseId: "resp_1" } });
-  assert.deepEqual(process(3), [Math.fround(0.2), Math.fround(0.3), Math.fround(0.4)]);
-  playback.port.onmessage({ data: { type: "push", responseId: "resp_1", samples: Float32Array.from([0.5, 0.6]) } });
-  assert.deepEqual(process(1), [Math.fround(0.5)]);
-  playback.port.onmessage({ data: { type: "pause", responseId: "resp_1" } });
-  playback.port.onmessage({ data: { type: "cancel", responseId: "resp_1" } });
-  assert.deepEqual({ ...playback.port.messages.filter((message) => message.type === "played").at(-1) }, {
-    type: "played",
-    responseId: "resp_1",
-    samples: 5,
-    cut: true,
-  });
-  process(64);
-
-  playback.port.onmessage({ data: { type: "push", responseId: "resp_2", samples: Float32Array.from([0.7, 0.8]) } });
-  playback.port.onmessage({ data: { type: "push", responseId: "resp_3", samples: Float32Array.from([0.9, 1.0]) } });
-  playback.port.onmessage({ data: { type: "pause", responseId: "resp_3" } });
-  assert.deepEqual(process(4), [Math.fround(0.7), Math.fround(0.8), 0, 0]);
-
-  playback.port.onmessage({ data: { type: "resume", responseId: "resp_3" } });
-  assert.deepEqual(process(2), [Math.fround(0.9), Math.fround(1.0)]);
 });

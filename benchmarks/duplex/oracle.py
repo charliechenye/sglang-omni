@@ -96,8 +96,6 @@ TURN_BASED_INTERRUPTED_TERMINAL = ("cancelled", "interrupted")
 # note (jeffro): a cascade ends a reply whose speech service failed this way and goes on with the session, so the session kept the protocol; it is counted on its own rather than as a protocol failure.
 TURN_BASED_SPEECH_FAILED_TERMINAL = ("failed", "speech_error")
 TURN_BASED_OBSERVATIONS = (
-    "sglang.response.paused",
-    "sglang.response.resumed",
     "input_audio_buffer.speech_stopped",
     "conversation.item.input_audio_transcription.delta",
     "conversation.item.input_audio_transcription.completed",

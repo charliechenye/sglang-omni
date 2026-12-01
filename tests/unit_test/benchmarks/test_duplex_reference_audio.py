@@ -93,7 +93,6 @@ class AudioFixture(unittest.TestCase):
         trace_text: str,
         expected_input_sha256: str | None = None,
         send_receipts: list[dict[str, JsonValue]] | None = None,
-        trace_format: TraceFormat = TraceFormat.PCM16,
     ) -> tuple[dict[str, JsonValue], bytes | None, NDArray[np.int16] | None]:
         variant_directory = self.root / f"v{len(list(self.root.iterdir()))}"
         variant_directory.mkdir()
@@ -111,7 +110,7 @@ class AudioFixture(unittest.TestCase):
             else expected_input_sha256
         )
         return reference_audio.analyze_variant(
-            variant_directory, trace_format, expected_input_sha256
+            variant_directory, TraceFormat.PCM16, expected_input_sha256
         )
 
 
@@ -292,99 +291,6 @@ class WindowEligibility(AudioFixture):
         np.testing.assert_array_equal(out, expect)
         self.assertTrue(record["boundary"]["playout_active_at_T"])
         self.assertAlmostEqual(record["boundary"]["queued_audio_cropped_s"], 0.15)
-
-    def test_turn_based_pause_preserves_played_audio_and_cancels_queued_audio(
-        self,
-    ) -> None:
-        def event(
-            offset_s: float, kind: str, **fields: JsonValue
-        ) -> dict[str, JsonValue]:
-            return {
-                "direction": "receive",
-                "time_s": TRACE_ORIGIN_S + offset_s,
-                "event": {"type": kind, **fields},
-            }
-
-        base = list(
-            map(
-                json.loads,
-                make_session_trace(
-                    self.pcm,
-                    audio_deltas=[
-                        (0.05, make_constant_pcm(0.2, SAMPLE_RATE, 1)),
-                        (0.15, make_constant_pcm(0.05, SAMPLE_RATE, 2)),
-                    ],
-                ).splitlines(),
-            )
-        )
-
-        def analyze(events: list[dict[str, JsonValue]]):
-            trace = "".join(
-                json.dumps(row) + "\n"
-                for row in sorted([*base, *events], key=lambda row: row["time_s"])
-            )
-            return self.analyze(
-                self.pcm, trace, trace_format=TraceFormat.TURN_BASED_PCM16
-            )
-
-        paused = event(0.1, "sglang.response.paused", response_id="r1")
-        record, _, out = analyze(
-            [paused, event(0.25, "sglang.response.resumed", response_id="r1")]
-        )
-        expect = np.zeros(8000, "<i2")
-        expect[800:1600] = 1
-        expect[4000:6400] = 1
-        expect[6400:7200] = 2
-        np.testing.assert_array_equal(out, expect)
-        self.assertEqual(record["output"]["barge_in_cuts"], 0)
-
-        record, _, out = analyze(
-            [
-                paused,
-                event(
-                    0.16, "response.done", response={"id": "r1", "status": "cancelled"}
-                ),
-            ]
-        )
-        expect[1600:] = 0
-        np.testing.assert_array_equal(out, expect)
-        self.assertEqual(record["output"]["barge_in_cuts"], 1)
-
-    def test_first_playout_starts_when_paused_audio_is_actually_resumed(self) -> None:
-        def event(offset_s: float, kind: str) -> dict[str, JsonValue]:
-            return {
-                "direction": "receive",
-                "time_s": TRACE_ORIGIN_S + offset_s,
-                "event": {"type": kind, "response_id": "r1"},
-            }
-
-        for audio_at_s, expected_start_s in ((0.15, 0.25), (0.3, 0.3)):
-            with self.subTest(audio_at_s=audio_at_s):
-                trace = make_session_trace(
-                    self.pcm,
-                    audio_deltas=[
-                        (audio_at_s, make_constant_pcm(0.05, SAMPLE_RATE, 5))
-                    ],
-                )
-                records = [
-                    *map(json.loads, trace.splitlines()),
-                    event(0.1, "sglang.response.paused"),
-                    event(0.25, "sglang.response.resumed"),
-                ]
-                trace = "".join(
-                    json.dumps(row) + "\n"
-                    for row in sorted(records, key=lambda row: row["time_s"])
-                )
-                record, _, out = self.analyze(
-                    self.pcm, trace, trace_format=TraceFormat.TURN_BASED_PCM16
-                )
-                start_sample = round(expected_start_s * SAMPLE_RATE)
-                self.assertAlmostEqual(
-                    record["output"]["first_playout_start_s"], expected_start_s
-                )
-                self.assertEqual(record["output"]["packets_in_window"], 1)
-                self.assertFalse(np.any(out[:start_sample]))
-                self.assertTrue(np.all(out[start_sample : start_sample + 800] == 5))
 
     def test_native_rate_resampled_to_exact_input_count(self) -> None:
         pcm = make_input_pcm(7999)

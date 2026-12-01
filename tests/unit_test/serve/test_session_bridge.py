@@ -25,9 +25,7 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM_F32,
     REPLY_HEARD,
-    REPLY_PAUSED,
     REPLY_PROGRESS,
-    REPLY_RESUMED,
     SESSION_CONTROL,
     SPEECH_STARTED,
     SPEECH_STOPPED,
@@ -51,9 +49,7 @@ from sglang_omni.serve.realtime.output import (
     InputTranscription,
     ResponseFinished,
     ResponseHeard,
-    ResponsePaused,
     ResponseProgress,
-    ResponseResumed,
     ResponseStarted,
     SpeechStarted,
     SpeechStopped,
@@ -301,25 +297,6 @@ async def test_reply_progress_maps_to_the_open_response_of_its_turn():
     await settle()
     assert [event for event in h.published if isinstance(event, ResponseProgress)] == [
         ResponseProgress("resp_0", "item_0", 4, 500.0)
-    ]
-    await h.bridge.close()
-
-
-@pytest.mark.asyncio
-async def test_pause_and_resume_keep_the_announced_response_id():
-    h = Harness()
-    await h.open()
-    h.client.control(TURN_STARTED, turn=3)
-    h.client.emit(TEXT, TEXT_DELTA, {"text": "Hello."}, turn=3)
-    h.client.control(REPLY_PAUSED, turn=3)
-    h.client.control(REPLY_RESUMED, turn=3)
-    h.client.control(TURN_DONE, turn=3)
-    await settle()
-    assert [event for event in h.published if isinstance(event, ResponsePaused)] == [
-        ResponsePaused("resp_0")
-    ]
-    assert [event for event in h.published if isinstance(event, ResponseResumed)] == [
-        ResponseResumed("resp_0")
     ]
     await h.bridge.close()
 

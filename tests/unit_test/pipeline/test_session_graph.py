@@ -1311,9 +1311,7 @@ async def test_dialog_pause_holds_already_released_audio_and_terminal_until_resu
 
     runner.node_outputs = [reply_output("session", {"type": REPLY_PAUSED}, 1)]
     await runner.route_graph_outputs(graph, "dialog")
-    paused = await graph.outputs.get()
-    assert control_type(paused[0]) == REPLY_PAUSED
-    graph.output_bytes -= paused[1]
+    assert graph.outputs.empty()
 
     pacer.end_input()
     delivery = asyncio.create_task(runner.deliver_paced_outputs(graph, "speaker"))
@@ -1324,9 +1322,8 @@ async def test_dialog_pause_holds_already_released_audio_and_terminal_until_resu
 
     runner.node_outputs = [reply_output("session", {"type": REPLY_RESUMED}, 1)]
     await runner.route_graph_outputs(graph, "dialog")
-    resumed = await graph.outputs.get()
-    assert control_type(resumed[0]) == REPLY_RESUMED
-    graph.output_bytes -= resumed[1]
+    assert graph.outputs.empty()
+    assert not pacer.paused_at
     first_audio = await graph.outputs.get()
     graph.output_bytes -= first_audio[1]
     second_audio = await graph.outputs.get()

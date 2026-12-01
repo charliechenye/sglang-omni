@@ -51,7 +51,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     const config = options.processorOptions || {};
     this.initialSamples = config.initialSamples || Math.round(sampleRate * 0.3);
     this.queue = [];
-    this.pausedResponses = new Set();
     this.headOffset = 0;
     this.queuedSamples = 0;
     this.started = false;
@@ -74,10 +73,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         if (this.queuedSamples > 0) this.started = true;
       } else if (data.type === "cancel") {
         this.cancel(data.responseId);
-      } else if (data.type === "pause") {
-        this.pausedResponses.add(data.responseId);
-      } else if (data.type === "resume") {
-        this.pausedResponses.delete(data.responseId);
       } else if (data.type === "clear") {
         if (this.queuedSamples > 0) this.report(true);
         this.drop();
@@ -90,7 +85,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
   drop() {
     this.queue = [];
-    this.pausedResponses.clear();
     this.headOffset = 0;
     this.queuedSamples = 0;
     this.started = false;
@@ -111,7 +105,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       this.fadeRemaining = this.fadeLength;
     }
     this.queue = this.queue.filter((chunk) => chunk.responseId !== responseId);
-    this.pausedResponses.delete(responseId);
     this.queuedSamples = this.queue.reduce((total, chunk) => total + chunk.length, 0) - this.headOffset;
     if (this.queuedSamples === 0) this.started = false;
   }
@@ -137,29 +130,22 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const output = outputs[0][0];
     if (!this.started && this.queuedSamples >= this.initialSamples) this.started = true;
-    let unpausedSamples = 0;
     for (let index = 0; index < output.length; index += 1) {
       let value = 0;
-      const paused = this.queue.length > 0 && this.pausedResponses.has(this.queue[0].responseId);
-      if (paused) {
-        value = 0;
-      } else {
-        unpausedSamples += 1;
-        if (this.fadeRemaining > 0) {
-          value = this.lastSample * (this.fadeRemaining / this.fadeLength);
-          this.fadeRemaining -= 1;
-        } else if (this.started) {
-          const next = this.takeSample();
-          if (next === null) {
-            this.started = false;
-            this.report(false);
-          } else value = next;
-        }
+      if (this.fadeRemaining > 0) {
+        value = this.lastSample * (this.fadeRemaining / this.fadeLength);
+        this.fadeRemaining -= 1;
+      } else if (this.started) {
+        const next = this.takeSample();
+        if (next === null) {
+          this.started = false;
+          this.report(false);
+        } else value = next;
       }
       output[index] = value;
       this.lastSample = value;
     }
-    this.sinceReport += unpausedSamples;
+    this.sinceReport += output.length;
     if (this.started && this.sinceReport >= this.reportEvery) this.report(false);
     return true;
   }

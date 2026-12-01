@@ -162,29 +162,12 @@ def reconstruct_output(
     appends = []
     input_end_s = 0.0
     interrupts_on_speech = None
-    paused_audio: dict[str, list[dict[str, JsonValue]]] = {}
 
-    def cut_playout(
-        line_number: int,
-        event_type: str,
-        elapsed_s: float,
-        response_id: str | None,
-    ) -> None:
-        cut_sample = max(0, round(elapsed_s * output_sample_rate))
-        was_paused = response_id is not None and response_id in paused_audio
-        held_audio = paused_audio.pop(response_id, []) if was_paused else []
-        dropped = max(0, len(playout) // 2 - cut_sample) + sum(
-            int(chunk["samples"]) for chunk in held_audio
-        )
-        if was_paused and len(playout) // 2 < cut_sample:
-            playout.extend(bytes(2 * (cut_sample - len(playout) // 2)))
-        else:
-            pass
+    def cut_playout(line_number: int, event_type: str, elapsed_s: float) -> None:
+        cut_sample = round(elapsed_s * output_sample_rate)
+        dropped = len(playout) // 2 - cut_sample
         if dropped > 0:
-            if cut_sample < len(playout) // 2:
-                del playout[2 * cut_sample :]
-            else:
-                pass
+            del playout[2 * cut_sample :]
             cuts.append(
                 {
                     "trace_line": line_number,
@@ -244,80 +227,13 @@ def reconstruct_output(
                 and interrupts_on_speech
             )
         ):
-            cut_playout(line_number, event_type, elapsed_s, event.get("response_id"))
-        elif protocol == "turn_based" and event_type == "sglang.response.paused":
-            response_id = event.get("response_id")
-            if isinstance(response_id, str):
-                if response_id in paused_audio:
-                    errors.append(f"trace line {line_number}: response paused twice")
-                else:
-                    cut_sample = max(0, round(elapsed_s * output_sample_rate))
-                    held_chunks: list[dict[str, JsonValue]] = []
-                    for chunk in chunks:
-                        if chunk["response_id"] == response_id:
-                            playout_start = int(chunk["playout_start_sample"])
-                            samples_played = min(
-                                int(chunk["samples"]),
-                                max(0, cut_sample - playout_start),
-                            )
-                            if samples_played < int(chunk["samples"]):
-                                held_start = (
-                                    int(chunk["media_start_sample"]) + samples_played
-                                )
-                                held_samples = int(chunk["samples"]) - samples_played
-                                held_record = {
-                                    **chunk,
-                                    "media_start_sample": held_start,
-                                    "samples": held_samples,
-                                }
-                                held_chunks.append(held_record)
-                                chunk["samples"] = samples_played
-                            else:
-                                pass
-                        else:
-                            pass
-                    chunks[:] = [chunk for chunk in chunks if int(chunk["samples"]) > 0]
-                    for index, chunk in enumerate(chunks):
-                        chunk["index"] = index
-                    if cut_sample < len(playout) // 2:
-                        del playout[2 * cut_sample :]
-                    else:
-                        pass
-                    paused_audio[response_id] = held_chunks
-            else:
-                errors.append(f"trace line {line_number}: pause lacks response_id")
-        elif protocol == "turn_based" and event_type == "sglang.response.resumed":
-            response_id = event.get("response_id")
-            if isinstance(response_id, str) and response_id in paused_audio:
-                held_chunks = paused_audio.pop(response_id)
-                resume_sample = max(0, round(elapsed_s * output_sample_rate))
-                if len(playout) // 2 < resume_sample:
-                    playout.extend(bytes(2 * (resume_sample - len(playout) // 2)))
-                else:
-                    pass
-                for chunk in held_chunks:
-                    held_start = int(chunk["media_start_sample"])
-                    held_samples = int(chunk["samples"])
-                    pcm = media[2 * held_start : 2 * (held_start + held_samples)]
-                    chunk["index"] = len(chunks)
-                    chunk["playout_start_sample"] = len(playout) // 2
-                    chunks.append(chunk)
-                    playout.extend(pcm)
-            else:
-                errors.append(f"trace line {line_number}: resume has no matching pause")
+            cut_playout(line_number, event_type, elapsed_s)
         elif (
             protocol == "turn_based"
             and event_type == "response.done"
             and (event.get("response") or {}).get("status") == "cancelled"
         ):
-            response = event.get("response") or {}
-            response_id = response.get("id")
-            cut_playout(
-                line_number,
-                event_type,
-                elapsed_s,
-                response_id if isinstance(response_id, str) else None,
-            )
+            cut_playout(line_number, event_type, elapsed_s)
         elif event_type in transcript_deltas:
             transcript_events.append(
                 {
@@ -339,26 +255,22 @@ def reconstruct_output(
                 continue
             else:
                 pass
-            response_id = event.get("response_id")
             receive_sample = round(elapsed_s * output_sample_rate)
-            chunk = {
-                "index": len(chunks),
-                "trace_line": line_number,
-                "response_id": event.get("response_id"),
-                "receipt_s": elapsed_s,
-                "receive_sample": receive_sample,
-                "samples": len(pcm) // 2,
-                "media_start_sample": len(media) // 2,
-                "playout_start_sample": len(playout) // 2,
-            }
-            if isinstance(response_id, str) and response_id in paused_audio:
-                paused_audio[response_id].append(chunk)
-            else:
-                playout_start = max(len(playout) // 2, receive_sample)
-                chunk["playout_start_sample"] = playout_start
-                chunks.append(chunk)
-                playout.extend(bytes(2 * (playout_start - len(playout) // 2)))
-                playout.extend(pcm)
+            playout_start = max(len(playout) // 2, receive_sample)
+            chunks.append(
+                {
+                    "index": len(chunks),
+                    "trace_line": line_number,
+                    "response_id": event.get("response_id"),
+                    "receipt_s": elapsed_s,
+                    "receive_sample": receive_sample,
+                    "samples": len(pcm) // 2,
+                    "media_start_sample": len(media) // 2,
+                    "playout_start_sample": playout_start,
+                }
+            )
+            playout.extend(bytes(2 * (playout_start - len(playout) // 2)))
+            playout.extend(pcm)
             media.extend(pcm)
         else:
             pass

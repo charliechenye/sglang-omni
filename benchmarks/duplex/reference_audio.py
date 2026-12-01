@@ -197,7 +197,6 @@ def analyze_variant(
     recovery_pending = False
     interrupts_on_speech = None
     barge_in_cuts = 0
-    paused_audio: dict[str, list[NDArray[np.int16]]] = {}
     created_responses, response_terminals = set(), {}
     closed_count, close_times_s = 0, []
     accepted_receipts = {}
@@ -212,16 +211,13 @@ def analyze_variant(
         else:
             post_window_events.append({"elapsed_s": at(time_s), "message": message})
 
-    def cut_playout(time_s: float, response_id: str | None = None) -> None:
+    def cut_playout(time_s: float) -> None:
         """Drop the queued audio the server discarded at this receipt."""
         nonlocal cursor, barge_in_cuts
-        held_audio_chunks = paused_audio.pop(response_id, []) if response_id else []
-        cut_sample_index = round(at(time_s) * out_rate)
-        if cut_sample_index < cursor:
-            playout[cut_sample_index : min(cursor, len(playout))] = 0
-            cursor = cut_sample_index
-            barge_in_cuts += 1
-        elif held_audio_chunks:
+        cut = round(at(time_s) * out_rate)
+        if cut < cursor:
+            playout[cut : min(cursor, len(playout))] = 0
+            cursor = cut
             barge_in_cuts += 1
         else:
             pass
@@ -382,58 +378,7 @@ def analyze_variant(
                     and status == "cancelled"
                     and playout is not None
                 ):
-                    response = response_id(event)
-                    cut_playout(time_s, response if isinstance(response, str) else None)
-                else:
-                    pass
-            elif (
-                trace_format is TraceFormat.TURN_BASED_PCM16
-                and kind == "sglang.response.paused"
-            ):
-                response = response_id(event)
-                if isinstance(response, str):
-                    held_audio_chunks: list[NDArray[np.int16]] = []
-                    if playout is not None and cursor is not None:
-                        pause_sample_index = max(0, round(at(time_s) * out_rate))
-                        if pause_sample_index < cursor:
-                            held_audio_chunks.append(
-                                playout[
-                                    pause_sample_index : min(cursor, len(playout))
-                                ].copy()
-                            )
-                            playout[pause_sample_index : min(cursor, len(playout))] = 0
-                            cursor = pause_sample_index
-                        else:
-                            pass
-                    else:
-                        pass
-                    paused_audio[response] = held_audio_chunks
-                else:
-                    pass
-            elif (
-                trace_format is TraceFormat.TURN_BASED_PCM16
-                and kind == "sglang.response.resumed"
-            ):
-                response = response_id(event)
-                if isinstance(response, str) and response in paused_audio:
-                    held_audio_chunks = paused_audio.pop(response)
-                    resume_sample_index = max(0, round(at(time_s) * out_rate))
-                    cursor = max(cursor or 0, resume_sample_index)
-                    for audio_samples in held_audio_chunks:
-                        stop_sample_index = min(
-                            cursor + len(audio_samples), len(playout)
-                        )
-                        if stop_sample_index > cursor:
-                            if first_audio_s is None:
-                                first_audio_s = cursor / out_rate
-                            else:
-                                pass
-                            playout[cursor:stop_sample_index] = audio_samples[
-                                : stop_sample_index - cursor
-                            ]
-                        else:
-                            pass
-                        cursor += len(audio_samples)
+                    cut_playout(time_s)
                 else:
                     pass
             elif kind in (
@@ -493,27 +438,16 @@ def analyze_variant(
                 else:
                     pass
                 pcm16 = np.frombuffer(data, "<i2")
-                response = response_id(event)
-                start_sample_index = max(cursor, round(at(time_s) * rate))
-                if isinstance(response, str) and response in paused_audio:
-                    paused_audio[response].append(pcm16.copy())
+                start = max(cursor, round(at(time_s) * rate))
+                stop = min(start + len(pcm16), len(playout))
+                if stop > start:
+                    playout[start:stop] = pcm16[: stop - start]
                 else:
-                    stop_sample_index = min(
-                        start_sample_index + len(pcm16), len(playout)
-                    )
-                    if stop_sample_index > start_sample_index:
-                        if first_audio_s is None:
-                            first_audio_s = start_sample_index / rate
-                        else:
-                            pass
-                        playout[start_sample_index:stop_sample_index] = pcm16[
-                            : stop_sample_index - start_sample_index
-                        ]
-                    else:
-                        pass
-                    cursor = start_sample_index + len(pcm16)
+                    pass
+                cursor = start + len(pcm16)
                 chunks["in_window"] += 1
                 chunks["in_window_samples"] += len(pcm16)
+                first_audio_s = start / rate if first_audio_s is None else first_audio_s
                 last_audio_s = at(time_s)
             else:
                 pass

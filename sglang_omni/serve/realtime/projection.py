@@ -26,9 +26,7 @@ from sglang_omni.serve.realtime.output import (
     PluginChunk,
     ResponseFinished,
     ResponseHeard,
-    ResponsePaused,
     ResponseProgress,
-    ResponseResumed,
     ResponseStarted,
     ResponseStatus,
     SpeechStarted,
@@ -235,10 +233,6 @@ def project_output(
             content_index=0,
             text_end=event.text_end,
         )
-    elif isinstance(event, ResponsePaused):
-        return dict(type="sglang.response.paused", response_id=event.response_id)
-    elif isinstance(event, ResponseResumed):
-        return dict(type="sglang.response.resumed", response_id=event.response_id)
     elif isinstance(event, TurnFailure):
         return dict(
             type="error",

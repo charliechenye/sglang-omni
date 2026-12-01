@@ -1552,13 +1552,6 @@ async def run_realtime_scenario(
                         if is_retryable_session_rejection(parsed_event):
                             admission_state.denials += 1
                             admission_rejected_event.set()
-                        elif event_type in (
-                            "sglang.response.paused",
-                            "sglang.response.resumed",
-                        ):
-                            raise ProtocolSessionError(
-                                "Duplex-MPE playback does not support Cascade pause/resume events"
-                            )
                         elif event_type == "error":
                             aborted_event.set()
                             raise ProtocolSessionError(
