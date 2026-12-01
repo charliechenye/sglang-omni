@@ -19,6 +19,7 @@ from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.qwen3_tts import request_builders
 from sglang_omni.models.qwen3_tts.model_runner import (
+    PendingConditionalFrameOwner,
     PendingConditionalFramePublication,
     Qwen3TTSModelRunner,
 )
@@ -111,7 +112,7 @@ def make_p23_runner(
     ("batch_size", "enabled", "backend", "is_decode", "expected"),
     [
         (1, True, "conditional", True, True),
-        (2, True, "conditional", True, False),
+        (2, True, "conditional", True, True),
         (1, False, "conditional", True, False),
         (1, True, "host", True, False),
         (1, True, "conditional", False, False),
@@ -125,7 +126,7 @@ def test_deferred_eligibility_uses_initialized_capacity_and_actual_batch(
     is_decode: bool,
     expected: bool,
 ) -> None:
-    """Deferral requires initialized Conditional support and a single-row decode."""
+    """Deferral requires initialized Conditional support for the actual batch."""
 
     def initialize_base(
         runner: Qwen3TTSModelRunner,
@@ -1094,6 +1095,379 @@ def test_cancelled_conditional_frame_resolves_without_publication(
     assert runner.pending_conditional_frame_publication is None
     assert runner.has_pending_code_step is False
     assert request.data.speech_output_tokens == 0
+
+
+def test_batched_receipt_cancellation_publishes_only_the_other_owner() -> None:
+    _, _, requests = step(torch.tensor([7, 8], dtype=torch.long))
+    owners = tuple(
+        PendingConditionalFrameOwner(
+            request.request_id,
+            request.data,
+            request.data.generation_steps,
+        )
+        for request in requests
+    )
+    pending_frame = make_pending_frame(
+        torch.tensor(
+            [
+                [[10], [11], [12]],
+                [[20], [21], [22]],
+            ],
+            dtype=torch.long,
+        ),
+        torch.tensor([[[0.1, 0.2]], [[0.3, 0.4]]]),
+    )
+    pending_frame.batch_size = 2
+    pending_frame.completion_recorded = True
+    runtime = SimpleNamespace(pending_frame=pending_frame)
+    resolved: list[ConditionalPendingSpeculativeFrame] = []
+
+    def resolve_frame(frame: ConditionalPendingSpeculativeFrame) -> None:
+        resolved.append(frame)
+        frame.resolved = True
+        runtime.pending_frame = None
+
+    runner = make_p23_runner(
+        SimpleNamespace(
+            code_predictor_p16_telemetry=None,
+            code_predictor_conditional_runtime=runtime,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+        )
+    )
+    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
+        owner_request_id=owners[0].owner_request_id,
+        owner_data=owners[0].owner_data,
+        owner_generation_step=owners[0].owner_generation_step,
+        speculative_frame=pending_frame,
+        eligibility_reason=None,
+        counters_before=None,
+        owners=owners,
+    )
+    runner.has_pending_code_step = True
+
+    runner.before_request_cleanup(requests[0].request_id, succeeded=False)
+
+    assert resolved == [pending_frame]
+    assert requests[0].data.output_codes == []
+    assert requests[0].data.pending_feedback_queue == []
+    assert [codes.tolist() for codes in requests[1].data.output_codes] == [[20, 21, 22]]
+    assert [
+        feedback.tolist() for feedback in requests[1].data.pending_feedback_queue
+    ] == [[0.3, 0.4]]
+    assert runner.pending_conditional_frame_publication is None
+
+
+def test_batched_receipt_mixed_length_limit_and_eos_publish_only_valid_row() -> None:
+    _, _, requests = step(torch.tensor([7, EOS], dtype=torch.long))
+    requests[0].data.max_new_tokens = 1
+    owners = tuple(
+        PendingConditionalFrameOwner(
+            request.request_id,
+            request.data,
+            request.data.generation_steps,
+        )
+        for request in requests
+    )
+    pending_frame = make_pending_frame(
+        torch.tensor(
+            [
+                [[10], [11], [12]],
+                [[20], [21], [22]],
+            ],
+            dtype=torch.long,
+        ),
+        torch.tensor([[[0.1, 0.2]], [[0.3, 0.4]]]),
+    )
+    pending_frame.batch_size = 2
+    pending_frame.deferred_completion_requested = True
+    pending_frame.snapshot_ready_event = FakeCompletionEvent()
+    events: list[tuple[str, bool | None]] = []
+
+    def complete_frame(
+        frame: ConditionalPendingSpeculativeFrame,
+        *,
+        guard_feedback: bool,
+    ) -> None:
+        assert frame is pending_frame
+        events.append(("complete", guard_feedback))
+        frame.completion_recorded = True
+
+    def resolve_frame(frame: ConditionalPendingSpeculativeFrame) -> None:
+        assert frame is pending_frame
+        events.append(("resolve", None))
+        frame.resolved = True
+
+    runner = make_p23_runner(
+        SimpleNamespace(
+            config=SimpleNamespace(codec_eos_token_id=EOS),
+            code_predictor_p16_telemetry=None,
+            complete_code_predictor_conditional_frame=complete_frame,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+        )
+    )
+    runner.has_pending_code_step = True
+    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
+        owner_request_id=owners[0].owner_request_id,
+        owner_data=owners[0].owner_data,
+        owner_generation_step=owners[0].owner_generation_step,
+        speculative_frame=pending_frame,
+        eligibility_reason=None,
+        counters_before=None,
+        owners=owners,
+    )
+
+    runner.post_process_outputs(
+        None,
+        SimpleNamespace(requests=requests),
+        {
+            requests[0].request_id: RequestOutput(requests[0].request_id, data=7),
+            requests[1].request_id: RequestOutput(requests[1].request_id, data=EOS),
+        },
+    )
+
+    assert events == [("complete", False), ("resolve", None)]
+    assert [codes.tolist() for codes in requests[0].data.output_codes] == [[10, 11, 12]]
+    assert requests[0].data.pending_feedback_queue == []
+    assert requests[1].data.output_codes == []
+    assert requests[1].data.pending_feedback_queue == []
+    assert runner.pending_conditional_frame_publication is None
+
+
+def test_stable_batched_deferred_receipt_preserves_order_and_histories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = step(torch.tensor([7, 8], dtype=torch.long))[2]
+    for row, request in enumerate(requests):
+        request.data.generation_steps = 1
+        request.data.stage_payload = SimpleNamespace(data={"task_type": "CustomVoice"})
+        request.data.pending_text_queue.append(
+            torch.tensor([float(row + 1), float(row + 2)])
+        )
+    owners = tuple(
+        PendingConditionalFrameOwner(
+            request.request_id,
+            request.data,
+            request.data.generation_steps - 1,
+        )
+        for request in requests
+    )
+    pending_frame = make_pending_frame(
+        torch.tensor(
+            [
+                [[10], [11], [12]],
+                [[20], [21], [22]],
+            ],
+            dtype=torch.long,
+        ),
+        torch.tensor([[[0.1, 0.2]], [[0.3, 0.4]]]),
+    )
+    pending_frame.batch_size = 2
+    pending_frame.deferred_completion_requested = True
+    pending_frame.completion_recorded = True
+    pending_frame.snapshot_ready_event = FakeCompletionEvent()
+    runtime = SimpleNamespace(pending_frame=pending_frame)
+    resolved: list[ConditionalPendingSpeculativeFrame] = []
+
+    def resolve_frame(frame: ConditionalPendingSpeculativeFrame) -> None:
+        resolved.append(frame)
+        frame.resolved = True
+        runtime.pending_frame = None
+
+    runner = make_p23_runner(
+        SimpleNamespace(
+            config=SimpleNamespace(codec_eos_token_id=EOS),
+            code_predictor_p16_telemetry=None,
+            code_predictor_conditional_runtime=runtime,
+            decode_feedback_embedding=SimpleNamespace(
+                weight=torch.zeros((2, 2), dtype=torch.float32)
+            ),
+            prepare_decode_buffers=lambda _requests: None,
+            resolve_code_predictor_conditional_frame=resolve_frame,
+        )
+    )
+    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
+        owner_request_id=owners[0].owner_request_id,
+        owner_data=owners[0].owner_data,
+        owner_generation_step=owners[0].owner_generation_step,
+        speculative_frame=pending_frame,
+        eligibility_reason=None,
+        counters_before=None,
+        owners=owners,
+    )
+    runner.has_pending_code_step = True
+    forward_batch = step(torch.tensor([0, 0], dtype=torch.long))[1]
+    events: list[str] = []
+    monkeypatch.setattr(
+        "sglang_omni.models.qwen3_tts.model_runner.has_device_streams",
+        lambda _device: True,
+    )
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda _device: SimpleNamespace(
+            current_stream=lambda _active_device: SimpleNamespace(
+                wait_event=lambda _event: events.append("ready")
+            )
+        ),
+    )
+
+    runner.before_decode(forward_batch, None, requests)
+
+    assert forward_batch.input_ids.tolist() == [0, 1]
+    torch.testing.assert_close(
+        runner.model.decode_feedback_embedding.weight,
+        torch.tensor([[1.1, 2.2], [2.3, 3.4]]),
+    )
+    assert pending_frame.staged_text_rows == (True, True)
+    assert resolved == []
+    assert events == ["ready"]
+
+    runner.before_sample_next_token_ids(None, None, requests)
+
+    assert resolved == [pending_frame]
+    assert [
+        codes.tolist() for request in requests for codes in request.data.output_codes
+    ] == [
+        [10, 11, 12],
+        [20, 21, 22],
+    ]
+    assert [request.data.pending_feedback_queue for request in requests] == [[], []]
+    assert [
+        [row.tolist() for row in request.data.decode_input_embeds]
+        for request in requests
+    ] == [[[1.1, 2.2]], [[2.3, 3.4]]]
+    assert [list(request.data.pending_text_queue) for request in requests] == [[], []]
+    assert runner.provisional_talker_owner is None
+    assert runner.pending_conditional_frame_publication is None
+
+
+def test_batch_composition_change_drains_once_then_keeps_conditional_dispatch() -> None:
+    _, _, previous_requests = step(torch.tensor([7, 8], dtype=torch.long))
+    previous_owners = tuple(
+        PendingConditionalFrameOwner(
+            request.request_id,
+            request.data,
+            request.data.generation_steps,
+        )
+        for request in previous_requests
+    )
+    for request in previous_requests:
+        request.data.stage_payload = SimpleNamespace(data={"task_type": "CustomVoice"})
+    previous_requests[0].data.generation_steps = 1
+    pending_frame = make_pending_frame(
+        torch.tensor(
+            [
+                [[10], [11], [12]],
+                [[20], [21], [22]],
+            ],
+            dtype=torch.long,
+        ),
+        torch.tensor([[[0.1, 0.2]], [[0.3, 0.4]]]),
+    )
+    pending_frame.batch_size = 2
+    pending_frame.deferred_completion_requested = True
+    pending_frame.completion_recorded = True
+    pending_frame.snapshot_ready_event = FakeCompletionEvent()
+    runtime = SimpleNamespace(pending_frame=pending_frame)
+    events: list[str] = []
+
+    def resolve_frame(frame: ConditionalPendingSpeculativeFrame) -> None:
+        assert frame is pending_frame
+        events.append("resolve")
+        frame.resolved = True
+        runtime.pending_frame = None
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(codec_eos_token_id=EOS),
+        code_predictor_p16_enabled=True,
+        code_predictor_p16_backend="conditional",
+        code_predictor_p16_telemetry=None,
+        code_predictor_spec_frame_ineligibility_reason=None,
+        code_predictor_conditional_runtime=runtime,
+        prepare_decode_buffers=lambda _requests: events.append("prepare"),
+        resolve_code_predictor_conditional_frame=resolve_frame,
+    )
+    next_frame = make_pending_frame(
+        torch.tensor(
+            [
+                [[30], [31], [32]],
+                [[40], [41], [42]],
+            ],
+            dtype=torch.long,
+        ),
+        torch.tensor([[[0.5, 0.6]], [[0.7, 0.8]]]),
+    )
+    next_frame.batch_size = 2
+    next_frame.completion_recorded = True
+    dispatches: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def launch_conditional(
+        layer0_codes: torch.Tensor,
+        hidden: torch.Tensor,
+        *,
+        semantic_positions: torch.Tensor | None = None,
+        defer_completion: bool = False,
+    ) -> ConditionalPendingSpeculativeFrame:
+        assert semantic_positions is not None
+        assert defer_completion is False
+        dispatches.append((layer0_codes.clone(), hidden.clone()))
+        events.append("conditional")
+        runtime.pending_frame = next_frame
+        return next_frame
+
+    model.code_predictor_forward_async = launch_conditional
+    runner = make_p23_runner(model)
+    runner.p23_deferred_completion_enabled = False
+    runner.pending_conditional_frame_publication = PendingConditionalFramePublication(
+        owner_request_id=previous_owners[0].owner_request_id,
+        owner_data=previous_owners[0].owner_data,
+        owner_generation_step=previous_owners[0].owner_generation_step,
+        speculative_frame=pending_frame,
+        eligibility_reason=None,
+        counters_before=None,
+        owners=previous_owners,
+    )
+    runner.has_pending_code_step = True
+    runner.write_feedback_buffers = lambda _batch, _requests: events.append("write")
+    replacement_request = step(torch.tensor([9], dtype=torch.long))[2][0]
+    replacement_request.request_id = "replacement"
+    replacement_request.data.stage_payload = SimpleNamespace(
+        data={"task_type": "CustomVoice"}
+    )
+    next_requests = [previous_requests[0], replacement_request]
+    forward_batch = step(torch.tensor([0, 0], dtype=torch.long))[1]
+    runner.before_decode(forward_batch, None, next_requests)
+
+    assert events == ["resolve", "prepare", "write"]
+    assert [len(request.data.output_codes) for request in previous_requests] == [1, 1]
+    assert [
+        len(request.data.pending_feedback_queue) for request in previous_requests
+    ] == [
+        1,
+        1,
+    ]
+    assert runner.model.code_predictor_p16_enabled is True
+    assert runner.model.code_predictor_p16_backend == "conditional"
+
+    result = SimpleNamespace(
+        next_token_ids=torch.tensor([51, 61], dtype=torch.long),
+        logits_output=SimpleNamespace(
+            hidden_states=torch.ones((2, 2), dtype=torch.float32)
+        ),
+    )
+    runner.stage_token_ids = lambda _result, _ids: None
+    runner.sample_positions = lambda _batch, _device: torch.tensor([3, 5])
+    runner.collect_codes(result, forward_batch, None, next_requests)
+
+    assert len(dispatches) == 1
+    assert dispatches[0][0].tolist() == [[51], [61]]
+    assert dispatches[0][1].shape == (2, 1, 2)
+    assert events[-1] == "conditional"
+    assert runner.pending_conditional_frame_publication is not None
+    assert tuple(
+        owner.owner_request_id
+        for owner in runner.pending_conditional_frame_publication.ordered_owners()
+    ) == (previous_requests[0].request_id, replacement_request.request_id)
 
 
 def test_runner_uses_dispatch_eligibility_for_frame_telemetry() -> None:
