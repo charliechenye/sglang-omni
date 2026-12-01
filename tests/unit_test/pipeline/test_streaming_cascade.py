@@ -176,8 +176,9 @@ async def test_eos_flushes_uncommitted_audio_and_history(backends):
         events = [
             (control_type(o), o.turn) for o in session.outputs if o.kind == "data"
         ]
-        assert (TURN_EMPTY, 2) in events
-        assert (TURN_DONE, 3) in events
+        assert not any(event == TURN_EMPTY for event, _ in events)
+        assert (TURN_DONE, 1) in events
+        assert (TURN_DONE, 2) in events
         assert session.outputs[-1].eos and session.outputs[-1].kind == "input_done"
 
 
@@ -338,12 +339,7 @@ async def test_interrupt_cancels_old_reply_and_next_turn_completes(backends):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backends", ["slow_first"], indirect=True)
-@pytest.mark.parametrize(
-    "is_reply_open", [False, True], ids=["before_the_reply_opens", "before_its_audio"]
-)
-async def test_speech_that_resumes_before_the_reply_is_heard_interrupts_it(
-    backends, is_reply_open
-):
+async def test_confirmed_speech_interrupts_an_already_open_reply(backends):
     config, _, _, messages = backends
     async with conversation(config) as session:
         await session.command(SPEECH_STARTED, t_ms=session.clock, speech_id=1)
@@ -352,14 +348,11 @@ async def test_speech_that_resumes_before_the_reply_is_heard_interrupts_it(
         resumed = control_chunk(
             SPEECH_STARTED, session.clock, t_ms=session.clock, speech_id=2
         )
-        if is_reply_open:
-            await session.append(stopped)
-            await session.until(
-                lambda: any(control_type(o) == TURN_STARTED for o in session.outputs)
-            )
-            await session.append(resumed)
-        else:
-            await session.append(stopped, resumed)
+        await session.append(stopped)
+        await session.until(
+            lambda: any(control_type(o) == TURN_STARTED for o in session.outputs)
+        )
+        await session.append(resumed)
         await session.audio()
         await session.command(SPEECH_STOPPED, t_ms=session.clock)
         await session.audio(eos=True)

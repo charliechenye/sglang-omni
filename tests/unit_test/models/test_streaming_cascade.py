@@ -224,6 +224,47 @@ async def test_overlapping_inputs_resolve_in_order_and_cancel_cannot_be_resumed(
     assert late_start.is_user_speaking is False
     assert REPLY_PAUSED not in [control_type(output) for output in late_outputs]
 
+    queued = build({"kind": "dialog"})
+    queued_outputs = await drain(
+        queued,
+        [
+            control_chunk(SPEECH_STARTED, t_ms=0, speech_id=1),
+            control_chunk(SPEECH_STOPPED, t_ms=100),
+            control_chunk(SPEECH_STARTED, t_ms=100, speech_id=2),
+            transcript_chunk("first", True, speech_id=1),
+        ],
+    )
+    assert not prompts(queued_outputs)
+
+    queued_outputs += await drain(
+        queued,
+        [
+            control_chunk(SPEECH_STOPPED, t_ms=200),
+            transcript_chunk("second", True, speech_id=2),
+        ],
+    )
+    assert len(prompts(queued_outputs)) == 1
+    assert prompts(queued_outputs)[0][-1] == ("user", "first")
+    assert any(
+        control_type(output) == TURN_STARTED and output.turn == 1
+        for output in queued_outputs
+    )
+    assert not any(
+        control_type(output) in (INTERRUPT, TURN_INTERRUPTED)
+        for output in queued_outputs
+    )
+
+    queued_outputs += await drain(
+        queued,
+        [text_chunk("First answer.", 1), control_chunk(TURN_DONE, turn=1)],
+    )
+    assert len(prompts(queued_outputs)) == 2
+    assert prompts(queued_outputs)[1][-1] == ("user", "second")
+    assert any(
+        control_type(output) == TURN_STARTED and output.turn == 2
+        for output in queued_outputs
+    )
+
 
 @pytest.mark.asyncio
 async def test_a_truncate_after_turn_done_cuts_the_reply_that_was_still_playing():
