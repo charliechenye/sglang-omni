@@ -633,15 +633,12 @@ class SessionGraphRunner(CoordinatorSessions):
                             graph.pacers[target].resume(chunk.turn, now)
                     else:
                         pass
+                continue
             else:
                 pass
             is_published = self.is_client_output(graph, name, chunk)
-            if event in (REPLY_PAUSED, REPLY_RESUMED):
-                control_targets = []
-                readers = []
-            else:
-                control_targets = graph.graph.control_targets(name, edge_event(chunk))
-                readers = graph.graph.reading_nodes(name, output.format)
+            control_targets = graph.graph.control_targets(name, edge_event(chunk))
+            readers = graph.graph.reading_nodes(name, output.format)
             pacer = graph.pacers.get(name)
             if delivery is None or (
                 is_published
