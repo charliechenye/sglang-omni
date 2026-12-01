@@ -260,7 +260,9 @@ def test_pause_preserves_pcm_order_and_freezes_pacing_until_resume(pacer):
     silent = DeliveryPacer(LEAD_MS, asyncio.Event())
     silent.pause(2, 30.0)
     silent.offer(control("turn.done", turn=2), 10)
-    assert labels(silent.release(31.0)) == ["reply.resumed", "turn.done"]
+    assert silent.release(31.0) == []
+    silent.resume(2, 31.0)
+    assert labels(silent.release(31.0)) == ["turn.done"]
 
 
 QWEN_CHUNK_BYTES = 6400

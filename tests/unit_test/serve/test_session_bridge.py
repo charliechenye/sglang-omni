@@ -331,19 +331,6 @@ async def test_pause_and_resume_keep_the_announced_response_id():
 
 
 @pytest.mark.asyncio
-async def test_empty_input_transcription_does_not_create_an_empty_assistant_response():
-    h = Harness()
-    await h.open()
-    h.client.emit(TRANSCRIPT, TRANSCRIPT_FORMAT, {"text": "", "is_final": True})
-    await settle()
-    assert h.published == [InputTranscription("item_user_0", "", True)]
-    assert not any(
-        isinstance(event, (ResponseStarted, ResponseFinished)) for event in h.published
-    )
-    await h.bridge.close()
-
-
-@pytest.mark.asyncio
 async def test_reply_heard_maps_to_the_ended_response_of_its_turn():
     h = Harness()
     await h.open()

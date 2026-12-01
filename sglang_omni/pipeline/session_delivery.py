@@ -11,10 +11,7 @@ from dataclasses import replace
 from sglang_omni.proto.session import OutputChunk, wire_size
 from sglang_omni.proto.streams import (
     AUDIO_FORMATS,
-    CONTROL,
     PCM_F32,
-    REPLY_RESUMED,
-    SESSION_CONTROL,
     TURN_DONE,
     TURN_INTERRUPTED,
     control_type,
@@ -185,38 +182,7 @@ class DeliveryPacer:
         held: deque[Budgeted] = deque()
         for output, size in self.items:
             is_reply_audio = output.kind == "data" and output.format in AUDIO_FORMATS
-            if (
-                self.is_pause_held(output)
-                and control_type(output) == TURN_DONE
-                and not (
-                    self.sent_turn == output.turn
-                    or self.released_turn == output.turn
-                    or any(
-                        queued_output.turn == output.turn
-                        and queued_output.kind == "data"
-                        and queued_output.format in AUDIO_FORMATS
-                        for queued_output, _ in self.items
-                    )
-                    or any(
-                        queued_output.turn == output.turn
-                        and queued_output.kind == "data"
-                        and queued_output.format in AUDIO_FORMATS
-                        for queued_output, _ in self.unsent
-                    )
-                )
-            ):
-                self.resume(output.turn, now)
-                resumed = replace(
-                    output,
-                    modality=CONTROL,
-                    duration_ms=0,
-                    payload={"type": REPLY_RESUMED},
-                    format=SESSION_CONTROL,
-                    eos=False,
-                )
-                released.append((resumed, wire_size(resumed.to_dict())))
-                released.append((output, size))
-            elif self.is_pause_held(output):
+            if self.is_pause_held(output):
                 held.append((output, size))
             elif held and (is_reply_audio or control_type(output) == TURN_DONE):
                 held.append((output, size))

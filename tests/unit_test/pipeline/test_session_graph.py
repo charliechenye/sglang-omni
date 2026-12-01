@@ -1342,6 +1342,7 @@ async def test_dialog_pause_holds_already_released_audio_and_terminal_until_resu
         "turn.done",
     ]
     assert first_audio[0].payload + second_audio[0].payload == payload
+    assert graph.output_bytes == 0
     delivery.cancel()
     await asyncio.gather(delivery, return_exceptions=True)
 

@@ -799,10 +799,6 @@ class SessionGraphRunner(CoordinatorSessions):
                     continue
                 else:
                     pass
-                if control_type(output) == REPLY_RESUMED:
-                    assert self.reserve_graph_output(graph, name, output) == size
-                else:
-                    pass
                 await self.publish_graph_output(graph, name, output, size)
                 if control_type(output) == TURN_DONE:
                     for reader in graph.graph.reading_nodes(name, output.format):

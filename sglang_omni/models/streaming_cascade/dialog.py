@@ -479,7 +479,7 @@ class Dialog(StreamComponent):
                 else:
                     pass
             else:
-                if self.reply is not None or self.paused_reply_turn is not None:
+                if self.reply is not None:
                     self.interrupt_reply()
                 else:
                     pass
@@ -573,10 +573,7 @@ class Dialog(StreamComponent):
         self.truncatable_progress, self.progress = self.progress, []
         self.delivered_ms = math.inf
         self.heard_ms = None
-        if self.paused_reply_turn == self.reply_turn:
-            self.paused_reply_turn = None
-        else:
-            pass
+        self.paused_reply_turn = None
         self.reply = None
 
     def speech_call_error(self, call: ToolCall, is_busy: bool) -> str | None:
@@ -781,10 +778,7 @@ class Dialog(StreamComponent):
                 entry.tool_call_id, result, is_cut=bool(heard)
             )
             self.progress = []
-            if self.paused_reply_turn == self.reply_turn:
-                self.paused_reply_turn = None
-            else:
-                pass
+            self.paused_reply_turn = None
             self.reply = None
             self.should_follow_up = True
 
@@ -813,14 +807,14 @@ class Dialog(StreamComponent):
     def end_silent_inference(self) -> None:
         """The prompt led to no speech: a turn the client was told about ends empty, and the history shows the unanswered utterance as interrupt_reply does."""
         assert self.emit is not None
-        if self.paused_reply_turn == self.reply_turn:
-            if self.announced_turn == self.reply_turn:
-                self.emit(control_chunk(REPLY_RESUMED, turn=self.reply_turn))
-            else:
-                pass
-            self.paused_reply_turn = None
+        if (
+            self.paused_reply_turn is not None
+            and self.announced_turn == self.reply_turn
+        ):
+            self.emit(control_chunk(REPLY_RESUMED, turn=self.reply_turn))
         else:
             pass
+        self.paused_reply_turn = None
         self.reply = None
         if self.messages[-1].role == "user":
             self.messages.append(ChatMessage(role="assistant"))
