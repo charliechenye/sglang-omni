@@ -2,6 +2,7 @@
 """The fused turn detection stage and its realtime Session contract."""
 
 import asyncio
+import hashlib
 import sys
 import threading
 import types
@@ -13,6 +14,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import sglang_omni.audio.p99_mini as p99_mini
+from sglang_omni.audio.p99_mini import (
+    P99_MINI_MODEL_FILENAME,
+    P99_MINI_MODEL_REPO,
+    P99_MINI_MODEL_REVISION,
+    P99_MINI_STATE_SHAPES,
+    P99_MINI_STEP_PROBABILITY_COUNT,
+    P99_MINI_STEP_SAMPLES,
+    P99MiniModel,
+)
 from sglang_omni.audio.segmentation import (
     EMPTY_UTTERANCE,
     FINISH_UTTERANCE,
@@ -84,6 +95,14 @@ PROFILE_PATH = (
 SERVER_PROFILE_PATH = (
     "examples/streaming_cascade/profiles/qwen3-asr-qwen3-tts-vivian/launch.yaml"
 )
+TTS_TOOL_PROFILE_PATH = (
+    "examples/streaming_cascade/profiles/"
+    "qwen3-asr-qwen3.8-27b-vivian-tts-tool/launch.yaml"
+)
+INKLING_TOOL_PROFILE_PATH = (
+    "examples/streaming_cascade/profiles/"
+    "qwen3-asr-inkling-2-mini-vivian-tts-tool/launch.yaml"
+)
 
 
 def fake_silero_module() -> types.ModuleType:
@@ -121,6 +140,66 @@ class FakeEndOfTurn:
         self.scored_seconds.append(audio.size / sample_rate)
         self.scored_pcm.append(np.rint(audio * 32768).astype("<i2").tobytes())
         return self.probabilities.popleft()
+
+
+class FakeOnnxArgument:
+    def __init__(self, name: str, shape: Sequence[int]) -> None:
+        self.name = name
+        self.shape = list(shape)
+        self.type = "tensor(float)"
+
+
+class FakeMiniInferenceSession:
+    def __init__(self, probability_steps: Sequence[Sequence[float]] = ()) -> None:
+        self.probability_steps = deque(
+            np.asarray(probabilities, dtype=np.float32)
+            for probabilities in probability_steps
+        )
+        self.audio_inputs: list[np.ndarray] = []
+        self.state_audio_inputs: list[float] = []
+        self.inputs = [
+            FakeOnnxArgument("audio", (1, P99_MINI_STEP_SAMPLES)),
+            *(
+                FakeOnnxArgument(state_name, shape)
+                for state_name, shape in P99_MINI_STATE_SHAPES.items()
+            ),
+        ]
+        self.outputs = [
+            FakeOnnxArgument("probs", (P99_MINI_STEP_PROBABILITY_COUNT,)),
+            *(
+                FakeOnnxArgument(f"new_{state_name}", shape)
+                for state_name, shape in P99_MINI_STATE_SHAPES.items()
+            ),
+        ]
+
+    def get_inputs(self) -> list[FakeOnnxArgument]:
+        return self.inputs
+
+    def get_outputs(self) -> list[FakeOnnxArgument]:
+        return self.outputs
+
+    def get_providers(self) -> list[str]:
+        return ["CPUExecutionProvider"]
+
+    def run(
+        self, output_names: Sequence[str], feed: dict[str, np.ndarray]
+    ) -> list[np.ndarray]:
+        self.audio_inputs.append(feed["audio"].copy())
+        self.state_audio_inputs.append(float(feed["state_audio"].flat[0]))
+        if self.probability_steps:
+            probabilities = self.probability_steps.popleft()
+        else:
+            probabilities = np.full(
+                P99_MINI_STEP_PROBABILITY_COUNT, 0.1, dtype=np.float32
+            )
+        outputs = {"probs": probabilities}
+        outputs.update(
+            {
+                f"new_{state_name}": feed[state_name] + 1
+                for state_name in P99_MINI_STATE_SHAPES
+            }
+        )
+        return [outputs[output_name] for output_name in output_names]
 
 
 def pcm_samples(speech: bool, sample_count: int) -> bytes:
@@ -224,6 +303,52 @@ class Node:
             for chunk in self.outputs
             if control_type(chunk) in (SPEECH_STARTED, SPEECH_STOPPED)
         ]
+
+
+def mini_node(
+    probability_steps: Sequence[Sequence[float]] = (),
+    *,
+    eagerness: str = "high",
+    settings: dict[str, object] | None = None,
+    identity: SessionIdentity | None = None,
+) -> tuple[Node, FakeMiniInferenceSession]:
+    inference_session = FakeMiniInferenceSession(probability_steps)
+    hooks = TurnDetectionHooks(
+        None,
+        eagerness,
+        VADConfig(
+            prefix_padding_ms=0,
+            silence_duration_ms=160,
+            background_margin_db=None,
+        ),
+        SileroSpeechDetector,
+        mini_model=P99MiniModel(inference_session),
+    )
+    node = Node(settings=settings, hooks=hooks, identity=identity)
+    return node, inference_session
+
+
+def replay_partitioned_mini_audio(
+    pcm: bytes, partition_samples: Sequence[int]
+) -> tuple[Node, FakeMiniInferenceSession]:
+    node, inference_session = mini_node()
+    total_sample_count = len(pcm) // 2
+    sample_offset = 0
+    partition_offset = 0
+    while sample_offset < total_sample_count:
+        sample_count = min(
+            partition_samples[partition_offset % len(partition_samples)],
+            total_sample_count - sample_offset,
+        )
+        start_byte = sample_offset * 2
+        end_byte = (sample_offset + sample_count) * 2
+        node.audio(
+            sample_offset * 1000 / SAMPLE_RATE_HZ,
+            pcm[start_byte:end_byte],
+        )
+        sample_offset += sample_count
+        partition_offset += 1
+    return node, inference_session
 
 
 def replay_partitioned_audio(pcm: bytes, partition_samples: Sequence[int]) -> Node:
@@ -524,7 +649,11 @@ def test_factory_resolution_preserves_omitted_and_null_defaults(
         assert model_path == SMART_TURN_MODEL_REPO
         return FakeEndOfTurn([])
 
+    def load_mini(cls: type[P99MiniModel], model_path: str | None) -> P99MiniModel:
+        raise AssertionError("default Smart Turn must not load Mini")
+
     monkeypatch.setattr(SmartTurnEOU, "load", classmethod(load_model))
+    monkeypatch.setattr(P99MiniModel, "load", classmethod(load_mini))
     stage_document = turn_detection_stage().model_dump()
     stage_document["factory"] = {**stage_document["factory"], **factory_overrides}
     config = AudioSessionPipelineConfig(
@@ -541,10 +670,349 @@ def test_factory_resolution_preserves_omitted_and_null_defaults(
     arguments = resolve_stage_factory_args(
         config.stage_named(TURN_DETECTION_STAGE), config
     )
-    assert arguments["model_path"] == SMART_TURN_MODEL_REPO
+    assert arguments["eou_backend"] == "smart_turn"
+    assert arguments["model_path"] is None
     scheduler = create_turn_scheduler(**arguments)
     assert scheduler.session_hooks.vad_config.background_margin_db == expected_margin_db
     assert scheduler.session_hooks.vad_config.silence_duration_ms == expected_silence_ms
+
+
+def test_factory_selects_p99_mini_without_loading_smart_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mini_model = P99MiniModel(FakeMiniInferenceSession())
+    loaded_paths: list[str | None] = []
+
+    def load_smart_turn(cls: type[SmartTurnEOU], model_path: str) -> FakeEndOfTurn:
+        raise AssertionError("p99_mini must not load Smart Turn")
+
+    def load_mini(cls: type[P99MiniModel], model_path: str | None) -> P99MiniModel:
+        loaded_paths.append(model_path)
+        return mini_model
+
+    monkeypatch.setattr(SmartTurnEOU, "load", classmethod(load_smart_turn))
+    monkeypatch.setattr(P99MiniModel, "load", classmethod(load_mini))
+    stage_document = turn_detection_stage().model_dump()
+    stage_document["factory"]["eou_backend"] = "p99_mini"
+    config = AudioSessionPipelineConfig(
+        model_path="unused",
+        stages=[stage_document],
+        session_nodes={
+            "turn_detection": {
+                "stages": [TURN_DETECTION_STAGE],
+                "inputs": ["input:pcm16", "input:session"],
+            }
+        },
+        session_publish={"turn_detection": ["session"]},
+    )
+    arguments = resolve_stage_factory_args(
+        config.stage_named(TURN_DETECTION_STAGE), config
+    )
+    scheduler = create_turn_scheduler(**arguments)
+
+    assert arguments["eou_backend"] == "p99_mini"
+    assert arguments["model_path"] is None
+    assert loaded_paths == [None]
+    assert scheduler.session_hooks.eou_model is None
+    assert scheduler.session_hooks.mini_model is mini_model
+
+
+def test_factory_preserves_explicit_smart_turn_model_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_path = "models/custom-smart-turn.onnx"
+    loaded_paths: list[str] = []
+
+    def load_smart_turn(
+        cls: type[SmartTurnEOU], selected_model_path: str
+    ) -> FakeEndOfTurn:
+        loaded_paths.append(selected_model_path)
+        return FakeEndOfTurn([])
+
+    def load_mini(
+        cls: type[P99MiniModel], selected_model_path: str | None
+    ) -> P99MiniModel:
+        raise AssertionError("Smart Turn must not load Mini")
+
+    monkeypatch.setattr(SmartTurnEOU, "load", classmethod(load_smart_turn))
+    monkeypatch.setattr(P99MiniModel, "load", classmethod(load_mini))
+
+    create_turn_scheduler(model_path=model_path)
+
+    assert loaded_paths == [model_path]
+
+
+def test_p99_mini_resolves_pinned_cpu_model_and_session_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model_file = tmp_path / "turn-1-mini.step.onnx"
+    model_file.write_bytes(b"deterministic fake ONNX artifact")
+    model_sha256 = hashlib.sha256(model_file.read_bytes()).hexdigest()
+    download_calls: list[dict[str, str]] = []
+    session_calls: list[dict[str, object]] = []
+    inference_session = FakeMiniInferenceSession()
+
+    def download_model(**arguments: str) -> str:
+        download_calls.append(arguments)
+        return str(model_file)
+
+    def create_session(
+        model_path: str,
+        *,
+        sess_options: object,
+        providers: list[str],
+    ) -> FakeMiniInferenceSession:
+        session_calls.append(
+            {
+                "model_path": model_path,
+                "sess_options": sess_options,
+                "providers": providers,
+            }
+        )
+        return inference_session
+
+    monkeypatch.setattr(p99_mini, "P99_MINI_MODEL_SHA256", model_sha256)
+    monkeypatch.setattr(p99_mini, "hf_hub_download", download_model)
+    monkeypatch.setattr(p99_mini, "InferenceSession", create_session)
+
+    model = P99MiniModel.load()
+
+    assert download_calls == [
+        {
+            "repo_id": P99_MINI_MODEL_REPO,
+            "filename": P99_MINI_MODEL_FILENAME,
+            "revision": P99_MINI_MODEL_REVISION,
+        }
+    ]
+    assert session_calls[0]["providers"] == ["CPUExecutionProvider"]
+    options = session_calls[0]["sess_options"]
+    assert options.intra_op_num_threads == 1
+    assert options.inter_op_num_threads == 1
+    assert options.execution_mode == p99_mini.ExecutionMode.ORT_SEQUENTIAL
+    assert model.session is inference_session
+
+
+def test_p99_mini_rejects_a_checksum_mismatch_before_session_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model_file = tmp_path / "wrong.onnx"
+    model_file.write_bytes(b"wrong model")
+    monkeypatch.setattr(p99_mini, "P99_MINI_MODEL_SHA256", "0" * 64)
+    monkeypatch.setattr(
+        p99_mini,
+        "InferenceSession",
+        lambda *args, **kwargs: pytest.fail("bad checksum must stop loading"),
+    )
+
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        P99MiniModel.load(str(model_file))
+
+
+@pytest.mark.parametrize(
+    ("argument_group", "argument_name", "invalid_shape"),
+    [
+        ("inputs", "audio", [1, P99_MINI_STEP_SAMPLES - 1]),
+        ("outputs", "probs", [P99_MINI_STEP_PROBABILITY_COUNT, 1]),
+    ],
+)
+def test_p99_mini_rejects_unexpected_fixed_shapes(
+    argument_group: str,
+    argument_name: str,
+    invalid_shape: list[int],
+) -> None:
+    inference_session = FakeMiniInferenceSession()
+    if argument_group == "inputs":
+        argument_descriptors = inference_session.inputs
+    else:
+        argument_descriptors = inference_session.outputs
+    next(
+        argument for argument in argument_descriptors if argument.name == argument_name
+    ).shape = invalid_shape
+
+    with pytest.raises(RuntimeError, match="shape"):
+        P99MiniModel(inference_session)
+
+
+def test_p99_mini_stream_buffers_complete_steps_and_uses_the_last_probability() -> None:
+    probabilities = [0.99] * (P99_MINI_STEP_PROBABILITY_COUNT - 1) + [0.36]
+    inference_session = FakeMiniInferenceSession([probabilities])
+    stream = P99MiniModel(inference_session).new_stream(640)
+
+    first_pcm = pcm_amplitude(16384, P99_MINI_STEP_SAMPLES - 1)
+    stream.push(640, first_pcm)
+    assert stream.score is None
+    assert stream.pending_audio_samples.size == P99_MINI_STEP_SAMPLES - 1
+    assert inference_session.audio_inputs == []
+
+    stream.push(640 + P99_MINI_STEP_SAMPLES - 1, pcm_amplitude(-32768, 1))
+    assert stream.score == pytest.approx(0.36)
+    assert stream.score_sample_index == 640 + P99_MINI_STEP_SAMPLES
+    assert stream.pending_audio_samples.size == 0
+    assert inference_session.audio_inputs[0][0, 0] == pytest.approx(0.5)
+    assert inference_session.audio_inputs[0][0, -1] == pytest.approx(-1.0)
+
+
+def test_p99_mini_streams_keep_recurrent_state_per_turn() -> None:
+    inference_session = FakeMiniInferenceSession()
+    model = P99MiniModel(inference_session)
+    first_turn = model.new_stream(0)
+    second_session = model.new_stream(10000)
+
+    first_turn.push(0, pcm_samples(False, P99_MINI_STEP_SAMPLES))
+    second_session.push(10000, pcm_samples(False, P99_MINI_STEP_SAMPLES))
+    first_turn.push(
+        P99_MINI_STEP_SAMPLES,
+        pcm_samples(False, P99_MINI_STEP_SAMPLES),
+    )
+    next_turn = model.new_stream(20000)
+    next_turn.push(20000, pcm_samples(False, P99_MINI_STEP_SAMPLES))
+
+    assert inference_session.state_audio_inputs == [0.0, 0.0, 1.0, 0.0]
+
+
+def test_mini_latest_shortens_the_pause_for_a_fresh_score() -> None:
+    node, inference_session = mini_node([[0.1] * 8, [0.8] * 8])
+    node.frames(0, [True] * 5)
+    node.frames(160, [False] * 5)
+
+    assert node.session.pause_start_ms == 160
+    assert node.session.required_silence_ms == 1200
+    assert node.session.mini_stream is not None
+    assert node.session.mini_stream.score == pytest.approx(0.8)
+    assert node.session.mini_stream.score_sample_index == 5 * VAD_FRAME_SAMPLES * 2
+
+    node.frames(320, [False])
+    assert node.session.required_silence_ms == 1200
+    node.frames(352, [False])
+
+    assert node.boundaries() == [(SPEECH_STARTED, 0), (SPEECH_STOPPED, 160)]
+    assert not node.session.is_open
+    assert len(inference_session.audio_inputs) == 2
+
+
+@pytest.mark.parametrize(
+    ("score", "score_sample_index"),
+    [(None, None), (0.9, 5 * VAD_FRAME_SAMPLES)],
+    ids=["unavailable", "at-vad-stop"],
+)
+def test_mini_latest_does_not_shorten_for_unavailable_or_stale_scores(
+    score: float | None, score_sample_index: int | None
+) -> None:
+    node, _ = mini_node([[0.1] * 8, [0.1] * 8])
+    node.frames(0, [True] * 5)
+    node.frames(160, [False] * 5)
+    assert node.session.mini_stream is not None
+    node.session.mini_stream.score = score
+    node.session.mini_stream.score_sample_index = score_sample_index
+
+    node.frames(320, [False] * 2)
+
+    assert node.session.required_silence_ms == 1200
+    assert node.session.is_open
+    assert node.boundaries() == [(SPEECH_STARTED, 0)]
+
+
+def test_mini_latest_processes_same_frame_resumption_before_deadline_refresh() -> None:
+    node, _ = mini_node([[0.1] * 8, [0.8] * 8])
+    node.frames(0, [True] * 5)
+    node.frames(160, [False] * 5)
+    stream = node.session.mini_stream
+    assert stream is not None
+    node.frames(320, [False])
+    node.frames(352, [True])
+
+    assert node.boundaries() == [(SPEECH_STARTED, 0)]
+    assert node.session.is_open
+    assert node.session.pause_start_ms is None
+    assert node.session.mini_stream is stream
+
+
+def test_mini_hot_eagerness_uses_the_new_preset_and_mini_threshold() -> None:
+    node, _ = mini_node([[0.1] * 8, [0.8] * 8])
+    node.frames(0, [True] * 5)
+    node.frames(160, [False] * 5)
+    node.control(
+        CONFIGURE,
+        turn_detection={"type": SEMANTIC_VAD, "eagerness": "medium"},
+    )
+    assert node.session.required_silence_ms == 2000
+    assert node.session.policy == SemanticVADConfig.from_eagerness("medium")
+
+    node.frames(320, [False] * 3)
+
+    assert node.boundaries() == [(SPEECH_STARTED, 0), (SPEECH_STOPPED, 160)]
+    assert not node.session.is_open
+
+
+@pytest.mark.parametrize("mode", ["manual", SERVER_VAD], ids=["manual", "server"])
+def test_mini_state_is_cleared_outside_semantic_mode_and_rebuilt_from_history(
+    mode: str,
+) -> None:
+    node, inference_session = mini_node()
+    node.frames(0, [True] * 5)
+    previous_stream = node.session.mini_stream
+    assert previous_stream is not None
+    assert len(inference_session.audio_inputs) == 1
+
+    if mode == "manual":
+        node.control(CONFIGURE, turn_detection=None)
+        node.frames(160, [True] * 5)
+    else:
+        node.control(
+            CONFIGURE,
+            turn_detection={"type": SERVER_VAD, "silence_duration_ms": 800},
+        )
+        node.frames(160, [True] * 5)
+    assert node.session.mini_stream is None
+    assert len(inference_session.audio_inputs) == 1
+
+    node.control(
+        CONFIGURE,
+        turn_detection={"type": SEMANTIC_VAD, "eagerness": "high"},
+    )
+    node.frames(320, [True])
+
+    assert node.session.is_open
+    assert node.session.mini_stream is not None
+    assert node.session.mini_stream is not previous_stream
+    assert inference_session.state_audio_inputs == [0.0, 0.0, 1.0]
+
+
+def test_mini_stream_resets_on_commit_eos_and_session_close() -> None:
+    node, _ = mini_node()
+    node.frames(0, [True])
+    assert node.session.mini_stream is not None
+    node.control(COMMIT)
+    assert node.session.mini_stream is None
+
+    node.audio(1000, pcm_samples(True, VAD_FRAME_SAMPLES), eos=True)
+    assert node.session.mini_stream is None
+
+    node.frames(2000, [True])
+    assert node.session.mini_stream is not None
+    node.hooks.close(node.identity)
+    assert node.identity not in node.hooks.sessions
+
+
+def test_mini_deadline_precedes_later_speech_across_packet_partitions() -> None:
+    pcm = pcm_frames([True] * 5 + [False] * 38 + [True] * 5)
+    partitions = (
+        (VAD_FRAME_SAMPLES,),
+        (1600,),
+        (321,),
+        (1, 511, 7, 2000, 13),
+    )
+    expected_boundaries = [
+        (SPEECH_STARTED, 0),
+        (SPEECH_STOPPED, 160),
+        (SPEECH_STARTED, 1376),
+    ]
+
+    for partition in partitions:
+        node, inference_session = replay_partitioned_mini_audio(pcm, partition)
+        assert node.boundaries() == expected_boundaries
+        assert node.session.is_open
+        assert inference_session.state_audio_inputs[-1] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -1054,6 +1522,7 @@ def test_profiles_keep_their_fused_and_standalone_vad_defaults() -> None:
     assert semantic.session_ports().output.format != PCM16
     assert semantic.stage_named("turn_detection").factory.silence_duration_ms == 160
     assert semantic.stage_named("turn_detection").factory.eagerness == "medium"
+    assert semantic.stage_named("turn_detection").factory.eou_backend == "smart_turn"
     assert semantic.stage_named("turn_detection").factory.background_margin_db == 6.0
 
     server = ConfigManager.from_file(SERVER_PROFILE_PATH).config
@@ -1061,6 +1530,17 @@ def test_profiles_keep_their_fused_and_standalone_vad_defaults() -> None:
     assert "turn_detection" not in server.session_nodes
     assert server.stage_named("vad").factory.silence_duration_ms == 800
     assert server.stage_named("vad").factory.background_margin_db == 6.0
+
+    tts_tool = ConfigManager.from_file(TTS_TOOL_PROFILE_PATH).config
+    tts_tool_factory = tts_tool.stage_named("turn_detection").factory
+    assert tts_tool_factory.eou_backend == "smart_turn"
+    assert tts_tool_factory.eagerness == "high"
+    assert tts_tool_factory.silence_duration_ms == 160
+    assert tts_tool_factory.server_vad_default_silence_duration_ms == 800
+
+    inkling_tool = ConfigManager.from_file(INKLING_TOOL_PROFILE_PATH).config
+    assert "vad" in inkling_tool.session_nodes
+    assert "turn_detection" not in inkling_tool.session_nodes
 
 
 def test_fused_capabilities_and_config_round_trip() -> None:
