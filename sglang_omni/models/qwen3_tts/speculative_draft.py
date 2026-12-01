@@ -51,6 +51,17 @@ class P16DraftRuntime:
     output_alternate: torch.Tensor
     depth_rows: torch.Tensor
     active_rows: torch.Tensor
+    batched_max_batch_size: int = 0
+    batched_lookup_token_indices: torch.Tensor | None = None
+    batched_lookup_valid_rows: torch.Tensor | None = None
+    batched_selector_valid_rows: torch.Tensor | None = None
+    batched_lookup_embeddings: torch.Tensor | None = None
+    batched_input_projection_fp32: torch.Tensor | None = None
+    batched_projection_bf16: torch.Tensor | None = None
+    batched_activation_bf16: torch.Tensor | None = None
+    batched_bias_residual_bf16: torch.Tensor | None = None
+    batched_output_projection_fp32: torch.Tensor | None = None
+    batched_output_bf16: torch.Tensor | None = None
 
     @classmethod
     @torch.no_grad()
@@ -146,6 +157,44 @@ class P16DraftRuntime:
         )
 
     @torch.no_grad()
+    def reserve_batched_gemm(self, max_batch_size: int) -> None:
+        if max_batch_size <= 0 or max_batch_size > self.activation.shape[0]:
+            raise ValueError("P26 draft batch capacity exceeds P16 scratch")
+        else:
+            device = self.hidden_weight.device
+            self.batched_max_batch_size = max_batch_size
+            self.batched_lookup_token_indices = torch.empty(
+                (max_batch_size,), device=device, dtype=torch.long
+            )
+            self.batched_lookup_valid_rows = torch.empty(
+                (max_batch_size,), device=device, dtype=torch.bool
+            )
+            self.batched_selector_valid_rows = torch.empty(
+                (max_batch_size,), device=device, dtype=torch.bool
+            )
+            self.batched_lookup_embeddings = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            )
+            self.batched_input_projection_fp32 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.float32
+            )
+            self.batched_projection_bf16 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            )
+            self.batched_activation_bf16 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            )
+            self.batched_bias_residual_bf16 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            )
+            self.batched_output_projection_fp32 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.float32
+            )
+            self.batched_output_bf16 = torch.empty(
+                (max_batch_size, 1024), device=device, dtype=torch.bfloat16
+            )
+
+    @torch.no_grad()
     def step(
         self,
         hidden_state: torch.Tensor,
@@ -155,6 +204,7 @@ class P16DraftRuntime:
         active_rows: torch.Tensor | None = None,
         activation_output: torch.Tensor | None = None,
         hidden_output: torch.Tensor | None = None,
+        use_batched_gemm: bool = False,
     ) -> torch.Tensor:
         if hidden_state.ndim != 2 or hidden_state.shape[1] != 1024:
             raise ValueError("P16 draft hidden states must have shape [batch, 1024]")
@@ -234,29 +284,119 @@ class P16DraftRuntime:
             raise ValueError("P16 draft output buffers must share the input device")
         else:
             pass
-        input_projection[(1024, batch_size)](
-            hidden_state,
-            token_id,
-            self.embedding_depth_lut,
-            self.hidden_weight,
-            activation,
-            depth_values,
-            active_row_values,
-            WIDTH=1024,
-            BLOCK_ROWS=1,
-            num_warps=4,
-        )
-        output_projection[(256, batch_size)](
-            hidden_state,
-            activation,
-            self.output_weight,
-            self.output_bias,
-            output,
-            active_row_values,
-            WIDTH=1024,
-            OUTPUTS_PER_CTA=4,
-            num_warps=4,
-        )
+        if use_batched_gemm:
+            scratch_tensors = (
+                self.batched_lookup_token_indices,
+                self.batched_lookup_valid_rows,
+                self.batched_selector_valid_rows,
+                self.batched_lookup_embeddings,
+                self.batched_input_projection_fp32,
+                self.batched_projection_bf16,
+                self.batched_activation_bf16,
+                self.batched_bias_residual_bf16,
+                self.batched_output_projection_fp32,
+                self.batched_output_bf16,
+            )
+            if batch_size > self.batched_max_batch_size or any(
+                tensor is None for tensor in scratch_tensors
+            ):
+                raise RuntimeError("P26 draft GEMM scratch was not reserved")
+            else:
+                lookup_token_indices = self.batched_lookup_token_indices[:batch_size]
+                lookup_valid_rows = self.batched_lookup_valid_rows[:batch_size]
+                selector_valid_rows = self.batched_selector_valid_rows[:batch_size]
+                lookup_embeddings = self.batched_lookup_embeddings[:batch_size]
+                input_projection_fp32 = self.batched_input_projection_fp32[
+                    :batch_size
+                ]
+                projection_bf16 = self.batched_projection_bf16[:batch_size]
+                activation_bf16 = self.batched_activation_bf16[:batch_size]
+                bias_residual_bf16 = self.batched_bias_residual_bf16[:batch_size]
+                output_projection_fp32 = self.batched_output_projection_fp32[
+                    :batch_size
+                ]
+                output_bf16 = self.batched_output_bf16[:batch_size]
+                torch.ge(depth_values, 1, out=lookup_valid_rows)
+                torch.le(depth_values, 14, out=selector_valid_rows)
+                lookup_valid_rows.logical_and_(selector_valid_rows)
+                torch.ge(token_id, 0, out=selector_valid_rows)
+                lookup_valid_rows.logical_and_(selector_valid_rows)
+                torch.lt(token_id, 2048, out=selector_valid_rows)
+                lookup_valid_rows.logical_and_(selector_valid_rows)
+                lookup_valid_rows.logical_and_(active_row_values)
+                depth_values.sub_(1).clamp_(0, 13).mul_(2048)
+                torch.clamp(token_id, 0, 2047, out=lookup_token_indices)
+                depth_values.add_(lookup_token_indices)
+                torch.where(
+                    lookup_valid_rows,
+                    depth_values,
+                    0,
+                    out=depth_values,
+                )
+                torch.index_select(
+                    self.embedding_depth_lut,
+                    0,
+                    depth_values,
+                    out=lookup_embeddings,
+                )
+                torch.mm(
+                    hidden_state,
+                    self.hidden_weight.T,
+                    torch.float32,
+                    out=input_projection_fp32,
+                )
+                input_projection_fp32.add_(lookup_embeddings)
+                projection_bf16.copy_(input_projection_fp32)
+                input_projection_fp32.copy_(projection_bf16)
+                input_projection_fp32.neg_().exp_().add_(1.0).reciprocal_()
+                input_projection_fp32.mul_(projection_bf16)
+                activation_bf16.copy_(input_projection_fp32)
+                torch.where(
+                    lookup_valid_rows[:, None],
+                    activation_bf16,
+                    activation[:batch_size],
+                    out=activation[:batch_size],
+                )
+                bias_residual_bf16.copy_(hidden_state)
+                bias_residual_bf16.add_(self.output_bias)
+                torch.mm(
+                    activation[:batch_size],
+                    self.output_weight.T,
+                    torch.float32,
+                    out=output_projection_fp32,
+                )
+                output_projection_fp32.add_(bias_residual_bf16)
+                output_bf16.copy_(output_projection_fp32)
+                torch.where(
+                    active_row_values[:, None],
+                    output_bf16,
+                    output[:batch_size],
+                    out=output[:batch_size],
+                )
+        else:
+            input_projection[(1024, batch_size)](
+                hidden_state,
+                token_id,
+                self.embedding_depth_lut,
+                self.hidden_weight,
+                activation,
+                depth_values,
+                active_row_values,
+                WIDTH=1024,
+                BLOCK_ROWS=1,
+                num_warps=4,
+            )
+            output_projection[(256, batch_size)](
+                hidden_state,
+                activation,
+                self.output_weight,
+                self.output_bias,
+                output,
+                active_row_values,
+                WIDTH=1024,
+                OUTPUTS_PER_CTA=4,
+                num_warps=4,
+            )
         return output[:batch_size]
 
 

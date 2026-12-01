@@ -467,6 +467,157 @@ def test_batched_draft_step_matches_depth_selected_rows_and_masks_inactive() -> 
     assert runtime.output[3].eq(-9.0).all()
 
 
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.cuda.is_bf16_supported()
+    or speculative_draft_triton is None,
+    reason="CUDA BF16 is required",
+)
+@torch.inference_mode()
+def test_batched_draft_gemm_matches_three_chained_gemv_steps() -> None:
+    device = torch.device("cuda")
+    batch_size = 4
+    hidden_size = 1024
+    active_rows = torch.tensor([True, False, True, True], device=device)
+    active_row_indices = torch.tensor([0, 2, 3], device=device)
+    embedding_depth_lut = torch.zeros(
+        (14 * 2048, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    step_depths = (
+        torch.tensor([1, 99, 4, 7], device=device),
+        torch.tensor([2, 99, 8, 3], device=device),
+        torch.tensor([10, 0, 14, 6], device=device),
+    )
+    step_tokens = (
+        torch.tensor([3, 10000, 511, 19], device=device),
+        torch.tensor([41, 10000, 9, 2047], device=device),
+        torch.tensor([202, 10000, 1023, 77], device=device),
+    )
+    step_embedding_values = (
+        (0.25, 0.5, 0.75),
+        (0.125, 0.375, 0.625),
+        (0.2, 0.4, 0.8),
+    )
+    for step_index in range(3):
+        for active_row_index, row_index in enumerate((0, 2, 3)):
+            table_row = (
+                (int(step_depths[step_index][row_index]) - 1) * 2048
+                + int(step_tokens[step_index][row_index])
+            )
+            embedding_depth_lut[table_row].fill_(
+                step_embedding_values[step_index][active_row_index]
+            )
+
+    hidden_weight = torch.eye(hidden_size, device=device, dtype=torch.bfloat16)
+    output_weight = torch.eye(hidden_size, device=device, dtype=torch.bfloat16)
+    output_bias = torch.zeros(hidden_size, device=device, dtype=torch.bfloat16)
+
+    def make_runtime() -> P16DraftRuntime:
+        return P16DraftRuntime(
+            hidden_weight=hidden_weight,
+            output_weight=output_weight,
+            output_bias=output_bias,
+            embedding_depth_lut=embedding_depth_lut,
+            activation=torch.full(
+                (batch_size, hidden_size),
+                -7.0,
+                device=device,
+                dtype=torch.bfloat16,
+            ),
+            output=torch.full(
+                (batch_size, hidden_size),
+                -9.0,
+                device=device,
+                dtype=torch.bfloat16,
+            ),
+            output_alternate=torch.full(
+                (batch_size, hidden_size),
+                -11.0,
+                device=device,
+                dtype=torch.bfloat16,
+            ),
+            depth_rows=torch.empty(batch_size, device=device, dtype=torch.long),
+            active_rows=torch.empty(batch_size, device=device, dtype=torch.bool),
+        )
+
+    gemv_runtime = make_runtime()
+    gemm_runtime = make_runtime()
+    gemm_runtime.reserve_batched_gemm(batch_size)
+    gemv_hidden = torch.zeros(
+        (batch_size, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    gemv_hidden[:, 0] = torch.tensor(
+        [0.125, 0.25, 0.375, 0.5], device=device, dtype=torch.bfloat16
+    )
+    gemm_hidden = gemv_hidden.clone()
+    for step_index in range(3):
+        gemm_input_hidden = gemm_hidden
+        if step_index % 2 == 0:
+            gemv_output = gemv_runtime.output
+            gemm_output = gemm_runtime.output
+        else:
+            gemv_output = gemv_runtime.output_alternate
+            gemm_output = gemm_runtime.output_alternate
+        gemv_hidden = gemv_runtime.step(
+            gemv_hidden,
+            step_tokens[step_index],
+            step_depths[step_index],
+            active_rows=active_rows,
+            hidden_output=gemv_output,
+        )
+        gemm_hidden = gemm_runtime.step(
+            gemm_hidden,
+            step_tokens[step_index],
+            step_depths[step_index],
+            active_rows=active_rows,
+            hidden_output=gemm_output,
+            use_batched_gemm=True,
+        )
+        torch.testing.assert_close(
+            gemm_hidden[active_row_indices],
+            gemv_hidden[active_row_indices],
+            **BF16_GEMM_ROUNDING,
+        )
+        expected_input_projection = (
+            gemm_hidden.new_empty((batch_size, hidden_size), dtype=torch.float32)
+        )
+        expected_input_projection.copy_(
+            torch.mm(
+                gemm_input_hidden.float(),
+                hidden_weight.float().T,
+            )
+        )
+        expected_input_projection.add_(
+            embedding_depth_lut[
+                (step_depths[step_index] - 1).clamp(0, 13) * 2048
+                + step_tokens[step_index].clamp(0, 2047)
+            ].float()
+        )
+        expected_projection_bf16 = expected_input_projection.to(torch.bfloat16)
+        expected_activation = (
+            expected_projection_bf16.float()
+            / (1.0 + torch.exp(-expected_projection_bf16.float()))
+        ).to(torch.bfloat16)
+        expected_residual = (gemm_input_hidden.float() + output_bias.float()).to(
+            torch.bfloat16
+        )
+        expected_hidden = (
+            expected_activation.float() + expected_residual.float()
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            gemm_hidden[active_row_indices],
+            expected_hidden[active_row_indices],
+            **BF16_GEMM_ROUNDING,
+        )
+        inactive_value = -9.0 if step_index % 2 == 0 else -11.0
+        assert torch.equal(
+            gemm_hidden[1],
+            torch.full_like(gemm_hidden[1], inactive_value),
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("batch_size", [1, 3, 32, 64])
 @torch.inference_mode()

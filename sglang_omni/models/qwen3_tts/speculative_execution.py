@@ -2493,6 +2493,9 @@ class PredictorSpeculativeMixin:
                                 proposal_index, :batch_size
                             ],
                             hidden_output=draft_hidden_output,
+                            use_batched_gemm=self.code_predictor_p26_enabled_for_batch(
+                                "draft", batch_size
+                            ),
                         )
                     with self.code_predictor_spec_nvtx_range("draft GEMV"):
                         proposal_logits = grouped_lm_head_warp_accumulate(
