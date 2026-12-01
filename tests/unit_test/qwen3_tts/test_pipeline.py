@@ -7120,6 +7120,7 @@ def test_qwen3_tts_streaming_vocoder_short_utterance_flushes_complete_audio() ->
     ],
 )
 def test_qwen3_tts_stream_output_prepends_reference_once(device_type: str) -> None:
+    """The first stream output includes reference codes and preserves event scope."""
     from sglang_omni.models.qwen3_tts.request_builders import (
         make_qwen3_tts_scheduler_adapters,
     )
@@ -7173,6 +7174,57 @@ def test_qwen3_tts_stream_output_prepends_reference_once(device_type: str) -> No
     assert "ref_code_len" not in second[0].metadata
     if device_type != "cpu":
         assert second[0].metadata["codes_ready_event"] is data.codes_ready_event
+    else:
+        pass
+    if device_type == "cuda":
+        device = torch.device("cuda", torch.cuda.current_device())
+        producer_stream = torch.cuda.Stream(device=device)
+        consumer_stream = torch.cuda.Stream(device=device)
+        produced_codes = torch.empty((16,), device=device_type, dtype=torch.long)
+        producer_ready = torch.cuda.Event()
+        unrelated_work_done = torch.cuda.Event()
+        gate_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(gate_stream):
+            torch.cuda._sleep(
+                1_000_000_000
+            )  # noqa: leading-underscore  # upstream name
+            unrelated_work_done.record(gate_stream)
+        with torch.cuda.stream(producer_stream):
+            produced_codes.fill_(13)
+            producer_ready.record(producer_stream)
+            producer_stream.wait_event(unrelated_work_done)
+            unrelated_talker_work = torch.empty((1 << 20,), device=device_type)
+            unrelated_talker_work.fill_(1)
+        snapshot_data = Qwen3TTSSGLangRequestData(
+            latest_stream_code_chunk=produced_codes,
+            codes_ready_event=producer_ready,
+            stream_codec_output=True,
+            stage_payload=payload,
+        )
+
+        producer_ready.synchronize()
+        assert not unrelated_work_done.query()
+        with torch.cuda.stream(producer_stream):
+            (snapshot_message,) = stream_output_builder(
+                payload.request_id, snapshot_data, None
+            )
+        assert snapshot_message.metadata["codes_ready_event"] is producer_ready
+        assert snapshot_data.codes_ready_event is producer_ready
+        with torch.cuda.stream(consumer_stream):
+            consumer_stream.wait_event(snapshot_message.metadata["codes_ready_event"])
+            consumed_codes = snapshot_message.data.clone()
+            consumer_ready = torch.cuda.Event()
+            consumer_ready.record(consumer_stream)
+        consumer_ready.synchronize()
+
+        assert snapshot_message.data.device == device
+        assert consumed_codes.cpu().tolist() == [[13] * 16]
+        assert not unrelated_work_done.query()
+        unrelated_work_done.synchronize()
+        producer_stream.synchronize()
+        del unrelated_talker_work
+    else:
+        pass
 
 
 def test_qwen3_tts_stream_output_marks_bootstrap_silence_suppression() -> None:
@@ -8618,60 +8670,6 @@ def test_qwen3_tts_stream_builder_waits_before_reference_code_concatenation(
 
     assert message.data.tolist() == [[9, 9], [1, 2]]
     assert message.metadata["codes_ready_event"] is data.codes_ready_event
-
-
-@pytest.mark.accelerator
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_qwen3_tts_stream_builder_preserves_ready_snapshot_event() -> None:
-    """A later Talker operation cannot replace the event for a ready frame."""
-    device = torch.device("cuda")
-    payload = make_payload(inputs="target", params={"stream": True})
-    _, _, stream_output_builder = (
-        qwen3_request_builders.make_qwen3_tts_scheduler_adapters(
-            model=None,
-            wrapper=None,
-        )
-    )
-    producer_stream = torch.cuda.Stream(device=device)
-    consumer_stream = torch.cuda.Stream(device=device)
-    produced_codes = torch.empty((16,), device=device, dtype=torch.long)
-    producer_ready = torch.cuda.Event()
-    unrelated_work_done = torch.cuda.Event()
-    gate_stream = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(gate_stream):
-        torch.cuda._sleep(1_000_000_000)  # noqa: leading-underscore  # upstream name
-        unrelated_work_done.record(gate_stream)
-    with torch.cuda.stream(producer_stream):
-        produced_codes.fill_(13)
-        producer_ready.record(producer_stream)
-        producer_stream.wait_event(unrelated_work_done)
-        unrelated_talker_work = torch.empty((1 << 20,), device=device)
-        unrelated_talker_work.fill_(1)
-    data = Qwen3TTSSGLangRequestData(
-        latest_stream_code_chunk=produced_codes,
-        codes_ready_event=producer_ready,
-        stream_codec_output=True,
-        stage_payload=payload,
-    )
-
-    producer_ready.synchronize()
-    assert not unrelated_work_done.query()
-    with torch.cuda.stream(producer_stream):
-        (message,) = stream_output_builder(payload.request_id, data, None)
-    assert message.metadata["codes_ready_event"] is producer_ready
-    assert data.codes_ready_event is producer_ready
-    with torch.cuda.stream(consumer_stream):
-        consumer_stream.wait_event(message.metadata["codes_ready_event"])
-        consumed_codes = message.data.clone()
-        consumer_ready = torch.cuda.Event()
-        consumer_ready.record(consumer_stream)
-    consumer_ready.synchronize()
-
-    assert message.data.device == device
-    assert consumed_codes.cpu().tolist() == [[13] * 16]
-    assert not unrelated_work_done.query()
-    unrelated_work_done.synchronize()
-    producer_stream.synchronize()
 
 
 @pytest.mark.accelerator

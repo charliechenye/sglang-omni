@@ -838,17 +838,24 @@ def test_retracted_request_history_gets_its_own_storage_before_requeue(
     ]
 
 
-@pytest.mark.parametrize("plain_fallback", [False, True])
-def test_kv_pressure_retraction_resolves_model_work_before_releasing_kv(
+@pytest.mark.parametrize(
+    ("plain_fallback", "forced_retraction"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_retraction_resolves_model_work_before_kv_release(
     monkeypatch: pytest.MonkeyPatch,
     plain_fallback: bool,
+    forced_retraction: bool,
 ) -> None:
+    """Retraction resolves model work first and does not add memory checks."""
     events: list[str] = []
-    request = retractable_request("deferred")
-    request.is_retracted = True
+    memory_checks: list[None] = []
+    request = retractable_request("owner")
+    request.is_retracted = not forced_retraction
     scheduler = requeue_scheduler()
     scheduler.enable_plain_fallback = plain_fallback
     scheduler.pending_batches = lambda: []
+    scheduler.forward_ct = 1
     scheduler.model_runner = SimpleNamespace(
         can_flush_cache=lambda: False,
         before_request_cleanup=lambda request_id, succeeded: events.append(
@@ -857,79 +864,53 @@ def test_kv_pressure_retraction_resolves_model_work_before_releasing_kv(
         on_request_retracted=lambda request_id: events.append(f"requeued {request_id}"),
     )
     batch = ScheduleBatch(reqs=[request], batch_is_full=False)
-    batch.check_decode_mem = lambda: False
-
-    def release_request(_batch: ScheduleBatch) -> tuple[list[Req], float, list[Req]]:
-        events.append("release kv")
-        OmniScheduler._add_request_to_queue(
-            scheduler, request, is_retracted=True
-        )  # noqa: leading-underscore  # production name
-        return [], 0.0, []
-
-    monkeypatch.setattr(ScheduleBatch, "retract_decode", release_request)
-
-    def release_and_requeue(_scheduler: OmniScheduler, _batch: ScheduleBatch) -> None:
-        assert not _batch.check_decode_mem()
-        _batch.retract_decode()
-        return None
-
-    monkeypatch.setattr(
-        omni_scheduler_module._Upstream, "update_running_batch", release_and_requeue
-    )  # noqa: leading-underscore  # production name
-
-    OmniScheduler.update_running_batch(scheduler, batch)
-
-    assert events == [
-        "cleanup deferred True",
-        "release kv",
-        "requeued deferred",
-    ]
-
-
-def test_forced_retraction_resolves_model_work_before_kv_release(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-    scheduler = requeue_scheduler()
-    scheduler.enable_plain_fallback = False
-    scheduler.forward_ct = 1
-    scheduler.model_runner = SimpleNamespace(
-        can_flush_cache=lambda: False,
-        before_request_cleanup=lambda request_id, succeeded: events.append(
-            f"cleanup {request_id} {succeeded}"
-        ),
-    )
-    memory_checks: list[None] = []
-    batch = ScheduleBatch(reqs=[retractable_request("owner")], batch_is_full=False)
 
     def check_decode_mem() -> bool:
         memory_checks.append(None)
-        return True
+        return forced_retraction
 
     batch.check_decode_mem = check_decode_mem
 
     def release_request(_batch: ScheduleBatch) -> tuple[list[Req], float, list[Req]]:
         events.append("release kv")
+        if not forced_retraction:
+            OmniScheduler._add_request_to_queue(
+                scheduler, request, is_retracted=True
+            )  # noqa: leading-underscore  # production name
+        else:
+            pass
         return [], 0.0, []
 
     monkeypatch.setattr(ScheduleBatch, "retract_decode", release_request)
-    monkeypatch.setattr(omni_scheduler_module, "TEST_RETRACT", True)
+    monkeypatch.setattr(omni_scheduler_module, "TEST_RETRACT", forced_retraction)
 
-    def force_retract(_scheduler: OmniScheduler, _batch: ScheduleBatch):
-        assert omni_scheduler_module.TEST_RETRACT
-        assert _scheduler.forward_ct == 1
-        assert _batch.check_decode_mem()
+    def update_upstream(_scheduler: OmniScheduler, _batch: ScheduleBatch):
+        if forced_retraction:
+            assert omni_scheduler_module.TEST_RETRACT
+            assert _scheduler.forward_ct == 1
+            assert _batch.check_decode_mem()
+        else:
+            assert not _batch.check_decode_mem()
         _batch.retract_decode()
-        return batch
+        if forced_retraction:
+            return _batch
+        else:
+            return None
 
     monkeypatch.setattr(
-        omni_scheduler_module._Upstream,  # noqa: leading-underscore  # production name
+        omni_scheduler_module._Upstream,
         "update_running_batch",
-        force_retract,
-    )
+        update_upstream,
+    )  # noqa: leading-underscore  # production name
 
-    assert OmniScheduler.update_running_batch(scheduler, batch) is batch
-    assert events == ["cleanup owner True", "release kv"]
+    result = OmniScheduler.update_running_batch(scheduler, batch)
+
+    if forced_retraction:
+        assert result is batch
+        assert events == ["cleanup owner True", "release kv"]
+    else:
+        assert result is None
+        assert events == ["cleanup owner True", "release kv", "requeued owner"]
     assert memory_checks == [None]
 
 

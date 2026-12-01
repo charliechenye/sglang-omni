@@ -4214,26 +4214,15 @@ class OmniScheduler(Generic[RequestDataT]):
                 else:
                     waiting_queue.append(req)
             self.waiting_queue = waiting_queue
-        if (
-            model_runner is not None
-            and model_work_pending
-            and defer_running_cleanup
-            and not running_abort
-        ):
-            model_runner.before_request_cleanup(request_id, succeeded=False)
-        else:
-            pass
-        if (
-            not running_abort
-            and immediate_reqs
-            and model_runner is not None
-            and model_work_pending
-        ):
-            for req in immediate_reqs:
-                if req.rid is not None:
-                    model_runner.on_request_terminal(req.rid, succeeded=False)
-                else:
-                    pass
+        if model_runner is not None and model_work_pending and not running_abort:
+            if defer_running_cleanup:
+                model_runner.before_request_cleanup(request_id, succeeded=False)
+            else:
+                pass
+            if immediate_reqs:
+                model_runner.on_request_terminal(request_id, succeeded=False)
+            else:
+                pass
         else:
             pass
         if not running_abort:

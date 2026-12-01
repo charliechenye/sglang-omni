@@ -619,23 +619,36 @@ class Qwen3TTSModelRunner(ModelRunner):
                         speculative_frame.summed_embeddings[0, 0].detach().clone()
                     )
         except BaseException:
-            self.pending_conditional_frame_publication = None
-            self.has_pending_code_step = False
             if self.provisional_talker_owner is not None:
                 terminate_gpu_worker()
+            else:
+                pass
             raise
-        self.pending_conditional_frame_publication = None
-        self.has_pending_code_step = False
+        finally:
+            self.pending_conditional_frame_publication = None
+            self.has_pending_code_step = False
 
-    def before_request_cleanup(self, request_id: str, succeeded: bool) -> None:
+    def _pending_publication_for_cleanup(  # noqa: leading-underscore  # cleanup invariant helper
+        self,
+    ) -> PendingConditionalFramePublication | None:
         if self.provisional_talker_owner is not None:
             terminate_gpu_worker()
+        else:
+            pass
         pending_frame = self.pending_conditional_frame_publication
         if (
             pending_frame is None
             and self.model.code_predictor_conditional_runtime.pending_frame is not None
         ):
             terminate_gpu_worker()
+        else:
+            pass
+        return pending_frame
+
+    def before_request_cleanup(self, request_id: str, succeeded: bool) -> None:
+        pending_frame = (
+            self._pending_publication_for_cleanup()
+        )  # noqa: leading-underscore  # cleanup invariant helper
         if pending_frame is not None and pending_frame.owner_request_id == request_id:
             self.resolve_pending_frame(
                 pending_frame,
@@ -644,14 +657,9 @@ class Qwen3TTSModelRunner(ModelRunner):
             )
 
     def shutdown(self) -> None:
-        if self.provisional_talker_owner is not None:
-            terminate_gpu_worker()
-        pending_frame = self.pending_conditional_frame_publication
-        if (
-            pending_frame is None
-            and self.model.code_predictor_conditional_runtime.pending_frame is not None
-        ):
-            terminate_gpu_worker()
+        pending_frame = (
+            self._pending_publication_for_cleanup()
+        )  # noqa: leading-underscore  # cleanup invariant helper
         if pending_frame is not None:
             self.resolve_pending_frame(
                 pending_frame, publish=False, queue_feedback=False
