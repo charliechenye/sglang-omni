@@ -24,6 +24,10 @@ from sglang_omni.models.qwen3_tts.speculative_acceptance import (
     accept_speculative_candidates_compact,
 )
 from sglang_omni.models.qwen3_tts.speculative_commit import commit_speculative_codes
+from sglang_omni.models.qwen3_tts.speculative_draft import P16DraftRuntime
+from sglang_omni.models.qwen3_tts.speculative_draft import (
+    triton as speculative_draft_triton,
+)
 from sglang_omni.models.qwen3_tts.speculative_execution import (
     ConditionalCompletionReceipt,
     ConditionalPendingSpeculativeFrame,
@@ -33,6 +37,7 @@ from sglang_omni.models.qwen3_tts.speculative_execution import (
 )
 from sglang_omni.models.qwen3_tts.speculative_prepare import (
     SpeculativeVerifierInputs,
+    prepare_speculative_round_metadata,
     prepare_speculative_verification_inputs,
 )
 from sglang_omni.models.qwen3_tts.speculative_rng import (
@@ -40,6 +45,7 @@ from sglang_omni.models.qwen3_tts.speculative_rng import (
     speculative_uniforms,
     speculative_uniforms_frame_pool,
 )
+from sglang_omni.utils.predictor_layers import MAX_FUSED_ROWS
 from sglang_omni.vendor.sglang.layers import RMSNorm
 from tests.unit_test.qwen3_tts.test_predictor_cuda_graph import (
     DTYPE,
@@ -74,6 +80,45 @@ def conditional_round_ledger(device: torch.device) -> torch.Tensor:
         )
         depth = next_depth
     return ledger
+
+
+def conditional_batch_round_ledger(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ledger = torch.full((3, 14, 9), -1, device=device, dtype=torch.long)
+    states = torch.tensor(
+        [[15, 4, 0], [15, 14, 0], [1, 0, 0]],
+        device=device,
+        dtype=torch.int32,
+    )
+    for row_index, accept_all in enumerate((True, False)):
+        depth = 1
+        round_index = 0
+        while depth < 15:
+            verify_width = min(4, 15 - depth)
+            proposal_count = verify_width - 1
+            accepted_count = proposal_count if accept_all else 0
+            committed_count = accepted_count + 1
+            rejected = int(accepted_count < proposal_count)
+            next_depth = depth + committed_count
+            ledger[row_index, round_index] = torch.tensor(
+                [
+                    accepted_count,
+                    int(next_depth < 15),
+                    proposal_count,
+                    committed_count,
+                    int(rejected == 0),
+                    rejected,
+                    verify_width,
+                    next_depth,
+                    0,
+                ],
+                device=device,
+                dtype=torch.long,
+            )
+            depth = next_depth
+            round_index += 1
+    return ledger, states
 
 
 def conditional_cuda_receipt(
@@ -158,9 +203,272 @@ def require_h200_conditional_graph(device: torch.device) -> None:
         pytest.skip("conditional graph bridge requires H200 and CUDA 12.8 or newer")
 
 
+@pytest.mark.accelerator
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("batch_size", [2, 4, 8, 16, 32, 64])
+def test_batched_round_metadata_preserves_row_major_and_query_selectors(
+    batch_size: int,
+) -> None:
+    device = torch.device("cuda")
+    verify_width = 4
+    proposal_width = verify_width - 1
+    proposal_rows = batch_size * proposal_width
+    target_rows = batch_size * verify_width
+    depth_pattern = [1, 13, 14, 4, 10, 2, 14, 5, 1, 13, 14, 3, 8, 5, 12, 2]
+    committed_depths = torch.tensor(
+        [depth_pattern[row % len(depth_pattern)] for row in range(batch_size)],
+        device=device,
+        dtype=torch.long,
+    )
+    active_rows = torch.ones(batch_size, device=device, dtype=torch.bool)
+    temperatures = torch.full((batch_size,), 0.9, device=device)
+    top_ks = torch.full((batch_size,), 50, device=device, dtype=torch.long)
+    top_ps = torch.ones(batch_size, device=device)
+    proposal_head_offsets = torch.arange(
+        proposal_rows, device=device, dtype=torch.long
+    ).remainder_(proposal_width)
+    proposal_head_indices = torch.empty(proposal_rows, device=device, dtype=torch.long)
+    proposal_active_rows = torch.empty(proposal_rows, device=device, dtype=torch.bool)
+    proposal_counts = torch.empty(batch_size, device=device, dtype=torch.long)
+    valid_query_counts = torch.empty_like(proposal_counts)
+    proposal_temperatures = torch.empty(proposal_rows, device=device)
+    proposal_top_ks = torch.empty(proposal_rows, device=device, dtype=torch.long)
+    proposal_top_ps = torch.empty(proposal_rows, device=device)
+    target_temperatures = torch.empty(target_rows, device=device)
+    target_top_ks = torch.empty(target_rows, device=device, dtype=torch.long)
+    target_top_ps = torch.empty(target_rows, device=device)
+    query_head_indices = torch.empty(
+        proposal_width, batch_size, device=device, dtype=torch.long
+    )
+    query_active_rows = torch.empty(
+        proposal_width, batch_size, device=device, dtype=torch.bool
+    )
+    query_temperatures = torch.empty(proposal_width, batch_size, device=device)
+    query_top_ks = torch.empty(
+        proposal_width, batch_size, device=device, dtype=torch.long
+    )
+    query_top_ps = torch.empty(proposal_width, batch_size, device=device)
+
+    assert prepare_speculative_round_metadata(
+        committed_depths,
+        active_rows,
+        temperatures,
+        top_ks,
+        top_ps,
+        proposal_head_offsets,
+        proposal_head_indices,
+        proposal_active_rows,
+        proposal_counts,
+        valid_query_counts,
+        proposal_temperatures,
+        proposal_top_ks,
+        proposal_top_ps,
+        target_temperatures,
+        target_top_ks,
+        target_top_ps,
+        verify_width,
+        16,
+        proposal_query_head_indices=query_head_indices,
+        proposal_query_active_rows=query_active_rows,
+        proposal_query_temperatures=query_temperatures,
+        proposal_query_top_ks=query_top_ks,
+        proposal_query_top_ps=query_top_ps,
+    )
+
+    expected_proposals = (14 - committed_depths).clamp(max=proposal_width)
+    torch.testing.assert_close(proposal_counts, expected_proposals)
+    torch.testing.assert_close(valid_query_counts, expected_proposals + 1)
+    expected_active = (
+        torch.arange(proposal_width, device=device)[None, :]
+        < expected_proposals[:, None]
+    )
+    expected_row_major_heads = (
+        committed_depths[:, None] + torch.arange(proposal_width, device=device)
+    ).reshape(-1)
+    torch.testing.assert_close(proposal_head_indices, expected_row_major_heads)
+    torch.testing.assert_close(
+        query_head_indices,
+        (
+            committed_depths[:, None] + torch.arange(proposal_width, device=device)
+        ).transpose(0, 1),
+    )
+    torch.testing.assert_close(proposal_active_rows, expected_active.reshape(-1))
+    torch.testing.assert_close(query_active_rows, expected_active.transpose(0, 1))
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_batched_verifier_uses_each_request_depth_and_kv_position() -> None:
+    device = torch.device("cuda")
+    batch_size = 4
+    verify_width = 4
+    hidden_size = 16
+    projected_tables = (
+        torch.arange(14 * 32 * hidden_size, device=device, dtype=torch.float32)
+        .reshape(14, 32, hidden_size)
+        .to(torch.bfloat16)
+    )
+    pending_tokens = torch.tensor([3, 9, 17, 10000], device=device)
+    draft_tokens = torch.tensor(
+        [[4, 5, 6], [10, 11, 12], [18, 19, 10000], [10000, 10000, 10000]],
+        device=device,
+    )
+    committed_depths = torch.tensor([1, 4, 12, 7], device=device)
+    logical_kv_lengths = torch.tensor([2, 8, 19, 14], device=device)
+    active_rows = torch.tensor([True, True, True, False], device=device)
+    proposal_counts = torch.tensor([3, 3, 2, 0], device=device)
+    outputs = SpeculativeVerifierInputs(
+        token_embeddings=torch.empty(
+            (batch_size, verify_width, hidden_size),
+            device=device,
+            dtype=torch.bfloat16,
+        ),
+        positions=torch.empty(
+            batch_size * verify_width, device=device, dtype=torch.long
+        ),
+        target_head_indices=torch.empty(
+            (batch_size, verify_width), device=device, dtype=torch.long
+        ),
+        valid_queries=torch.empty(
+            (batch_size, verify_width), device=device, dtype=torch.bool
+        ),
+    )
+
+    assert prepare_speculative_verification_inputs(
+        pending_tokens,
+        draft_tokens,
+        committed_depths,
+        logical_kv_lengths,
+        active_rows,
+        proposal_counts,
+        projected_tables,
+        outputs,
+    )
+
+    expected_valid = torch.tensor(
+        [
+            [True, True, True, True],
+            [True, True, True, True],
+            [True, True, True, False],
+            [False, False, False, False],
+        ],
+        device=device,
+    )
+    expected_tokens = torch.tensor(
+        [[3, 4, 5, 6], [9, 10, 11, 12], [17, 18, 19, 0], [10000, 0, 0, 0]],
+        device=device,
+    )
+    expected_depths = (
+        committed_depths[:, None] + torch.arange(verify_width, device=device)[None, :]
+    )
+    expected_positions = torch.tensor(
+        [[2, 3, 4, 5], [8, 9, 10, 11], [19, 20, 21, -1], [-1, -1, -1, -1]],
+        device=device,
+    )
+    expected_heads = torch.tensor(
+        [[1, 2, 3, 4], [4, 5, 6, 7], [12, 13, 14, 0], [0, 0, 0, 0]],
+        device=device,
+    )
+    assert torch.equal(outputs.valid_queries, expected_valid)
+    assert torch.equal(
+        outputs.positions.view(batch_size, verify_width), expected_positions
+    )
+    assert torch.equal(outputs.target_head_indices, expected_heads)
+    for row_index in range(batch_size - 1):
+        valid_count = int(proposal_counts[row_index]) + 1
+        torch.testing.assert_close(
+            outputs.token_embeddings[row_index, :valid_count],
+            projected_tables[
+                expected_depths[row_index, :valid_count] - 1,
+                expected_tokens[row_index, :valid_count],
+            ],
+            atol=0,
+            rtol=0,
+        )
+    assert torch.count_nonzero(outputs.token_embeddings[3]) == 0
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.cuda.is_bf16_supported()
+    or speculative_draft_triton is None,
+    reason="CUDA BF16 is required",
+)
+def test_batched_draft_step_matches_depth_selected_rows_and_masks_inactive() -> None:
+    device = torch.device("cuda")
+    batch_size = 3
+    batch_capacity = 4
+    hidden_size = 1024
+    embedding_depth_lut = torch.zeros(
+        (14 * 2048, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    depth_values = torch.tensor([1, 4, 7], device=device)
+    token_values = torch.tensor([3, 17, 511], device=device)
+    lut_values = (0.25, 0.5, 0.75)
+    for row_index in (0, 2):
+        table_row = (int(depth_values[row_index]) - 1) * 2048 + int(
+            token_values[row_index]
+        )
+        embedding_depth_lut[table_row].fill_(lut_values[row_index])
+    runtime = P16DraftRuntime(
+        hidden_weight=torch.eye(hidden_size, device=device, dtype=torch.bfloat16),
+        output_weight=torch.eye(hidden_size, device=device, dtype=torch.bfloat16),
+        output_bias=torch.zeros(hidden_size, device=device, dtype=torch.bfloat16),
+        embedding_depth_lut=embedding_depth_lut,
+        activation=torch.full(
+            (batch_capacity, hidden_size), -7.0, device=device, dtype=torch.bfloat16
+        ),
+        output=torch.full(
+            (batch_capacity, hidden_size), -9.0, device=device, dtype=torch.bfloat16
+        ),
+        output_alternate=torch.empty(
+            (batch_capacity, hidden_size), device=device, dtype=torch.bfloat16
+        ),
+        depth_rows=torch.empty(batch_capacity, device=device, dtype=torch.long),
+        active_rows=torch.empty(batch_capacity, device=device, dtype=torch.bool),
+    )
+    hidden_states = torch.zeros(
+        (batch_size, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    hidden_states[:, 0] = torch.tensor(
+        [0.125, 0.25, 0.375], device=device, dtype=torch.bfloat16
+    )
+    token_values[1] = 10000
+    depth_values[1] = 99
+    active_rows = torch.tensor([True, False, True], device=device)
+
+    actual = runtime.step(
+        hidden_states,
+        token_values,
+        depth_values,
+        active_rows=active_rows,
+    )
+
+    assert actual.shape == (batch_size, hidden_size)
+    for row_index in (0, 2):
+        projected = (hidden_states[row_index].float() + lut_values[row_index]).to(
+            torch.bfloat16
+        )
+        activation = (projected.float() / (1.0 + torch.exp(-projected.float()))).to(
+            torch.bfloat16
+        )
+        expected = (activation.float() + hidden_states[row_index].float()).to(
+            torch.bfloat16
+        )
+        torch.testing.assert_close(actual[row_index], expected, atol=0, rtol=0)
+    assert actual[1].eq(-9.0).all()
+    assert runtime.activation[1].eq(-7.0).all()
+    assert runtime.output[3].eq(-9.0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("batch_size", [1, 3, 32, 64])
 @torch.inference_mode()
-def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> None:
+def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes(
+    batch_size: int,
+) -> None:
     device = torch.device("cuda")
     torch.manual_seed(108)
     layers = [real_shape_layer(device) for _ in range(5)]
@@ -170,15 +478,63 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> 
     talker.code_predictor_spec_correction_forward_watch = False
     talker.code_predictor_spec_standalone_correction_forward_count = 0
     talker.code_predictor_generic_forward_count = 0
-    query_embeddings = torch.randn((1, 3, FUSED_HIDDEN), device=device, dtype=DTYPE)
-    packed_positions = torch.tensor([2, 3, -1], device=device, dtype=torch.long)
+    query_embeddings = torch.randn(
+        (batch_size, 3, FUSED_HIDDEN), device=device, dtype=DTYPE
+    )
+    packed_positions = torch.tensor([2, 3, -1], device=device, dtype=torch.long).repeat(
+        batch_size
+    )
+    fused = talker.predictor_fused_layers
+    assert fused is not None
+    tile_rows: list[int] = []
+
+    def record_packed_forward(
+        *,
+        layers: torch.nn.ModuleList,
+        final_norm: torch.nn.Module,
+        token_embeds: torch.Tensor,
+        batch_size: int,
+        positions: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        tile_batch = batch_size
+        tile_tokens = token_embeds.shape[1]
+        tile_rows.append(tile_batch * tile_tokens)
+        assert tile_rows[-1] <= MAX_FUSED_ROWS
+        return fused.forward_packed(
+            layers=layers,
+            final_norm=final_norm,
+            token_embeds=token_embeds,
+            batch_size=batch_size,
+            positions=positions,
+            k_cache=k_cache,
+            v_cache=v_cache,
+        )
+
+    object.__setattr__(
+        talker,
+        "predictor_fused_layers",
+        SimpleNamespace(
+            max_rows=fused.max_rows,
+            shape=fused.shape,
+            forward_packed=record_packed_forward,
+        ),
+    )
     packed_hiddens = talker.predictor_forward_packed_tokens(
         token_embeds=query_embeddings,
         positions=packed_positions,
-        batch_size=1,
+        batch_size=batch_size,
+        output=torch.empty_like(query_embeddings),
     )
-    packed_key_prefix = talker.predictor_k_cache[:, :1, :4].clone()
-    packed_value_prefix = talker.predictor_v_cache[:, :1, :4].clone()
+    assert sum(tile_rows) == batch_size * 3
+    if batch_size * 3 > MAX_FUSED_ROWS:
+        assert len(tile_rows) > 1
+    else:
+        assert len(tile_rows) == 1
+    object.__setattr__(talker, "predictor_fused_layers", fused)
+    packed_key_prefix = talker.predictor_k_cache[:, :batch_size, :4].clone()
+    packed_value_prefix = talker.predictor_v_cache[:, :batch_size, :4].clone()
 
     talker.predictor_k_cache.zero_()
     talker.predictor_v_cache.zero_()
@@ -186,7 +542,7 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> 
         [
             talker.predictor_forward_tokens(
                 token_embeds=query_embeddings[:, offset : offset + 1],
-                batch_size=1,
+                batch_size=batch_size,
                 cache_len=offset + 2,
             )
             for offset in range(2)
@@ -198,10 +554,16 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes() -> 
         packed_hiddens[:, :2], native_hiddens, atol=2e-2, rtol=2e-2
     )
     torch.testing.assert_close(
-        talker.predictor_k_cache[:, :1, :4], packed_key_prefix, atol=2e-2, rtol=2e-2
+        talker.predictor_k_cache[:, :batch_size, :4],
+        packed_key_prefix,
+        atol=2e-2,
+        rtol=2e-2,
     )
     torch.testing.assert_close(
-        talker.predictor_v_cache[:, :1, :4], packed_value_prefix, atol=2e-2, rtol=2e-2
+        talker.predictor_v_cache[:, :batch_size, :4],
+        packed_value_prefix,
+        atol=2e-2,
+        rtol=2e-2,
     )
 
 
@@ -239,6 +601,87 @@ def test_conditional_graph_replays_selected_child_and_retains_graph_lifetime() -
     controller.close()
     assert controller.handle == 0
     assert controller.graphs == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_batched_conditional_graph_and_guard_handle_divergent_rows() -> None:
+    device = torch.device("cuda")
+    require_h200_conditional_graph(device)
+    extension = load_conditional_graph_extension()
+    control_state = torch.zeros((2,), device=device, dtype=torch.int32)
+    row_state = torch.zeros((3, 3), device=device, dtype=torch.int32)
+    live_rows = torch.tensor([True, True, False], device=device)
+    active_rows = torch.empty_like(live_rows)
+    increments = torch.tensor([4, 1, 0], device=device, dtype=torch.int32)
+
+    opening_graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(opening_graph):
+        control_state.zero_()
+        row_state.zero_()
+        row_state[:, 0].fill_(1)
+        active_rows.copy_(live_rows)
+    opening_graph.instantiate()
+
+    round_graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(round_graph):
+        next_depth = torch.minimum(
+            row_state[:, 0] + increments, row_state[:, 0] * 0 + 15
+        )
+        row_state[:, 0].copy_(torch.where(active_rows, next_depth, row_state[:, 0]))
+        row_state[:, 1].add_(active_rows.to(torch.int32))
+        active_rows.copy_(live_rows & (row_state[:, 0] < 15))
+        control_state[0].add_(1)
+    round_graph.instantiate()
+
+    controller = ConditionalGraphController(
+        extension,
+        [opening_graph, round_graph],
+        control_state,
+        row_state=row_state,
+        active_rows=active_rows,
+    )
+    try:
+        controller.launch()
+        completion_event = torch.cuda.Event()
+        completion_event.record()
+        completion_event.synchronize()
+
+        assert row_state.tolist() == [[15, 4, 0], [15, 14, 0], [1, 0, 0]]
+        assert control_state.tolist() == [14, 0]
+        assert active_rows.tolist() == [False, False, False]
+
+        ledger, expected_states = conditional_batch_round_ledger(device)
+        assert torch.equal(row_state, expected_states)
+        source = torch.randn((3, 8), device=device)
+        destination = torch.empty_like(source)
+        extension.guard_batched_feedback(
+            control_state,
+            row_state,
+            ledger,
+            live_rows,
+            source,
+            destination,
+        )
+        torch.testing.assert_close(destination[:2], source[:2], rtol=0, atol=0)
+        assert torch.count_nonzero(destination[2]).item() == 0
+
+        invalid_control = control_state.clone()
+        invalid_rows = row_state.clone()
+        invalid_ledger = ledger.clone()
+        invalid_ledger[0, 0, 1] = 55
+        invalid_destination = torch.empty_like(source)
+        extension.guard_batched_feedback(
+            invalid_control,
+            invalid_rows,
+            invalid_ledger,
+            live_rows,
+            source,
+            invalid_destination,
+        )
+        assert torch.count_nonzero(invalid_destination).item() == 0
+        assert int(invalid_control[1]) != 0
+    finally:
+        controller.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -360,7 +803,7 @@ def test_deferred_conditional_snapshots_survive_workspace_reuse() -> None:
     talker.predictor_device = device
     talker.output_codes = output_codes
     talker.output_embeds = output_embeds
-    talker.code_predictor_p16_single_position = lambda positions: positions.to(
+    talker.code_predictor_p16_semantic_positions = lambda positions: positions.to(
         device=device, dtype=torch.long
     ).reshape(-1)
     talker.ensure_code_predictor_speculative_workspace = lambda: SimpleNamespace(
@@ -492,6 +935,61 @@ def test_compact_acceptance_rejects_each_proposal_position_and_accepts_bonus() -
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_batched_compact_acceptance_handles_divergent_tails_and_padding() -> None:
+    device = torch.device("cuda")
+    batch_size = 4
+    proposal_width = 3
+    verify_width = proposal_width + 1
+    candidate_ids = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    draft_probabilities = torch.full(
+        (batch_size * proposal_width, 2), 0.5, device=device, dtype=torch.float32
+    )
+    draft_token_ids = candidate_ids.expand(batch_size * proposal_width, -1).contiguous()
+    target_probabilities = torch.full(
+        (batch_size * verify_width, 2), 0.5, device=device, dtype=torch.float32
+    )
+    target_probabilities[5] = torch.tensor([0.0, 1.0], device=device)
+    target_probabilities[8] = torch.tensor([0.25, 0.75], device=device)
+    target_token_ids = candidate_ids.expand(batch_size * verify_width, -1).contiguous()
+    proposal_counts = torch.tensor([3, 1, 0, 0], device=device, dtype=torch.long)
+    active_rows = torch.tensor([True, True, True, False], device=device)
+    draft_tokens = torch.zeros(
+        (batch_size, proposal_width), device=device, dtype=torch.long
+    )
+    acceptance_uniforms = torch.zeros(
+        (batch_size, proposal_width), device=device, dtype=torch.float32
+    )
+    correction_uniforms = torch.zeros(
+        (batch_size, verify_width), device=device, dtype=torch.float32
+    )
+    bonus_uniforms = torch.zeros_like(correction_uniforms)
+    bonus_uniforms[2, 0] = 0.5
+
+    result = accept_speculative_candidates_compact(
+        draft_tokens,
+        draft_probabilities,
+        draft_token_ids,
+        target_probabilities,
+        target_token_ids,
+        proposal_counts,
+        active_rows,
+        acceptance_uniforms,
+        correction_uniforms,
+        bonus_uniforms,
+    )
+
+    assert result.accepted_draft_counts.tolist() == [3, 1, 0, 0]
+    assert result.committed_token_counts.tolist() == [4, 2, 1, 0]
+    assert result.committed_tokens.tolist() == [
+        [0, 0, 0, 0],
+        [0, 1, 0, 0],
+        [1, 0, 0, 0],
+        [0, 0, 0, 0],
+    ]
+    assert result.invalid_rows.tolist() == [False, False, False, False]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_compact_w1_samples_target_and_rejects_invalid_target_mass() -> None:
     device = torch.device("cuda")
     draft_tokens = torch.empty((1, 0), device=device, dtype=torch.long)
@@ -606,6 +1104,16 @@ def test_frame_rng_pool_matches_each_round_and_draw_domain() -> None:
         max_verify_width,
         pool_storage,
     )
+    row_order = torch.tensor([1, 0], device=device, dtype=torch.long)
+    reordered_pool = speculative_uniforms_frame_pool(
+        seeds[row_order],
+        semantic_positions[row_order],
+        num_code_groups,
+        max_rounds,
+        max_verify_width,
+        torch.empty_like(pool_storage),
+    )
+    assert torch.equal(reordered_pool, actual_pool[row_order])
 
     for round_index in range(max_rounds):
         expected = tuple(

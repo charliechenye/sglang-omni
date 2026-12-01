@@ -17,6 +17,7 @@ constexpr int kRoundDepths = 14;
 constexpr int kSwitchBodies = kRoundDepths;
 constexpr int kTerminalDepth = 15;
 constexpr int kReceiptColumns = 9;
+constexpr int kMaxBatchSize = 64;
 
 __global__ void validate_and_guard_feedback(int *state,
                                             const std::int64_t *ledger,
@@ -145,6 +146,119 @@ __global__ void continue_rounds(cudaGraphConditionalHandle handle, int *state) {
   }
 }
 
+__global__ void continue_batched_rounds(cudaGraphConditionalHandle handle,
+                                        int *control_state,
+                                        const int *row_state,
+                                        const std::uint8_t *active_rows,
+                                        int batch_size) {
+  if (threadIdx.x == 0) {
+    bool any_active = false;
+    for (int row = 0; row < batch_size; ++row) {
+      any_active = any_active || active_rows[row] != 0;
+      if (row_state[row * 3 + 2] != 0 && control_state[1] == 0) {
+        control_state[1] = row_state[row * 3 + 2];
+      }
+    }
+
+    if (control_state[1] != 0) {
+      cudaGraphSetConditional(handle, 0);
+    } else if (control_state[0] >= kRoundDepths && any_active) {
+      control_state[1] = 2;
+      cudaGraphSetConditional(handle, 0);
+    } else {
+      cudaGraphSetConditional(handle, static_cast<int>(any_active));
+    }
+  }
+}
+
+__global__ void validate_and_guard_batched_feedback(
+    const int *control_state, const int *row_state, const std::int64_t *ledger,
+    const std::uint8_t *live_rows, const std::uint8_t *source,
+    std::uint8_t *destination, int batch_size, int row_byte_count) {
+  if (threadIdx.x == 0) {
+    bool all_valid = control_state[1] == 0 && control_state[0] >= 1 &&
+                     control_state[0] <= kRoundDepths;
+    bool any_live = false;
+    int maximum_round_count = 0;
+    for (int row_index = 0; row_index < batch_size; ++row_index) {
+      if (live_rows[row_index] == 0) {
+        continue;
+      }
+      any_live = true;
+      const int *state = row_state + row_index * 3;
+      const int round_count = state[1];
+      maximum_round_count = max(maximum_round_count, round_count);
+      int depth = 1;
+      int accepted_total = 0;
+      int committed_total = 0;
+      bool row_valid = state[2] == 0 && state[0] == kTerminalDepth &&
+                       round_count >= 1 && round_count <= kRoundDepths;
+      for (int round_index = 0; round_index < kRoundDepths; ++round_index) {
+        const auto *record =
+            ledger + (row_index * kRoundDepths + round_index) * kReceiptColumns;
+        if (round_index >= round_count) {
+          for (int column = 0; column < kReceiptColumns; ++column) {
+            row_valid = row_valid && record[column] == -1;
+          }
+          continue;
+        }
+
+        const int proposal_count = min(3, kTerminalDepth - 1 - depth);
+        const std::int64_t accepted_count = record[0];
+        const std::int64_t active_count = record[1];
+        const std::int64_t proposed_count = record[2];
+        const std::int64_t committed_count = record[3];
+        const std::int64_t bonus_count = record[4];
+        const std::int64_t rejection_count = record[5];
+        const std::int64_t target_count = record[6];
+        const std::int64_t next_depth = record[7];
+        const std::int64_t invalid_rows = record[8];
+        const bool round_valid =
+            invalid_rows == 0 && accepted_count <= proposed_count &&
+            proposed_count == proposal_count &&
+            target_count == proposal_count + 1 && committed_count >= 1 &&
+            committed_count <= proposal_count + 1 &&
+            accepted_count + 1 == committed_count &&
+            next_depth == depth + committed_count &&
+            next_depth <= kTerminalDepth &&
+            active_count ==
+                static_cast<std::int64_t>(next_depth < kTerminalDepth) &&
+            bonus_count >= 0 && bonus_count <= 1 && rejection_count >= 0 &&
+            rejection_count <= 1 &&
+            rejection_count ==
+                static_cast<std::int64_t>(accepted_count < proposed_count) &&
+            bonus_count == static_cast<std::int64_t>(rejection_count == 0);
+        row_valid = row_valid && round_valid;
+        if (!round_valid) {
+          break;
+        }
+        depth = static_cast<int>(next_depth);
+        accepted_total += static_cast<int>(accepted_count);
+        committed_total += static_cast<int>(committed_count);
+      }
+      row_valid = row_valid && depth == kTerminalDepth &&
+                  round_count + accepted_total == kTerminalDepth - 1 &&
+                  committed_total == kTerminalDepth - 1;
+      all_valid = all_valid && row_valid;
+    }
+    all_valid = all_valid && any_live;
+    all_valid = all_valid && control_state[0] == maximum_round_count;
+    if (!all_valid && control_state[1] == 0) {
+      control_state[1] = 3;
+    }
+  }
+  __syncthreads();
+
+  const bool valid = control_state[1] == 0;
+  const int total_bytes = batch_size * row_byte_count;
+  for (int byte_index = threadIdx.x; byte_index < total_bytes;
+       byte_index += blockDim.x) {
+    const int row_index = byte_index / row_byte_count;
+    const bool copy_row = valid && live_rows[row_index] != 0;
+    destination[byte_index] = copy_row ? source[byte_index] : 0;
+  }
+}
+
 cudaGraphNode_t add_kernel(cudaGraph_t graph, cudaGraphNode_t dependency,
                            void *function, void **arguments) {
   cudaKernelNodeParams parameters{};
@@ -246,6 +360,53 @@ create_controller(const std::vector<std::uintptr_t> &child_graph_addresses,
   }
 }
 
+std::uintptr_t create_batched_controller(
+    const std::vector<std::uintptr_t> &child_graph_addresses,
+    std::uintptr_t control_state_address, std::uintptr_t row_state_address,
+    std::uintptr_t active_rows_address, int batch_size) {
+  if (child_graph_addresses.size() != 2) {
+    throw std::invalid_argument("batched conditional CodePredictor graph set "
+                                "must contain opening and round children");
+  }
+  if (control_state_address == 0 || row_state_address == 0 ||
+      active_rows_address == 0 || batch_size <= 1 ||
+      batch_size > kMaxBatchSize) {
+    throw std::invalid_argument(
+        "batched conditional CodePredictor state resources are invalid");
+  }
+
+  auto *controller = new ConditionalGraphController;
+  try {
+    int *control_state = reinterpret_cast<int *>(control_state_address);
+    int *row_state = reinterpret_cast<int *>(row_state_address);
+    auto *active_rows = reinterpret_cast<std::uint8_t *>(active_rows_address);
+    CUDA_CHECK(cudaGraphCreate(&controller->graph, 0));
+    const auto opening =
+        reinterpret_cast<cudaGraph_t>(child_graph_addresses[0]);
+    const auto round = reinterpret_cast<cudaGraph_t>(child_graph_addresses[1]);
+    const auto opening_node = add_child(controller->graph, opening);
+
+    cudaGraphConditionalHandle loop_handle{};
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&loop_handle, controller->graph,
+                                                1, cudaGraphCondAssignDefault));
+    std::vector<cudaGraph_t> loop_bodies;
+    add_conditional(controller->graph, opening_node, loop_handle,
+                    cudaGraphCondTypeWhile, 1, loop_bodies);
+    const auto round_node = add_child(loop_bodies[0], round);
+    void *continuation_arguments[] = {&loop_handle, &control_state, &row_state,
+                                      &active_rows, &batch_size};
+    add_kernel(loop_bodies[0], round_node,
+               reinterpret_cast<void *>(continue_batched_rounds),
+               continuation_arguments);
+    CUDA_CHECK(cudaGraphInstantiateWithFlags(&controller->executable,
+                                             controller->graph, 0));
+    return reinterpret_cast<std::uintptr_t>(controller);
+  } catch (...) {
+    delete controller;
+    throw;
+  }
+}
+
 void launch_controller(std::uintptr_t controller_address,
                        std::uintptr_t stream_address) {
   if (controller_address == 0) {
@@ -288,11 +449,67 @@ void guard_feedback(torch::Tensor state, torch::Tensor ledger,
       reinterpret_cast<std::uint8_t *>(destination.data_ptr()), byte_count);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+void guard_batched_feedback(torch::Tensor control_state,
+                            torch::Tensor row_state, torch::Tensor ledger,
+                            torch::Tensor live_rows, torch::Tensor source,
+                            torch::Tensor destination) {
+  TORCH_CHECK(control_state.is_cuda() && row_state.is_cuda() &&
+                  ledger.is_cuda() && live_rows.is_cuda() && source.is_cuda() &&
+                  destination.is_cuda(),
+              "batched conditional feedback guard requires CUDA tensors");
+  const auto batch_size = row_state.size(0);
+  TORCH_CHECK(
+      control_state.scalar_type() == at::kInt && control_state.dim() == 1 &&
+          control_state.size(0) == 2,
+      "batched conditional control state must contain two int32 values");
+  TORCH_CHECK(row_state.scalar_type() == at::kInt && row_state.dim() == 2 &&
+                  row_state.size(1) == 3,
+              "batched conditional row state must have shape [batch, 3]");
+  TORCH_CHECK(ledger.scalar_type() == at::kLong && ledger.dim() == 3 &&
+                  ledger.size(0) == batch_size &&
+                  ledger.size(1) == kRoundDepths &&
+                  ledger.size(2) == kReceiptColumns,
+              "batched conditional ledger must have shape [batch, 14, 9]");
+  TORCH_CHECK(live_rows.scalar_type() == at::kBool && live_rows.dim() == 1 &&
+                  live_rows.size(0) == batch_size,
+              "batched conditional live-row mask must align with row state");
+  TORCH_CHECK(
+      source.device() == control_state.device() &&
+          destination.device() == control_state.device() &&
+          source.scalar_type() == destination.scalar_type() &&
+          source.sizes() == destination.sizes() && source.dim() >= 2 &&
+          source.size(0) == batch_size && source.is_contiguous() &&
+          destination.is_contiguous(),
+      "batched conditional feedback snapshots have incompatible storage");
+  TORCH_CHECK(
+      control_state.device() == row_state.device() &&
+          control_state.device() == ledger.device() &&
+          control_state.device() == live_rows.device() &&
+          control_state.is_contiguous() && row_state.is_contiguous() &&
+          ledger.is_contiguous() && live_rows.is_contiguous(),
+      "batched conditional receipt tensors must share contiguous storage");
+
+  const int row_byte_count =
+      static_cast<int>(source.nbytes() / static_cast<std::size_t>(batch_size));
+  const auto stream =
+      at::cuda::getCurrentCUDAStream(control_state.get_device());
+  validate_and_guard_batched_feedback<<<1, 256, 0, stream>>>(
+      control_state.data_ptr<int>(), row_state.data_ptr<int>(),
+      ledger.data_ptr<std::int64_t>(),
+      reinterpret_cast<const std::uint8_t *>(live_rows.data_ptr<bool>()),
+      reinterpret_cast<const std::uint8_t *>(source.data_ptr()),
+      reinterpret_cast<std::uint8_t *>(destination.data_ptr()),
+      static_cast<int>(batch_size), row_byte_count);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("create", &create_controller);
+  module.def("create_batched", &create_batched_controller);
   module.def("launch", &launch_controller);
   module.def("destroy", &destroy_controller);
   module.def("guard_feedback", &guard_feedback);
+  module.def("guard_batched_feedback", &guard_batched_feedback);
 }

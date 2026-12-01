@@ -45,7 +45,9 @@ from sglang_omni.models.qwen3_tts.speculative_prepare import (
     prepare_speculative_verification_inputs,
 )
 from sglang_omni.models.qwen3_tts.speculative_rng import (
+    gather_conditional_batch_uniforms,
     gather_conditional_round_uniforms,
+    publish_conditional_batch_round,
     publish_conditional_round,
     speculative_uniforms_frame_pool,
 )
@@ -55,6 +57,7 @@ from sglang_omni.models.qwen3_tts.speculative_runtime import (
 )
 from sglang_omni.models.qwen3_tts.speculative_telemetry import P16GraphDiagnostics
 from sglang_omni.models.qwen3_tts.speculative_workspace import (
+    MAX_SPECULATIVE_BATCH_SIZE,
     PredictorGraphSignature,
     PredictorSpeculativeWorkspace,
     compact_candidate_view,
@@ -178,6 +181,12 @@ class ConditionalCompletionReceipt:
     host_state: torch.Tensor
     host_ledger: torch.Tensor
     completion_event: torch.cuda.Event
+    batch_device_control: torch.Tensor | None = None
+    batch_device_state: torch.Tensor | None = None
+    batch_device_ledger: torch.Tensor | None = None
+    batch_host_control: torch.Tensor | None = None
+    batch_host_state: torch.Tensor | None = None
+    batch_host_ledger: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -190,12 +199,16 @@ class ConditionalPendingSpeculativeFrame:
     completion_recorded: bool = False
     completion_check_started: bool = False
     resolved: bool = False
+    batch_size: int = 1
+    bucket_size: int = 1
+    row_statistics: list[dict[str, int]] | None = None
 
 
 @dataclass(slots=True)
 class ConditionalPredictorRuntime:
     opening_graph: PredictorSpeculativeOpeningGraph | None = None
     controller: ConditionalGraphController | None = None
+    batch_graphs: dict[int, ConditionalBatchedGraph] = field(default_factory=dict)
     receipt: ConditionalCompletionReceipt | None = None
     pending_frame: ConditionalPendingSpeculativeFrame | None = None
     feedback_snapshot: torch.Tensor | None = None
@@ -237,22 +250,34 @@ class PredictorSpeculativeOpeningGraph:
         semantic_positions: torch.Tensor,
     ) -> None:
         if (
-            layer0_codes.shape != (self.batch_size, 1)
-            or talker_hidden.shape[0] != self.batch_size
+            layer0_codes.ndim != 2
+            or layer0_codes.shape[1] != 1
+            or layer0_codes.shape[0] <= 0
+            or layer0_codes.shape[0] > self.batch_size
+            or talker_hidden.shape[0] != layer0_codes.shape[0]
             or talker_hidden.shape[1] != 1
-            or semantic_positions.shape != (self.batch_size,)
+            or semantic_positions.shape != (layer0_codes.shape[0],)
         ):
             raise ValueError("opening-pair graph inputs do not match its key")
+        else:
+            pass
         if (
             layer0_codes.device != self.device
             or talker_hidden.device != self.device
             or semantic_positions.device != self.device
         ):
             raise ValueError("opening-pair graph inputs must share its device")
+        else:
+            pass
         with self.device_module.device(self.device):
-            self.layer0_codes.copy_(layer0_codes)
-            self.talker_hidden.copy_(talker_hidden)
-            self.semantic_positions.copy_(semantic_positions)
+            self.layer0_codes.zero_()
+            self.talker_hidden.zero_()
+            self.semantic_positions.zero_()
+            self.layer0_codes[: layer0_codes.shape[0]].copy_(layer0_codes)
+            self.talker_hidden[: talker_hidden.shape[0]].copy_(talker_hidden)
+            self.semantic_positions[: semantic_positions.shape[0]].copy_(
+                semantic_positions
+            )
 
     def replay(
         self,
@@ -283,6 +308,13 @@ class PredictorSpeculativeRoundGraph:
 
     def replay(self) -> None:
         self.graph.replay()
+
+
+@dataclass(slots=True)
+class ConditionalBatchedGraph:
+    batch_size: int
+    opening_graph: PredictorSpeculativeOpeningGraph
+    controller: ConditionalGraphController
 
 
 class PredictorSpeculativeMixin:
@@ -369,7 +401,10 @@ class PredictorSpeculativeMixin:
             self.ensure_code_predictor_speculative_workspace()
 
     def code_predictor_p16_sampling_fallback_reason(self) -> str | None:
-        if self.sub_sampling_parameters != ((0.9, 1.0, 50, True),):
+        if not self.sub_sampling_parameters or any(
+            parameters != (0.9, 1.0, 50, True)
+            for parameters in self.sub_sampling_parameters
+        ):
             return "unsupported_sampling"
         elif self.sub_has_argmax_rows or not self.sub_has_sampled_rows:
             return "unsupported_sampling"
@@ -403,10 +438,14 @@ class PredictorSpeculativeMixin:
         static_reason = self.code_predictor_p16_static_fallback_reason
         if static_reason is not None:
             return static_reason
-        elif batch_size != 1:
+        elif batch_size <= 0 or batch_size > MAX_SPECULATIVE_BATCH_SIZE:
             return "unsupported_batch"
-        elif layer0_codes.shape[1] != 1 or talker_hidden.shape[:2] != (1, 1):
+        elif batch_size > self.predictor_max_batch_size:
+            return "unsupported_batch"
+        elif layer0_codes.shape[1] != 1 or talker_hidden.shape[:2] != (batch_size, 1):
             return "unsupported_sequence_shape"
+        elif self.code_predictor_p16_backend == "host" and batch_size != 1:
+            return "unsupported_batch"
         elif self.code_predictor_p16_sampling_fallback_reason() is not None:
             return "unsupported_sampling"
         runtime_reason = self.code_predictor_p16_runtime_fallback_reason()
@@ -421,7 +460,7 @@ class PredictorSpeculativeMixin:
             candidate_width = fused_raw_logit_block_k(_P16_TOP_K)
             workspace_ready = (
                 workspace is not None
-                and workspace.max_batch_size >= 1
+                and workspace.max_batch_size >= batch_size
                 and workspace.max_verify_width >= _P16_VERIFY_WIDTH
                 and candidate_width is not None
                 and workspace.candidate_width >= candidate_width
@@ -441,15 +480,21 @@ class PredictorSpeculativeMixin:
                 raise RuntimeError(
                     "P16 eligible frame is missing configured speculative resources"
                 )
+        else:
+            pass
         return None
 
-    def code_predictor_p16_single_position(
+    def code_predictor_p16_semantic_positions(
         self, semantic_positions: torch.Tensor | None
     ) -> torch.Tensor:
         assert semantic_positions is not None
-        return semantic_positions.to(
+        normalized_positions = semantic_positions.to(
             device=self.predictor_device, dtype=torch.long
-        ).reshape(1)
+        )
+        if normalized_positions.numel() == self.sub_batch_size:
+            return normalized_positions.reshape(self.sub_batch_size)
+        else:
+            raise ValueError("P16 semantic positions must contain one value per row")
 
     def code_predictor_p16_target_logits(
         self, hidden_states: torch.Tensor, head_index: int
@@ -465,7 +510,10 @@ class PredictorSpeculativeMixin:
     ) -> None:
         if observer is self.code_predictor_spec_audit_observer:
             return
-        elif self.code_predictor_conditional_runtime.controller is not None:
+        elif (
+            self.code_predictor_conditional_runtime.controller is not None
+            or self.code_predictor_conditional_runtime.batch_graphs
+        ):
             raise RuntimeError(
                 "the speculative audit observer cannot change after conditional capture"
             )
@@ -560,7 +608,9 @@ class PredictorSpeculativeMixin:
         if candidate_width is None:
             raise RuntimeError("bounded speculative workspace Top-K is unavailable")
         workspace = PredictorSpeculativeWorkspace(
-            max_batch_size=1,
+            max_batch_size=min(
+                self.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE
+            ),
             max_verify_width=_P16_VERIFY_WIDTH,
             vocab_size=int(self.config.code_predictor_config.vocab_size),
             hidden_size=int(self.predictor_fused_layers.shape.hidden_size),
@@ -598,13 +648,15 @@ class PredictorSpeculativeMixin:
                 "speculative workspace was not reserved before KV sizing"
             )
         elif (
-            workspace.max_batch_size < 1
+            workspace.max_batch_size < self.sub_batch_size
             or workspace.max_verify_width < self.code_predictor_spec_requested_width
             or workspace.candidate_width < candidate_width
         ):
             raise RuntimeError(
                 "reserved speculative workspace has insufficient capacity"
             )
+        else:
+            pass
         self.code_predictor_spec_active_workspace = workspace
         return workspace
 
@@ -613,6 +665,8 @@ class PredictorSpeculativeMixin:
         self,
         workspace: PredictorSpeculativeWorkspace,
         batch_size: int,
+        *,
+        extra_state_tensors: tuple[torch.Tensor, ...] = (),
     ) -> Generator[None, None, None]:
         """Restore live frame and KV state after a graph warmup pass."""
         state_tensors = (
@@ -622,9 +676,20 @@ class PredictorSpeculativeMixin:
             workspace.semantic_positions[:batch_size],
             workspace.preceding_hidden[:batch_size],
             workspace.active_rows[:batch_size],
+            workspace.live_rows[:batch_size],
+            workspace.metadata_device[:batch_size],
             self.output_codes[:batch_size],
             self.output_embeds[:batch_size],
+            *extra_state_tensors,
         )
+        if workspace.uniforms is not None:
+            state_tensors += (workspace.uniforms[:batch_size],)
+        else:
+            pass
+        if workspace.rng_pool is not None:
+            state_tensors += (workspace.rng_pool[:batch_size],)
+        else:
+            pass
         saved_state = tuple(tensor.clone() for tensor in state_tensors)
         saved_key_cache = self.predictor_k_cache.clone()
         saved_value_cache = self.predictor_v_cache.clone()
@@ -939,7 +1004,7 @@ class PredictorSpeculativeMixin:
         workspace.logical_kv_lengths[:batch_size].fill_(2)
         workspace.pending_tokens[:batch_size].copy_(code_outputs[:, 1])
         workspace.preceding_hidden[:batch_size].copy_(pair_hidden[:, 1, :])
-        workspace.active_rows[:batch_size].fill_(True)
+        workspace.active_rows[:batch_size].copy_(workspace.live_rows[:batch_size])
 
     def resolve_speculative_opening_graph_key(
         self,
@@ -969,6 +1034,7 @@ class PredictorSpeculativeMixin:
         elif key in self.code_predictor_spec_opening_graph_disabled:
             return False
         graph = self.code_predictor_spec_opening_graphs.get(key)
+        workspace.live_rows[:batch_size].fill_(True)
         if graph is None:
             if (
                 len(self.code_predictor_spec_opening_graphs) >= 1
@@ -1029,6 +1095,8 @@ class PredictorSpeculativeMixin:
         self,
         operation: SpeculativeGraphCaptureOperation,
         capture_stream: torch.cuda.Stream,
+        *,
+        graph_pool: DeviceGraphPool | None = None,
     ) -> tuple[torch.cuda.CUDAGraph, SpeculativeGraphCaptureOutputs, float]:
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         current_stream = torch.cuda.current_stream(self.predictor_device)
@@ -1042,7 +1110,7 @@ class PredictorSpeculativeMixin:
                 current_platform.graph_capture_attention(),
                 torch.cuda.stream(capture_stream),
             ):
-                with torch.cuda.graph(graph, stream=capture_stream):
+                with torch.cuda.graph(graph, pool=graph_pool, stream=capture_stream):
                     capture_outputs = operation()
             graph.instantiate()
         except Exception:
@@ -1111,6 +1179,31 @@ class PredictorSpeculativeMixin:
 
     @torch.no_grad()
     def capture_code_predictor_conditional_graphs(self) -> None:
+        """Capture conditional graphs with safe startup sampling inputs."""
+        capacity = min(self.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE)
+        signature: PredictorGraphSignature = (
+            "sampled",
+            _P16_TOP_K,
+            False,
+            False,
+            False,
+        )
+        saved_sampling_parameters = self.sub_sampling_parameters
+        self.sub_sampling_parameters = tuple(
+            (0.9, 1.0, _P16_TOP_K, True) for _ in range(capacity)
+        )
+        try:
+            with self.predictor_graph_capture_state(
+                1,
+                signature,
+                sampling_state=(0.9, 1.0, _P16_TOP_K, True, P16_CAPTURE_SEED),
+            ):
+                self.capture_code_predictor_conditional_graphs_impl()
+        finally:
+            self.sub_sampling_parameters = saved_sampling_parameters
+
+    @torch.no_grad()
+    def capture_code_predictor_conditional_graphs_impl(self) -> None:
         """Capture the selected conditional child set before KV pool sizing."""
         if (
             not self.code_predictor_p16_enabled
@@ -1118,12 +1211,31 @@ class PredictorSpeculativeMixin:
             or self.code_predictor_spec_effective_width != _P16_VERIFY_WIDTH
         ):
             raise RuntimeError("conditional CodePredictor resources are not enabled")
-        if self.code_predictor_conditional_runtime.controller is not None:
+        if (
+            self.code_predictor_conditional_runtime.controller is not None
+            or self.code_predictor_conditional_runtime.batch_graphs
+        ):
             raise RuntimeError("conditional CodePredictor graphs are already captured")
+        else:
+            pass
         workspace = self.ensure_code_predictor_speculative_workspace()
         receipt = self.code_predictor_conditional_runtime.receipt
         if receipt is None:
             raise RuntimeError("conditional CodePredictor receipt storage is missing")
+        if any(
+            value is None
+            for value in (
+                receipt.batch_device_control,
+                receipt.batch_device_state,
+                receipt.batch_device_ledger,
+                receipt.batch_host_control,
+                receipt.batch_host_state,
+                receipt.batch_host_ledger,
+            )
+        ):
+            raise RuntimeError("batched conditional receipt storage is missing")
+        else:
+            pass
         conditional_state = receipt.device_state
         conditional_ledger = receipt.device_ledger
         self.code_predictor_spec_graph_memory_allocated_baseline_bytes = (
@@ -1204,10 +1316,19 @@ class PredictorSpeculativeMixin:
                 )
             return None
 
-        with self.preserve_speculative_capture_state(workspace, 1):
+        workspace.live_rows[:1].fill_(True)
+        with self.preserve_speculative_capture_state(
+            workspace,
+            1,
+            extra_state_tensors=(conditional_state, conditional_ledger),
+        ):
             for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
                 opening_operation()
-        with self.preserve_speculative_capture_state(workspace, 1):
+        with self.preserve_speculative_capture_state(
+            workspace,
+            1,
+            extra_state_tensors=(conditional_state, conditional_ledger),
+        ):
             capture_stream.wait_stream(torch.cuda.current_stream(self.predictor_device))
             opening_cuda_graph, opening_outputs, opening_elapsed_ms = (
                 self.capture_code_predictor_conditional_child(
@@ -1275,7 +1396,11 @@ class PredictorSpeculativeMixin:
                 rng_pool[:1].fill_(0.5)
                 conditional_state[0].fill_(round_depth)
 
-            with self.preserve_speculative_capture_state(workspace, 1):
+            with self.preserve_speculative_capture_state(
+                workspace,
+                1,
+                extra_state_tensors=(conditional_state, conditional_ledger),
+            ):
                 capture_stream.wait_stream(
                     torch.cuda.current_stream(self.predictor_device)
                 )
@@ -1307,6 +1432,201 @@ class PredictorSpeculativeMixin:
             controller = ConditionalGraphController(
                 conditional_extension, conditional_graphs, conditional_state
             )
+        self.code_predictor_conditional_runtime.controller = controller
+        batch_device_control = receipt.batch_device_control
+        batch_device_state = receipt.batch_device_state
+        batch_device_ledger = receipt.batch_device_ledger
+        if (
+            batch_device_control is None
+            or batch_device_state is None
+            or batch_device_ledger is None
+        ):
+            raise RuntimeError("batched conditional receipt storage is incomplete")
+        else:
+            pass
+        batch_full_round_capture_ms = 0.0
+        batch_opening_capture_ms = 0.0
+        graph_pool = self.code_predictor_p16_graph_pool()
+        batch_bucket_sizes = {
+            int(batch_bucket)
+            for batch_bucket in self.predictor_graph_batch_sizes
+            if 1 < int(batch_bucket) <= workspace.max_batch_size
+        }
+        if workspace.max_batch_size > 1:
+            batch_bucket_sizes.add(workspace.max_batch_size)
+        else:
+            pass
+        for batch_bucket in sorted(batch_bucket_sizes):
+            row_state = batch_device_state[:batch_bucket]
+            row_ledger = batch_device_ledger[:batch_bucket]
+            control_state = batch_device_control
+            batch_opening_graph = PredictorSpeculativeOpeningGraph(
+                batch_bucket,
+                device=self.predictor_device,
+                hidden_size=int(self.output_embeds.shape[-1]),
+                hidden_dtype=self.predictor_k_cache.dtype,
+            )
+            batch_opening_graph.layer0_codes.zero_()
+            batch_opening_graph.talker_hidden.zero_()
+            batch_opening_graph.semantic_positions.zero_()
+
+            def batch_opening_operation(
+                batch_bucket: int = batch_bucket,
+                row_state: torch.Tensor = row_state,
+                row_ledger: torch.Tensor = row_ledger,
+                control_state: torch.Tensor = control_state,
+                batch_opening_graph: PredictorSpeculativeOpeningGraph = batch_opening_graph,
+            ) -> None:
+                control_state.zero_()
+                row_state.zero_()
+                row_state[:, 0].fill_(1)
+                row_ledger.fill_(-1)
+                workspace.semantic_positions[:batch_bucket].copy_(
+                    batch_opening_graph.semantic_positions
+                )
+                self.execute_speculative_opening_pair(
+                    batch_opening_graph.layer0_codes,
+                    batch_opening_graph.talker_hidden,
+                    workspace.semantic_positions[:batch_bucket],
+                    workspace,
+                )
+                speculative_uniforms_frame_pool(
+                    workspace.seed_rows[:batch_bucket],
+                    workspace.semantic_positions[:batch_bucket],
+                    int(self.config.num_code_groups),
+                    int(self.config.num_code_groups) - 2,
+                    int(rng_pool.shape[3]),
+                    rng_pool[:batch_bucket],
+                )
+                return None
+
+            workspace.live_rows[:batch_bucket].fill_(True)
+            with self.predictor_graph_capture_state(
+                batch_bucket,
+                ("sampled", _P16_TOP_K, False, False, False),
+                sampling_state=(
+                    0.9,
+                    1.0,
+                    _P16_TOP_K,
+                    True,
+                    P16_CAPTURE_SEED,
+                ),
+            ):
+                with self.preserve_speculative_capture_state(
+                    workspace,
+                    batch_bucket,
+                    extra_state_tensors=(control_state, row_state, row_ledger),
+                ):
+                    for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
+                        batch_opening_operation()
+                with self.preserve_speculative_capture_state(
+                    workspace,
+                    batch_bucket,
+                    extra_state_tensors=(control_state, row_state, row_ledger),
+                ):
+                    capture_stream.wait_stream(
+                        torch.cuda.current_stream(self.predictor_device)
+                    )
+                    batch_opening_cuda_graph, opening_outputs, opening_elapsed_ms = (
+                        self.capture_code_predictor_conditional_child(
+                            batch_opening_operation,
+                            capture_stream,
+                            graph_pool=graph_pool,
+                        )
+                    )
+                if opening_outputs is not None:
+                    batch_opening_cuda_graph.reset()
+                    raise RuntimeError(
+                        "batched conditional opening graph returned round metadata"
+                    )
+                else:
+                    pass
+                batch_opening_graph.graph = batch_opening_cuda_graph
+                batch_round_operation = self.prepare_speculative_round_operation(
+                    batch_bucket,
+                    _P16_VERIFY_WIDTH,
+                    1,
+                    workspace,
+                    candidate_count,
+                    _P16_TOP_K,
+                    False,
+                )
+
+                def prepare_batch_round_capture_state() -> None:
+                    self.predictor_k_cache.zero_()
+                    self.predictor_v_cache.zero_()
+                    batch_opening_graph.replay(
+                        batch_opening_graph.layer0_codes,
+                        batch_opening_graph.talker_hidden,
+                        batch_opening_graph.semantic_positions,
+                    )
+                    workspace.uniforms[:batch_bucket].fill_(0.5)
+                    rng_pool[:batch_bucket].fill_(0.5)
+
+                def batch_round_graph_operation() -> SpeculativeGraphCaptureOutputs:
+                    gather_conditional_batch_uniforms(
+                        rng_pool[:batch_bucket],
+                        row_state,
+                        workspace.active_rows[:batch_bucket],
+                        round_uniforms[:batch_bucket],
+                    )
+                    backends = batch_round_operation()
+                    publish_conditional_batch_round(
+                        row_state,
+                        workspace.live_rows[:batch_bucket],
+                        control_state,
+                        workspace.metadata_device[:batch_bucket],
+                        row_ledger,
+                    )
+                    return backends
+
+                with self.preserve_speculative_capture_state(
+                    workspace,
+                    batch_bucket,
+                    extra_state_tensors=(control_state, row_state, row_ledger),
+                ):
+                    capture_stream.wait_stream(
+                        torch.cuda.current_stream(self.predictor_device)
+                    )
+                    with torch.cuda.stream(capture_stream):
+                        for _ in range(_PREDICTOR_GRAPH_WARMUP_PASSES):
+                            prepare_batch_round_capture_state()
+                            batch_round_graph_operation()
+                        prepare_batch_round_capture_state()
+                    capture_stream.synchronize()
+                    (
+                        batch_round_cuda_graph,
+                        round_outputs,
+                        round_elapsed_ms,
+                    ) = self.capture_code_predictor_conditional_child(
+                        batch_round_graph_operation,
+                        capture_stream,
+                        graph_pool=graph_pool,
+                    )
+                if round_outputs != ("split_top_k", "split_top_k", "compact"):
+                    batch_round_cuda_graph.reset()
+                    batch_opening_cuda_graph.reset()
+                    raise RuntimeError(
+                        "batched conditional round selected an unexpected backend"
+                    )
+                else:
+                    pass
+            batch_controller = ConditionalGraphController(
+                conditional_extension,
+                [batch_opening_cuda_graph, batch_round_cuda_graph],
+                control_state,
+                row_state=row_state,
+                active_rows=workspace.active_rows[:batch_bucket],
+            )
+            self.code_predictor_conditional_runtime.batch_graphs[batch_bucket] = (
+                ConditionalBatchedGraph(
+                    batch_size=batch_bucket,
+                    opening_graph=batch_opening_graph,
+                    controller=batch_controller,
+                )
+            )
+            batch_opening_capture_ms += opening_elapsed_ms
+            batch_full_round_capture_ms += round_elapsed_ms
         capture_allocated_after = torch.cuda.memory_allocated(self.predictor_device)
         capture_reserved_after = torch.cuda.memory_reserved(self.predictor_device)
         memory_free_after, memory_total_after = torch.cuda.mem_get_info(
@@ -1338,14 +1658,22 @@ class PredictorSpeculativeMixin:
             )
         self.code_predictor_conditional_runtime.controller = controller
         self.code_predictor_spec_full_round_graph_capture_count += (
-            len(conditional_graphs) - 1
+            len(conditional_graphs)
+            - 1
+            + len(self.code_predictor_conditional_runtime.batch_graphs)
         )
-        self.code_predictor_spec_opening_graph_capture_count += 1
+        self.code_predictor_spec_opening_graph_capture_count += 1 + len(
+            self.code_predictor_conditional_runtime.batch_graphs
+        )
         self.code_predictor_spec_full_round_graph_capture_time_ms += (
-            total_capture_ms - opening_elapsed_ms
+            total_capture_ms - opening_elapsed_ms + batch_full_round_capture_ms
         )
-        self.code_predictor_spec_opening_graph_capture_time_ms += opening_elapsed_ms
-        self.code_predictor_spec_graph_capture_time_ms += total_capture_ms
+        self.code_predictor_spec_opening_graph_capture_time_ms += (
+            opening_elapsed_ms + batch_opening_capture_ms
+        )
+        self.code_predictor_spec_graph_capture_time_ms += (
+            total_capture_ms + batch_opening_capture_ms + batch_full_round_capture_ms
+        )
         self.code_predictor_spec_graph_memory_delta_bytes += max(
             allocated_growth,
             reserved_growth,
@@ -1479,28 +1807,61 @@ class PredictorSpeculativeMixin:
         else:
             pass
         workspace = self.ensure_code_predictor_speculative_workspace()
-        opening_graph = runtime.opening_graph
-        controller = runtime.controller
         receipt = runtime.receipt
-        if any(
-            value is None
-            for value in (
-                opening_graph,
-                controller,
-                receipt,
-                workspace.rng_pool,
-            )
-        ):
+        if receipt is None or workspace.rng_pool is None:
             raise RuntimeError("conditional CodePredictor graph resources are missing")
-        normalized_positions = self.code_predictor_p16_single_position(
+        else:
+            pass
+        if batch_size == 1:
+            bucket_size = 1
+            opening_graph = runtime.opening_graph
+            controller = runtime.controller
+        else:
+            bucket_size = min(
+                (
+                    candidate_bucket
+                    for candidate_bucket in runtime.batch_graphs
+                    if candidate_bucket >= batch_size
+                ),
+                default=None,
+            )
+            batch_graph = (
+                None if bucket_size is None else runtime.batch_graphs.get(bucket_size)
+            )
+            opening_graph = None if batch_graph is None else batch_graph.opening_graph
+            controller = None if batch_graph is None else batch_graph.controller
+        if opening_graph is None or controller is None:
+            raise RuntimeError(
+                f"conditional CodePredictor graph bucket {batch_size} was not captured"
+            )
+        else:
+            pass
+        normalized_positions = self.code_predictor_p16_semantic_positions(
             semantic_positions
         )
         opening_graph.stage(layer0_codes, talker_hidden, normalized_positions)
+        workspace.live_rows[:bucket_size].zero_()
+        workspace.live_rows[:batch_size].fill_(True)
+        if batch_size < bucket_size:
+            self.sub_temperature_tensor[batch_size:bucket_size].fill_(0.9)
+            self.sub_top_p_tensor[batch_size:bucket_size].fill_(1.0)
+            self.sub_top_k_tensor[batch_size:bucket_size].fill_(_P16_TOP_K)
+            self.sub_sampling_seed_tensor[batch_size:bucket_size].fill_(
+                P16_CAPTURE_SEED
+            )
+            self.sub_do_sample_tensor[batch_size:bucket_size].fill_(True)
+            self.sub_speculative_seed_tensor[batch_size:bucket_size].fill_(
+                P16_CAPTURE_SEED
+            )
+        else:
+            pass
         pending_frame = ConditionalPendingSpeculativeFrame(
             output_codes=self.output_codes[:batch_size].unsqueeze(-1),
             summed_embeddings=self.output_embeds[:batch_size].unsqueeze(1),
             receipt=receipt,
             deferred_completion_requested=defer_completion,
+            batch_size=batch_size,
+            bucket_size=bucket_size,
         )
         runtime.pending_frame = pending_frame
         try:
@@ -1515,7 +1876,24 @@ class PredictorSpeculativeMixin:
             else:
                 pass
             if not defer_completion:
-                receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                if batch_size == 1:
+                    receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                else:
+                    assert receipt.batch_device_control is not None
+                    assert receipt.batch_device_state is not None
+                    assert receipt.batch_device_ledger is not None
+                    assert receipt.batch_host_control is not None
+                    assert receipt.batch_host_state is not None
+                    assert receipt.batch_host_ledger is not None
+                    receipt.batch_host_control.copy_(
+                        receipt.batch_device_control, non_blocking=True
+                    )
+                    receipt.batch_host_state[:bucket_size].copy_(
+                        receipt.batch_device_state[:bucket_size], non_blocking=True
+                    )
+                    receipt.batch_host_ledger[:bucket_size].copy_(
+                        receipt.batch_device_ledger[:bucket_size], non_blocking=True
+                    )
                 receipt.completion_event.record()
                 pending_frame.completion_recorded = True
             else:
@@ -1553,24 +1931,95 @@ class PredictorSpeculativeMixin:
             with torch.cuda.device(self.predictor_device):
                 current_stream = torch.cuda.current_stream(self.predictor_device)
                 if guard_feedback:
-                    controller = runtime.controller
-                    feedback_snapshot = runtime.feedback_snapshot
-                    if feedback_snapshot is None:
-                        feedback_snapshot = torch.empty_like(self.output_embeds[:1])
-                        runtime.feedback_snapshot = feedback_snapshot
-                    if controller is None or feedback_snapshot is None:
-                        raise RuntimeError(
-                            "conditional feedback guard resources are missing"
+                    if pending_frame.batch_size == 1:
+                        controller = runtime.controller
+                        if controller is None:
+                            raise RuntimeError(
+                                "conditional feedback guard resources are missing"
+                            )
+                        else:
+                            pass
+                        if runtime.feedback_snapshot is None:
+                            runtime.feedback_snapshot = torch.empty_like(
+                                self.output_embeds[:1]
+                            )
+                        else:
+                            pass
+                        feedback_snapshot = runtime.feedback_snapshot[:1]
+                        controller.guard_feedback(
+                            receipt.device_ledger,
+                            self.output_embeds[:1],
+                            feedback_snapshot,
                         )
-                    controller.guard_feedback(
-                        receipt.device_ledger,
-                        self.output_embeds[:1],
-                        feedback_snapshot,
-                    )
-                    pending_frame.summed_embeddings = feedback_snapshot.unsqueeze(1)
+                        pending_frame.summed_embeddings = feedback_snapshot.unsqueeze(1)
+                    else:
+                        batch_graph = runtime.batch_graphs.get(
+                            pending_frame.bucket_size
+                        )
+                        if (
+                            batch_graph is None
+                            or receipt.batch_device_ledger is None
+                            or self.code_predictor_spec_active_workspace is None
+                        ):
+                            raise RuntimeError(
+                                "batched conditional feedback guard resources are missing"
+                            )
+                        else:
+                            pass
+                        workspace = self.code_predictor_spec_active_workspace
+                        if (
+                            runtime.feedback_snapshot is None
+                            or runtime.feedback_snapshot.shape[0]
+                            < pending_frame.bucket_size
+                        ):
+                            runtime.feedback_snapshot = torch.empty_like(
+                                self.output_embeds[: workspace.max_batch_size]
+                            )
+                        else:
+                            pass
+                        feedback_snapshot = runtime.feedback_snapshot[
+                            : pending_frame.bucket_size
+                        ]
+                        batch_graph.controller.guard_feedback(
+                            receipt.batch_device_ledger[: pending_frame.bucket_size],
+                            self.output_embeds[: pending_frame.bucket_size],
+                            feedback_snapshot,
+                            live_rows=workspace.live_rows[: pending_frame.bucket_size],
+                        )
+                        pending_frame.summed_embeddings = feedback_snapshot[
+                            : pending_frame.batch_size
+                        ].unsqueeze(1)
+                else:
+                    pass
                 pending_frame.snapshot_ready_event = torch.cuda.Event()
                 pending_frame.snapshot_ready_event.record(current_stream)
-                receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                if pending_frame.batch_size == 1:
+                    receipt.host_packet.copy_(receipt.device_packet, non_blocking=True)
+                else:
+                    if (
+                        receipt.batch_device_control is None
+                        or receipt.batch_device_state is None
+                        or receipt.batch_device_ledger is None
+                        or receipt.batch_host_control is None
+                        or receipt.batch_host_state is None
+                        or receipt.batch_host_ledger is None
+                    ):
+                        raise RuntimeError(
+                            "batched conditional receipt storage is incomplete"
+                        )
+                    else:
+                        pass
+                    receipt.batch_host_control.copy_(
+                        receipt.batch_device_control, non_blocking=True
+                    )
+                    receipt.batch_host_state[: pending_frame.bucket_size].copy_(
+                        receipt.batch_device_state[: pending_frame.bucket_size],
+                        non_blocking=True,
+                    )
+                    receipt.batch_host_ledger[: pending_frame.bucket_size].copy_(
+                        receipt.batch_device_ledger[: pending_frame.bucket_size],
+                        non_blocking=True,
+                    )
                 receipt.completion_event.record(
                     torch.cuda.current_stream(self.predictor_device)
                 )
@@ -1610,97 +2059,184 @@ class PredictorSpeculativeMixin:
             if not completion_event_ready:
                 receipt.completion_event.synchronize()
             completion_ready = True
-            final_depth, round_count, status = receipt.host_state.tolist()
-            ledger_rows = receipt.host_ledger.tolist()
-            invalid_probability_rows = sum(
-                row[8] != 0 for row in ledger_rows if row != [-1] * 9
-            )
-            self.code_predictor_spec_invalid_probability_rows += (
-                invalid_probability_rows
-            )
-            if status != 0:
-                raise RuntimeError(
-                    f"conditional CodePredictor device execution failed with status {status}"
+            if pending_frame.batch_size == 1:
+                control_rounds, control_status = receipt.host_state.tolist()[1:]
+                state_rows = [receipt.host_state.tolist()]
+                ledger_rows_by_request = [receipt.host_ledger.tolist()]
+            else:
+                if (
+                    receipt.batch_host_control is None
+                    or receipt.batch_host_state is None
+                    or receipt.batch_host_ledger is None
+                ):
+                    raise RuntimeError(
+                        "batched conditional receipt storage is incomplete"
+                    )
+                else:
+                    pass
+                control_rounds, control_status = receipt.batch_host_control.tolist()
+                state_rows = receipt.batch_host_state[
+                    : pending_frame.batch_size
+                ].tolist()
+                ledger_rows_by_request = receipt.batch_host_ledger[
+                    : pending_frame.batch_size
+                ].tolist()
+            if control_status != 0:
+                if pending_frame.batch_size == 1:
+                    invalid_probability_rows = int(receipt.host_state[2].item() == 7)
+                else:
+                    invalid_probability_rows = sum(
+                        int(row[2] == 7) for row in state_rows
+                    )
+                self.code_predictor_spec_invalid_probability_rows += (
+                    invalid_probability_rows
                 )
-            elif final_depth != 15 or not 1 <= round_count <= 14:
                 raise RuntimeError(
-                    "conditional CodePredictor receipt has an invalid final depth or round count"
+                    f"conditional CodePredictor device execution failed with status {control_status}"
                 )
-            elif any(row != [-1] * 9 for row in ledger_rows[round_count:]):
-                raise RuntimeError(
-                    "conditional CodePredictor receipt contains extra round records"
-                )
-            current_depth = 1
+            else:
+                pass
             accepted_total = 0
             proposed_total = 0
             committed_total = 0
             bonus_total = 0
             rejection_total = 0
             valid_target_total = 0
+            round_total = 0
+            invalid_probability_rows = 0
+            padded_query_slots = 0
             width_histogram: dict[int, int] = {}
-            for row in ledger_rows[:round_count]:
-                (
-                    accepted_count,
-                    active_count,
-                    proposed_count,
-                    committed_count,
-                    bonus_count,
-                    rejection_count,
-                    valid_target_count,
-                    next_depth,
-                    invalid_rows,
-                ) = row
-                verify_width = min(_P16_VERIFY_WIDTH, 15 - current_depth)
+            row_statistics: list[dict[str, int]] = []
+            packed_query_slots = 0
+            for state_row, ledger_rows in zip(
+                state_rows, ledger_rows_by_request, strict=True
+            ):
+                final_depth, round_count, status = state_row
+                if status != 0:
+                    raise RuntimeError(
+                        f"conditional CodePredictor row failed with status {status}"
+                    )
+                elif final_depth != 15 or not 1 <= round_count <= 14:
+                    raise RuntimeError(
+                        "conditional CodePredictor receipt has an invalid row depth or round count"
+                    )
+                elif any(row != [-1] * 9 for row in ledger_rows[round_count:]):
+                    raise RuntimeError(
+                        "conditional CodePredictor receipt contains extra row records"
+                    )
+                else:
+                    pass
+                current_depth = 1
+                row_accepted = 0
+                row_proposed = 0
+                row_committed = 0
+                row_bonus = 0
+                row_rejections = 0
+                row_targets = 0
+                row_padded_queries = 0
+                for row in ledger_rows[:round_count]:
+                    (
+                        accepted_count,
+                        active_count,
+                        proposed_count,
+                        committed_count,
+                        bonus_count,
+                        rejection_count,
+                        valid_target_count,
+                        next_depth,
+                        invalid_rows,
+                    ) = row
+                    expected_proposals = min(_P16_VERIFY_WIDTH - 1, 14 - current_depth)
+                    verify_width = expected_proposals + 1
+                    if invalid_rows != 0:
+                        invalid_probability_rows += invalid_rows
+                    else:
+                        pass
+                    if (
+                        invalid_rows != 0
+                        or accepted_count > proposed_count
+                        or proposed_count != expected_proposals
+                        or valid_target_count != verify_width
+                        or not 1 <= committed_count <= verify_width
+                        or accepted_count + 1 != committed_count
+                        or next_depth != current_depth + committed_count
+                        or next_depth > 15
+                        or active_count != int(next_depth < 15)
+                        or bonus_count not in (0, 1)
+                        or rejection_count not in (0, 1)
+                        or rejection_count != int(accepted_count < proposed_count)
+                        or bonus_count != int(rejection_count == 0)
+                    ):
+                        raise RuntimeError(
+                            "conditional CodePredictor receipt violates row round invariants"
+                        )
+                    else:
+                        pass
+                    row_accepted += accepted_count
+                    row_proposed += proposed_count
+                    row_committed += committed_count
+                    row_bonus += bonus_count
+                    row_rejections += rejection_count
+                    row_targets += valid_target_count
+                    row_padded_queries += _P16_VERIFY_WIDTH - valid_target_count
+                    width_histogram[verify_width] = (
+                        width_histogram.get(verify_width, 0) + 1
+                    )
+                    current_depth = next_depth
                 if (
-                    invalid_rows != 0
-                    or accepted_count > proposed_count
-                    or proposed_count != verify_width - 1
-                    or valid_target_count != verify_width
-                    or not 1 <= committed_count <= verify_width
-                    or accepted_count + 1 != committed_count
-                    or next_depth != current_depth + committed_count
-                    or next_depth > 15
-                    or active_count != int(next_depth < 15)
-                    or bonus_count not in (0, 1)
-                    or rejection_count not in (0, 1)
-                    or rejection_count != int(accepted_count < proposed_count)
-                    or bonus_count != int(rejection_count == 0)
+                    current_depth != 15
+                    or round_count + row_accepted != 14
+                    or row_committed != 14
                 ):
                     raise RuntimeError(
-                        "conditional CodePredictor receipt violates round invariants"
+                        "conditional CodePredictor receipt does not commit a complete row"
                     )
-                accepted_total += accepted_count
-                proposed_total += proposed_count
-                committed_total += committed_count
-                bonus_total += bonus_count
-                rejection_total += rejection_count
-                valid_target_total += valid_target_count
-                width_histogram[verify_width] = width_histogram.get(verify_width, 0) + 1
-                current_depth = next_depth
-            if (
-                current_depth != 15
-                or round_count + accepted_total != 14
-                or committed_total != 14
-            ):
-                raise RuntimeError(
-                    "conditional CodePredictor receipt does not commit the complete frame"
+                else:
+                    pass
+                round_total += round_count
+                packed_query_slots += round_count * _P16_VERIFY_WIDTH
+                accepted_total += row_accepted
+                proposed_total += row_proposed
+                committed_total += row_committed
+                bonus_total += row_bonus
+                rejection_total += row_rejections
+                valid_target_total += row_targets
+                padded_query_slots += row_padded_queries
+                row_statistics.append(
+                    {
+                        "rounds": round_count,
+                        "proposed": row_proposed,
+                        "accepted": row_accepted,
+                        "committed": row_committed,
+                        "bonus": row_bonus,
+                        "rejections": row_rejections,
+                        "valid_targets": row_targets,
+                    }
                 )
-            self.code_predictor_spec_round_count += round_count
-            self.code_predictor_spec_full_round_graph_replay_count += round_count
+            if control_rounds != max(row["rounds"] for row in row_statistics):
+                raise RuntimeError(
+                    "conditional CodePredictor batch round count does not match its rows"
+                )
+            else:
+                pass
+            self.code_predictor_spec_invalid_probability_rows += (
+                invalid_probability_rows
+            )
+            pending_frame.row_statistics = row_statistics
+            self.code_predictor_spec_round_count += round_total
+            self.code_predictor_spec_full_round_graph_replay_count += control_rounds
             self.code_predictor_spec_opening_graph_replay_count += 1
             self.code_predictor_spec_proposed_count += proposed_total
             self.code_predictor_spec_accepted_count += accepted_total
             self.code_predictor_spec_committed_count += committed_total
             self.code_predictor_spec_bonus_count += bonus_total
             self.code_predictor_spec_rejection_count += rejection_total
-            self.code_predictor_spec_packed_forward_count += round_count
-            self.code_predictor_spec_fused_predictor_forward_count += round_count + 1
+            self.code_predictor_spec_packed_forward_count += control_rounds
+            self.code_predictor_spec_fused_predictor_forward_count += control_rounds + 1
             self.code_predictor_spec_draft_head_evaluation_count += proposed_total
             self.code_predictor_spec_target_head_evaluation_count += valid_target_total
-            self.code_predictor_spec_packed_query_slots += sum(
-                width * count for width, count in width_histogram.items()
-            )
-            self.code_predictor_spec_padded_query_slots += 0
+            self.code_predictor_spec_packed_query_slots += packed_query_slots
+            self.code_predictor_spec_padded_query_slots += padded_query_slots
             for verify_width, count in width_histogram.items():
                 self.code_predictor_spec_effective_width_histogram[verify_width] = (
                     self.code_predictor_spec_effective_width_histogram.get(
@@ -1710,12 +2246,12 @@ class PredictorSpeculativeMixin:
                 )
             self.code_predictor_spec_probability_backend_execution_counts[
                 "split_top_k"
-            ] += (round_count + proposed_total)
+            ] += (valid_target_total + proposed_total)
             self.code_predictor_spec_acceptance_backend_execution_counts[
                 "compact"
-            ] += round_count
+            ] += round_total
             self.code_predictor_spec_correction_forward_watch = False
-            self.code_predictor_spec_frame_count += 1
+            self.code_predictor_spec_frame_count += pending_frame.batch_size
             result = (pending_frame.output_codes, pending_frame.summed_embeddings)
         except Exception:
             runtime.failed = True
@@ -1732,7 +2268,12 @@ class PredictorSpeculativeMixin:
             if completion_ready:
                 pending_frame.resolved = True
                 runtime.pending_frame = None
-        self.publish_conditional_audit_snapshots(ledger_rows[:round_count])
+        if pending_frame.batch_size == 1:
+            self.publish_conditional_audit_snapshots(
+                ledger_rows_by_request[0][: state_rows[0][1]]
+            )
+        else:
+            pass
         return result
 
     def prepare_speculative_round_operation(
@@ -1829,6 +2370,11 @@ class PredictorSpeculativeMixin:
                     target_top_ps,
                     verify_width,
                     num_groups,
+                    proposal_query_head_indices=round_workspace.proposal_query_head_indices,
+                    proposal_query_active_rows=round_workspace.proposal_query_active_rows,
+                    proposal_query_temperatures=round_workspace.proposal_query_temperatures,
+                    proposal_query_top_ks=round_workspace.proposal_query_top_ks,
+                    proposal_query_top_ps=round_workspace.proposal_query_top_ps,
                 )
             if not round_metadata_prepared:
                 raise RuntimeError("speculative round metadata kernel is unavailable")
@@ -1844,18 +2390,16 @@ class PredictorSpeculativeMixin:
                 round_workspace.proposal_tokens[:batch_size].zero_()
                 draft_hidden = preceding_hidden
                 for proposal_index in range(proposal_width):
-                    proposal_row = proposal_index * batch_size
-                    proposal_row_slice = slice(proposal_row, proposal_row + batch_size)
-                    proposal_depth = round_depth + proposal_index
-                    if proposal_depth > 14:
-                        raise RuntimeError(
-                            "P16 proposal depth exceeded the final codebook"
-                        )
                     if proposal_index == 0:
                         proposal_input_tokens = pending_tokens
                     else:
-                        proposal_input_tokens = round_workspace.proposal_tokens[
-                            :batch_size, proposal_index - 1
+                        round_workspace.proposal_query_tokens[:batch_size, 0].copy_(
+                            round_workspace.proposal_tokens[
+                                :batch_size, proposal_index - 1
+                            ]
+                        )
+                        proposal_input_tokens = round_workspace.proposal_query_tokens[
+                            :batch_size, 0
                         ]
                     draft_hidden_output = (
                         draft_runtime.output
@@ -1866,7 +2410,12 @@ class PredictorSpeculativeMixin:
                         draft_hidden = draft_runtime.step(
                             draft_hidden,
                             proposal_input_tokens,
-                            proposal_depth,
+                            round_workspace.proposal_query_head_indices[
+                                proposal_index, :batch_size
+                            ],
+                            active_rows=round_workspace.proposal_query_active_rows[
+                                proposal_index, :batch_size
+                            ],
                             hidden_output=draft_hidden_output,
                         )
                     with self.code_predictor_spec_nvtx_range("draft GEMV"):
@@ -1874,30 +2423,54 @@ class PredictorSpeculativeMixin:
                             draft_hidden,
                             packed_head_weights,
                             None,
-                            proposal_head_indices[proposal_row_slice],
-                            active_proposal_rows[proposal_row_slice],
-                            output=round_workspace.proposal_logits[proposal_row_slice],
+                            round_workspace.proposal_query_head_indices[
+                                proposal_index, :batch_size
+                            ],
+                            round_workspace.proposal_query_active_rows[
+                                proposal_index, :batch_size
+                            ],
+                            output=round_workspace.proposal_query_logits[:batch_size],
                         )
+                    proposal_logits_rows = round_workspace.proposal_logits[
+                        :proposal_rows
+                    ].view(batch_size, proposal_width, vocab_size)
+                    proposal_logits_rows[:, proposal_index].copy_(proposal_logits)
                     with self.code_predictor_spec_nvtx_range("draft probabilities"):
                         proposal_candidates = build_speculative_probability_candidates(
                             proposal_logits,
-                            proposal_temperatures[proposal_row_slice],
-                            proposal_top_ks[proposal_row_slice],
-                            proposal_top_ps[proposal_row_slice],
-                            active_proposal_rows[proposal_row_slice],
+                            round_workspace.proposal_query_temperatures[
+                                proposal_index, :batch_size
+                            ],
+                            round_workspace.proposal_query_top_ks[
+                                proposal_index, :batch_size
+                            ],
+                            round_workspace.proposal_query_top_ps[
+                                proposal_index, :batch_size
+                            ],
+                            round_workspace.proposal_query_active_rows[
+                                proposal_index, :batch_size
+                            ],
                             max_top_k=max_top_k,
                             has_top_p=has_top_p,
                             has_unbounded_top_k=False,
-                            probability_output=proposal_probability_buffer[
-                                proposal_row_slice
-                            ],
-                            token_id_output=proposal_token_id_buffer[
-                                proposal_row_slice
-                            ],
+                            probability_output=(
+                                round_workspace.proposal_query_probabilities[
+                                    :batch_size, :candidate_count
+                                ]
+                            ),
+                            token_id_output=(
+                                round_workspace.proposal_query_token_ids[
+                                    :batch_size, :candidate_count
+                                ]
+                            ),
                             split_candidate_keys=(
                                 None
                                 if proposal_split_keys is None
-                                else proposal_split_keys[proposal_row_slice]
+                                else compact_scratch_view(
+                                    round_workspace.split_candidate_keys,
+                                    batch_size,
+                                    TOP_K_CHUNKS * candidate_count,
+                                )
                             ),
                         )
                     if proposal_candidates is None:
@@ -1914,17 +2487,39 @@ class PredictorSpeculativeMixin:
                     proposal_probability_backend = "split_top_k"
                     with self.code_predictor_spec_nvtx_range("proposal sampling"):
                         sample_compact_probability_rows_fused(
-                            proposal_probability_buffer[proposal_row_slice],
-                            proposal_token_id_buffer[proposal_row_slice],
-                            proposal_uniforms[:, proposal_index : proposal_index + 1],
-                            active_proposal_rows[proposal_row_slice].view(
-                                batch_size, 1
-                            ),
-                            output=round_workspace.proposal_tokens[
+                            round_workspace.proposal_query_probabilities[
+                                :batch_size, :candidate_count
+                            ],
+                            round_workspace.proposal_query_token_ids[
+                                :batch_size, :candidate_count
+                            ],
+                            round_uniforms[
                                 :batch_size,
+                                0,
                                 proposal_index : proposal_index + 1,
                             ],
+                            round_workspace.proposal_query_active_rows[
+                                proposal_index, :batch_size
+                            ].view(batch_size, 1),
+                            output=round_workspace.proposal_query_tokens[:batch_size],
                         )
+                    round_workspace.proposal_tokens[:batch_size, proposal_index].copy_(
+                        round_workspace.proposal_query_tokens[:batch_size, 0]
+                    )
+                    proposal_probability_buffer.view(
+                        batch_size, proposal_width, candidate_count
+                    )[:, proposal_index].copy_(
+                        round_workspace.proposal_query_probabilities[
+                            :batch_size, :candidate_count
+                        ]
+                    )
+                    proposal_token_id_buffer.view(
+                        batch_size, proposal_width, candidate_count
+                    )[:, proposal_index].copy_(
+                        round_workspace.proposal_query_token_ids[
+                            :batch_size, :candidate_count
+                        ]
+                    )
                 proposal_probabilities_compact = proposal_probability_buffer
                 proposal_ids_compact = proposal_token_id_buffer
             else:
@@ -1960,24 +2555,34 @@ class PredictorSpeculativeMixin:
                     token_embeds=query_embeddings,
                     positions=packed_positions,
                     batch_size=batch_size,
+                    output=round_workspace.verified_hidden_states[
+                        :batch_size, :verify_width
+                    ],
                 )
             target_logits = round_workspace.target_logits[:target_rows]
-            with self.code_predictor_spec_nvtx_range("native per-query target heads"):
-                for query_index in range(verify_width):
-                    query_depth = round_depth + query_index
-                    if query_depth > 14:
-                        raise RuntimeError(
-                            "P16 target head exceeded the final codebook"
+            with self.code_predictor_spec_nvtx_range("target heads"):
+                if batch_size == 1:
+                    for query_index in range(verify_width):
+                        query_depth = round_depth + query_index
+                        query_hidden = verified_hiddens[
+                            :batch_size, query_index : query_index + 1, :
+                        ].contiguous()
+                        query_logits = self.code_predictor_p16_target_logits(
+                            query_hidden, query_depth
                         )
-                    query_hidden = verified_hiddens[
-                        :batch_size, query_index : query_index + 1, :
-                    ].contiguous()
-                    query_logits = self.code_predictor_p16_target_logits(
-                        query_hidden, query_depth
-                    )
-                    query_row_start = query_index * batch_size
-                    target_logits[query_row_start : query_row_start + batch_size].copy_(
-                        query_logits[:, 0, :]
+                        target_logits[query_index : query_index + 1].copy_(
+                            query_logits[:, 0, :]
+                        )
+                    else:
+                        pass
+                else:
+                    grouped_lm_head_warp_accumulate(
+                        verified_hiddens.reshape(target_rows, -1),
+                        packed_head_weights,
+                        None,
+                        query_depths.reshape(-1),
+                        valid_queries.reshape(-1),
+                        output=target_logits,
                     )
             audit_hidden_states = self.code_predictor_spec_audit_hidden_states
             if audit_observer is not None:
@@ -2002,7 +2607,7 @@ class PredictorSpeculativeMixin:
                     target_temperatures,
                     target_top_ks,
                     target_top_ps,
-                    valid_queries.reshape(-1).contiguous(),
+                    valid_queries.reshape(-1),
                     max_top_k=max_top_k,
                     has_top_p=has_top_p,
                     has_unbounded_top_k=False,
@@ -2015,6 +2620,8 @@ class PredictorSpeculativeMixin:
                     "speculative target probability kernel rejected a preflighted shape"
                 )
             target_probabilities_compact, target_ids_compact = target_candidates
+            proposal_probabilities_compact = proposal_probability_buffer
+            proposal_ids_compact = proposal_token_id_buffer
             target_probabilities_compact = target_probability_buffer
             target_ids_compact = target_token_id_buffer
             if not uses_split_top_k(target_logits, max_top_k, candidate_count):
@@ -2113,7 +2720,9 @@ class PredictorSpeculativeMixin:
         codec_tables = self.code_predictor.model.codec_embedding.weight
         projected_tables = self.predictor_projected_embeddings
         predictor_dtype = self.predictor_k_cache.dtype
-        semantic_positions = self.code_predictor_p16_single_position(semantic_positions)
+        semantic_positions = self.code_predictor_p16_semantic_positions(
+            semantic_positions
+        )
         workspace.semantic_positions[:batch_size].copy_(semantic_positions)
         semantic_positions = workspace.semantic_positions[:batch_size]
 
@@ -2502,16 +3111,21 @@ class PredictorSpeculativeMixin:
 
         self.ensure_code_predictor_p16_fused_capacity()
 
+        speculative_batch_capacity = (
+            1
+            if backend == "host"
+            else min(self.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE)
+        )
         self.sub_speculative_seed_tensor = torch.zeros(
-            1, device=self.predictor_device, dtype=torch.long
+            speculative_batch_capacity, device=self.predictor_device, dtype=torch.long
         )
         self.sub_speculative_uniforms_tensor = torch.empty(
-            (1, 4, _P16_VERIFY_WIDTH),
+            (speculative_batch_capacity, 4, _P16_VERIFY_WIDTH),
             device=self.predictor_device,
             dtype=torch.float32,
         )
         self.sub_speculative_rng_pool_tensor = torch.empty(
-            (1, 4, int(self.config.num_code_groups) - 2, 4),
+            (speculative_batch_capacity, 4, int(self.config.num_code_groups) - 2, 4),
             device=self.predictor_device,
             dtype=torch.float32,
         )
@@ -2525,10 +3139,12 @@ class PredictorSpeculativeMixin:
         )
         self.copy_code_predictor_spec_lm_head_weights()
         self.code_predictor_spec_metadata_device = torch.empty(
-            (1, 9), device=self.predictor_device, dtype=torch.long
+            (speculative_batch_capacity, 9),
+            device=self.predictor_device,
+            dtype=torch.long,
         )
         self.code_predictor_spec_metadata_host = torch.empty(
-            (1, 9),
+            (speculative_batch_capacity, 9),
             dtype=torch.long,
             pin_memory=is_pin_memory_available(self.predictor_device),
         )
@@ -2537,20 +3153,22 @@ class PredictorSpeculativeMixin:
             self.code_predictor_spec_input_buffers[verify_width] = (
                 SpeculativeVerifierInputs(
                     token_embeddings=torch.empty(
-                        (1, verify_width, hidden_size),
+                        (speculative_batch_capacity, verify_width, hidden_size),
                         device=self.predictor_device,
                         dtype=self.predictor_k_cache.dtype,
                     ),
                     positions=torch.empty(
-                        verify_width, device=self.predictor_device, dtype=torch.long
+                        speculative_batch_capacity * verify_width,
+                        device=self.predictor_device,
+                        dtype=torch.long,
                     ),
                     target_head_indices=torch.empty(
-                        (1, verify_width),
+                        (speculative_batch_capacity, verify_width),
                         device=self.predictor_device,
                         dtype=torch.long,
                     ),
                     valid_queries=torch.empty(
-                        (1, verify_width),
+                        (speculative_batch_capacity, verify_width),
                         device=self.predictor_device,
                         dtype=torch.bool,
                     ),
@@ -2577,6 +3195,31 @@ class PredictorSpeculativeMixin:
                 device_packet
             )
             host_state, host_ledger = conditional_receipt_packet_views(host_packet)
+            batch_device_control = torch.zeros(
+                (2,), device=self.predictor_device, dtype=torch.int32
+            )
+            batch_device_state = torch.zeros(
+                (speculative_batch_capacity, 3),
+                device=self.predictor_device,
+                dtype=torch.int32,
+            )
+            batch_device_ledger = torch.full(
+                (speculative_batch_capacity, 14, 9),
+                -1,
+                device=self.predictor_device,
+                dtype=torch.long,
+            )
+            batch_host_control = torch.empty((2,), dtype=torch.int32, pin_memory=True)
+            batch_host_state = torch.empty(
+                (speculative_batch_capacity, 3),
+                dtype=torch.int32,
+                pin_memory=True,
+            )
+            batch_host_ledger = torch.empty(
+                (speculative_batch_capacity, 14, 9),
+                dtype=torch.long,
+                pin_memory=True,
+            )
             self.code_predictor_conditional_runtime = ConditionalPredictorRuntime(
                 receipt=ConditionalCompletionReceipt(
                     device_packet=device_packet,
@@ -2586,9 +3229,17 @@ class PredictorSpeculativeMixin:
                     host_state=host_state,
                     host_ledger=host_ledger,
                     completion_event=torch.cuda.Event(),
+                    batch_device_control=batch_device_control,
+                    batch_device_state=batch_device_state,
+                    batch_device_ledger=batch_device_ledger,
+                    batch_host_control=batch_host_control,
+                    batch_host_state=batch_host_state,
+                    batch_host_ledger=batch_host_ledger,
                 ),
             )
             self.ensure_code_predictor_speculative_workspace()
+        else:
+            pass
         self.code_predictor_spec_configuration_time_ms = (
             time.perf_counter() - configuration_started
         ) * 1000.0
@@ -2617,6 +3268,8 @@ class PredictorSpeculativeMixin:
                 resolution_error = error
         if runtime.controller is not None:
             runtime.controller.close()
+        for batch_graph in runtime.batch_graphs.values():
+            batch_graph.controller.close()
         self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
         self.code_predictor_spec_conditional_graph_launch_count = 0
         if resolution_error is not None:

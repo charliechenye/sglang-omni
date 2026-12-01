@@ -213,3 +213,175 @@ def publish_conditional_round(
         WIDTH=verify_width,
         num_warps=1,
     )
+
+
+if triton is not None:
+
+    @triton.jit
+    def gather_conditional_batch_uniforms_kernel(
+        POOL,
+        ROW_STATE,
+        ACTIVE_ROWS,
+        OUTPUT,
+    ):
+        row = tl.program_id(0)
+        lane = tl.arange(0, 16)
+        round_index = tl.load(ROW_STATE + row * 3 + 1).to(tl.int32)
+        is_active = tl.load(ACTIVE_ROWS + row)
+        safe_round_index = tl.minimum(tl.maximum(round_index, 0), 13)
+        pool_offset = (
+            row * 4 * 14 * 4 + (lane // 4) * 14 * 4 + safe_round_index * 4 + lane % 4
+        )
+        values = tl.load(POOL + pool_offset)
+        tl.store(OUTPUT + row * 16 + lane, tl.where(is_active, values, 0.5))
+
+    @triton.jit
+    def publish_conditional_batch_round_kernel(
+        ROW_STATE,
+        LIVE_ROWS,
+        CONTROL_STATE,
+        METADATA,
+        LEDGER,
+        MAX_ROUNDS: tl.constexpr,
+        TERMINAL_DEPTH: tl.constexpr,
+        MAX_PROPOSALS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        column = tl.arange(0, 16)
+        state_row = ROW_STATE + row * 3
+        current_depth = tl.load(state_row).to(tl.int32)
+        round_index = tl.load(state_row + 1).to(tl.int32)
+        is_live = tl.load(LIVE_ROWS + row)
+        accepted_count = tl.load(METADATA + row * 9).to(tl.int32)
+        active_count = tl.load(METADATA + row * 9 + 1).to(tl.int32)
+        proposed_count = tl.load(METADATA + row * 9 + 2).to(tl.int32)
+        committed_count = tl.load(METADATA + row * 9 + 3).to(tl.int32)
+        bonus_count = tl.load(METADATA + row * 9 + 4).to(tl.int32)
+        rejection_count = tl.load(METADATA + row * 9 + 5).to(tl.int32)
+        target_count = tl.load(METADATA + row * 9 + 6).to(tl.int32)
+        next_depth = tl.load(METADATA + row * 9 + 7).to(tl.int32)
+        invalid_rows = tl.load(METADATA + row * 9 + 8).to(tl.int32)
+        was_active = is_live & ((target_count > 0) | (invalid_rows != 0))
+        expected_proposals = tl.minimum(
+            tl.maximum(TERMINAL_DEPTH - 1 - current_depth, 0), MAX_PROPOSALS
+        )
+        valid_round = (
+            was_active
+            & (round_index >= 0)
+            & (round_index < MAX_ROUNDS)
+            & (invalid_rows == 0)
+            & (proposed_count == expected_proposals)
+            & (target_count == expected_proposals + 1)
+            & (committed_count >= 1)
+            & (committed_count <= expected_proposals + 1)
+            & (accepted_count + 1 == committed_count)
+            & (next_depth == current_depth + committed_count)
+            & (next_depth <= TERMINAL_DEPTH)
+            & (active_count == (next_depth < TERMINAL_DEPTH).to(tl.int32))
+            & (bonus_count == (rejection_count == 0).to(tl.int32))
+            & (rejection_count == (accepted_count < proposed_count).to(tl.int32))
+        )
+        if was_active:
+            safe_round_index = tl.minimum(tl.maximum(round_index, 0), MAX_ROUNDS - 1)
+            row_ledger = LEDGER + row * MAX_ROUNDS * 9 + safe_round_index * 9
+            metadata_values = tl.load(
+                METADATA + row * 9 + column,
+                mask=column < 9,
+                other=0,
+            )
+            tl.store(row_ledger + column, metadata_values, mask=column < 9)
+            tl.store(state_row, tl.where(valid_round, next_depth, current_depth))
+            tl.store(state_row + 1, round_index + 1)
+            tl.store(state_row + 2, tl.where(valid_round, 0, 7))
+        else:
+            pass
+        if row == 0:
+            tl.atomic_add(CONTROL_STATE, 1, sem="relaxed")
+        else:
+            pass
+
+else:
+    pass
+
+
+def gather_conditional_batch_uniforms(
+    rng_pool: torch.Tensor,
+    row_state: torch.Tensor,
+    active_rows: torch.Tensor,
+    uniforms: torch.Tensor,
+) -> None:
+    if triton is None or gather_conditional_batch_uniforms_kernel is None:
+        raise RuntimeError("batched conditional speculative RNG requires Triton")
+    else:
+        pass
+    batch_size = int(row_state.shape[0])
+    if row_state.shape[1:] != (3,) or row_state.dtype is not torch.int32:
+        raise ValueError("batched conditional row state must have shape [batch, 3]")
+    elif rng_pool.shape != (batch_size, 4, 14, 4):
+        raise ValueError("batched conditional RNG pool has an invalid shape")
+    elif active_rows.shape != (batch_size,) or active_rows.dtype is not torch.bool:
+        raise ValueError("batched conditional activity mask must align with rows")
+    elif uniforms.shape != (batch_size, 4, 4):
+        raise ValueError("batched conditional uniform output has an invalid shape")
+    elif any(
+        tensor.device != row_state.device or not tensor.is_contiguous()
+        for tensor in (rng_pool, active_rows, uniforms)
+    ):
+        raise ValueError(
+            "batched conditional RNG tensors must be contiguous on one device"
+        )
+    else:
+        pass
+    gather_conditional_batch_uniforms_kernel[(batch_size,)](
+        rng_pool,
+        row_state,
+        active_rows,
+        uniforms,
+        num_warps=1,
+    )
+
+
+def publish_conditional_batch_round(
+    row_state: torch.Tensor,
+    live_rows: torch.Tensor,
+    control_state: torch.Tensor,
+    metadata: torch.Tensor,
+    ledger: torch.Tensor,
+) -> None:
+    if triton is None or publish_conditional_batch_round_kernel is None:
+        raise RuntimeError("batched conditional speculative state requires Triton")
+    else:
+        pass
+    batch_size = int(row_state.shape[0])
+    if row_state.shape != (batch_size, 3) or row_state.dtype is not torch.int32:
+        raise ValueError("batched conditional row state has an invalid shape")
+    elif live_rows.shape != (batch_size,) or live_rows.dtype is not torch.bool:
+        raise ValueError("batched conditional live-row mask must align with state")
+    elif control_state.shape != (2,) or control_state.dtype is not torch.int32:
+        raise ValueError(
+            "batched conditional control state must contain two int32 values"
+        )
+    elif metadata.shape != (batch_size, 9) or metadata.dtype is not torch.long:
+        raise ValueError("batched conditional metadata must have shape [batch, 9]")
+    elif ledger.shape != (batch_size, 14, 9) or ledger.dtype is not torch.long:
+        raise ValueError("batched conditional ledger must have shape [batch, 14, 9]")
+    elif any(
+        tensor.device != row_state.device or not tensor.is_contiguous()
+        for tensor in (live_rows, control_state, metadata, ledger)
+    ):
+        raise ValueError(
+            "batched conditional state tensors must be contiguous on one device"
+        )
+    else:
+        pass
+    publish_conditional_batch_round_kernel[(batch_size,)](
+        row_state,
+        live_rows,
+        control_state,
+        metadata,
+        ledger,
+        MAX_ROUNDS=14,
+        TERMINAL_DEPTH=15,
+        MAX_PROPOSALS=3,
+        num_warps=1,
+    )

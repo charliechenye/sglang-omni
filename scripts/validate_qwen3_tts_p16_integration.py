@@ -2272,7 +2272,226 @@ def audit_unsupported_native_fallback(
     return True
 
 
-def audit_capacity_four_batch_fallback(
+@torch.no_grad()
+def compare_batched_target_heads_to_native(
+    talker: Qwen3TTSTalker, batch_size: int
+) -> dict[str, object]:
+    workspace = talker.code_predictor_spec_active_workspace
+    if workspace is None:
+        raise RuntimeError("batched target-head comparison has no active workspace")
+    else:
+        pass
+    round_workspace = workspace.rounds[P16_VERIFY_WIDTH]
+    hidden_states = round_workspace.verified_hidden_states[:batch_size]
+    valid_queries = round_workspace.verifier_inputs.valid_queries[:batch_size]
+    target_head_indices = round_workspace.verifier_inputs.target_head_indices[
+        :batch_size
+    ]
+    actual_logits = round_workspace.target_logits[: batch_size * P16_VERIFY_WIDTH]
+    actual_probabilities = round_workspace.target_probabilities[
+        : batch_size * P16_VERIFY_WIDTH
+    ]
+    actual_token_ids = round_workspace.target_token_ids[: batch_size * P16_VERIFY_WIDTH]
+    logit_differences: list[torch.Tensor] = []
+    probability_differences: list[torch.Tensor] = []
+    exact_logits = 0
+    exact_distributions = 0
+    support_mismatches = 0
+    compared_queries = 0
+    vocab_size = int(talker.config.code_predictor_config.vocab_size)
+    for row in range(batch_size):
+        for query in range(P16_VERIFY_WIDTH):
+            if not bool(valid_queries[row, query]):
+                continue
+            else:
+                pass
+            depth = int(target_head_indices[row, query])
+            native_logits, _ = talker.code_predictor.lm_head[depth](
+                hidden_states[row, query].reshape(1, 1, -1)
+            )
+            native_logits = native_logits[:, -1, :].contiguous()
+            row_index = row * P16_VERIFY_WIDTH + query
+            grouped_logits = actual_logits[row_index : row_index + 1]
+            logit_differences.append(
+                (grouped_logits.float() - native_logits.float()).abs().flatten()
+            )
+            exact_logits += int(torch.equal(grouped_logits, native_logits))
+            native_probabilities, native_token_ids = build_compact_probabilities(
+                native_logits
+            )
+            grouped_probabilities = actual_probabilities[row_index : row_index + 1]
+            grouped_token_ids = actual_token_ids[row_index : row_index + 1]
+            require_compact_support(
+                native_probabilities,
+                native_token_ids,
+                {"batch_row": row, "query": query, "head": depth},
+            )
+            require_compact_support(
+                grouped_probabilities,
+                grouped_token_ids,
+                {"batch_row": row, "query": query, "head": depth},
+            )
+            native_full = torch.zeros(
+                (vocab_size,), device=native_logits.device, dtype=torch.float32
+            )
+            grouped_full = torch.zeros_like(native_full)
+            native_full.scatter_add_(
+                0, native_token_ids[0].to(torch.long), native_probabilities[0]
+            )
+            grouped_full.scatter_add_(
+                0, grouped_token_ids[0].to(torch.long), grouped_probabilities[0]
+            )
+            probability_differences.append((grouped_full - native_full).abs())
+            exact_distributions += int(torch.equal(grouped_full, native_full))
+            support_mismatches += int(
+                not torch.equal(native_full > 0.0, grouped_full > 0.0)
+            )
+            compared_queries += 1
+    if compared_queries == 0:
+        raise RuntimeError("batched target-head comparison found no valid query")
+    else:
+        pass
+    max_logit_abs_diff = max(float(values.max()) for values in logit_differences)
+    max_probability_abs_diff = max(
+        float(values.max()) for values in probability_differences
+    )
+    mean_probability_l1 = (
+        sum(float(values.sum()) for values in probability_differences)
+        / compared_queries
+    )
+    require(
+        support_mismatches == 0,
+        "native_target_top_k_support",
+        "grouped target projection changed positive Top-K support",
+        {
+            "compared_queries": compared_queries,
+            "support_mismatches": support_mismatches,
+            "max_logit_abs_diff": max_logit_abs_diff,
+            "max_probability_abs_diff": max_probability_abs_diff,
+            "mean_probability_l1": mean_probability_l1,
+        },
+    )
+    return {
+        "compared_queries": compared_queries,
+        "bit_exact_logits": exact_logits,
+        "bit_exact_distributions": exact_distributions,
+        "top_k_support_mismatches": support_mismatches,
+        "max_logit_abs_diff": max_logit_abs_diff,
+        "max_probability_abs_diff": max_probability_abs_diff,
+        "mean_probability_l1": mean_probability_l1,
+    }
+
+
+def audit_conditional_batch_against_native(
+    talker: Qwen3TTSTalker,
+    frames: list[ValidationFrame],
+    requests: list[SchedulerRequest],
+) -> dict[str, object]:
+    batch_size = len(frames)
+    require(
+        talker.code_predictor_p16_backend == "conditional"
+        and len(requests) == batch_size
+        and batch_size in (2, 4),
+        "conditional_batch_contract",
+        "conditional batch control has an unsupported size or backend",
+    )
+    talker.predictor_k_cache.zero_()
+    talker.predictor_v_cache.zero_()
+    counters_before = talker.p16_telemetry_counters()
+    graph_diagnostics_before = talker.predictor_speculative_graph_diagnostics()
+    fallback_before = talker.code_predictor_spec_native_fallback_count
+    candidate_codes, candidate_feedback = run_public_predictor(talker, frames, requests)
+    candidate_key_cache = talker.predictor_k_cache[:, :batch_size, :16].detach().clone()
+    candidate_value_cache = (
+        talker.predictor_v_cache[:, :batch_size, :16].detach().clone()
+    )
+    target_comparison = compare_batched_target_heads_to_native(talker, batch_size)
+    counters_after = talker.p16_telemetry_counters()
+    counter_delta = {
+        name: counters_after[name] - counters_before[name] for name in counters_before
+    }
+    expected_seeds = [int(request.data.subtalker_sampling_seed) for request in requests]
+    require(
+        talker.sub_request_ids == tuple(request.request_id for request in requests)
+        and talker.sub_speculative_seed_tensor is not None
+        and talker.sub_speculative_seed_tensor[:batch_size].detach().cpu().tolist()
+        == expected_seeds,
+        "conditional_batch_request_identity",
+        "conditional batch rows lost request order or request-owned seeds",
+    )
+    require(
+        talker.code_predictor_spec_native_fallback_count == fallback_before
+        and counter_delta["frames"] == batch_size
+        and counter_delta["spec_openings"] == 1
+        and counter_delta["conditional_graph_launches"] == 1
+        and 0 < counter_delta["spec_graph_replays"] <= counter_delta["rounds"]
+        and counter_delta["rounds"] <= 14 * batch_size
+        and counter_delta["committed"] == 14 * batch_size
+        and counter_delta["invalid_probability_rows"] == 0
+        and counter_delta["graph_capture_failures"] == 0
+        and counter_delta["eager_spec_rounds"] == 0
+        and counter_delta["cuda_errors"] == 0,
+        "conditional_batch_counters",
+        f"conditional batch counters are inconsistent: {counter_delta}",
+    )
+    require(
+        talker.code_predictor_conditional_runtime.pending_frame is None,
+        "conditional_batch_receipt_released",
+        "conditional batch completion receipt remained owned after resolution",
+    )
+    graph_diagnostics_after = talker.predictor_speculative_graph_diagnostics()
+    require(
+        graph_diagnostics_after["opening_pair_graph_captures"]
+        == graph_diagnostics_before["opening_pair_graph_captures"]
+        and graph_diagnostics_after["full_round_graph_captures"]
+        == graph_diagnostics_before["full_round_graph_captures"],
+        "conditional_batch_capture_stability",
+        "conditional batch graph capture occurred during measured execution",
+    )
+
+    talker.predictor_k_cache.zero_()
+    talker.predictor_v_cache.zero_()
+    native_codes, native_feedback = run_native_incremental(talker, frames, requests)
+    native_key_cache = talker.predictor_k_cache[:, :batch_size, :16].detach().clone()
+    native_value_cache = talker.predictor_v_cache[:, :batch_size, :16].detach().clone()
+    assert_tensor_equal(
+        candidate_codes,
+        native_codes,
+        "conditional_batch_native_codes_exact",
+        {"batch_size": batch_size},
+    )
+    assert_tensor_equal(
+        candidate_feedback,
+        native_feedback,
+        "conditional_batch_native_feedback_exact",
+        {"batch_size": batch_size},
+    )
+    assert_tensor_equal(
+        candidate_key_cache,
+        native_key_cache,
+        "conditional_batch_native_key_prefix_exact",
+        {"batch_size": batch_size, "valid_kv_length": 16},
+    )
+    assert_tensor_equal(
+        candidate_value_cache,
+        native_value_cache,
+        "conditional_batch_native_value_prefix_exact",
+        {"batch_size": batch_size, "valid_kv_length": 16},
+    )
+    return {
+        "batch_size": batch_size,
+        "request_ids": [request.request_id for request in requests],
+        "seeds": expected_seeds,
+        "counter_delta": counter_delta,
+        "native_codes_exact": True,
+        "native_feedback_exact": True,
+        "native_key_prefix_exact": True,
+        "native_value_prefix_exact": True,
+        "target_projection_comparison": target_comparison,
+    }
+
+
+def audit_capacity_four_batch_execution(
     model_path: Path,
     draft_path: Path,
     device: torch.device,
@@ -2304,16 +2523,25 @@ def audit_capacity_four_batch_fallback(
         )
         startup_graph_diagnostics = talker.predictor_speculative_graph_diagnostics()
         if backend == "conditional":
+            batch_graph_sizes = set(
+                talker.code_predictor_conditional_runtime.batch_graphs
+            )
             require(
-                startup_graph_diagnostics["opening_pair_graph_captures"] == 1
-                and startup_graph_diagnostics["full_round_graph_captures"] == 14,
+                any(bucket >= 2 for bucket in batch_graph_sizes)
+                and 4 in batch_graph_sizes
+                and startup_graph_diagnostics["opening_pair_graph_captures"]
+                == 1 + len(batch_graph_sizes)
+                and startup_graph_diagnostics["full_round_graph_captures"]
+                == 14 + len(batch_graph_sizes),
                 "conditional_startup_capture",
-                "capacity-four conditional startup must capture one opening and fourteen round children",
+                "capacity-four startup must capture the scalar graph and every configured batch bucket",
             )
         sequence = ("C1", "B2", "C1", "B4", "C1")
         sequence_evidence: list[dict[str, object]] = []
         audit_totals = AuditTotals()
         c1_index = 0
+        batch_rows_exact = True
+        batch_comparison_evidence: list[dict[str, object]] = []
         for sequence_index, operation in enumerate(sequence):
             if operation == "C1":
                 frame = cohort[c1_index % len(cohort)]
@@ -2376,32 +2604,61 @@ def audit_capacity_four_batch_fallback(
                     )
                     for index, frame in enumerate(batch_frames)
                 ]
-                audit_unsupported_native_fallback(
-                    talker,
-                    batch_frames,
-                    batch_requests,
-                    "unsupported_batch",
-                    "unsupported_batch_native_exact",
-                )
-                sequence_evidence.append(
-                    {
-                        "operation": operation,
-                        "request_ids": [
-                            request.request_id for request in batch_requests
-                        ],
-                        "conditional_graph_launches": 0,
-                        "rounds": 0,
-                        "native_exact": True,
-                    }
-                )
+                if backend == "conditional":
+                    batch_evidence = audit_conditional_batch_against_native(
+                        talker, batch_frames, batch_requests
+                    )
+                    batch_comparison_evidence.append(batch_evidence)
+                    batch_rows_exact = batch_rows_exact and all(
+                        batch_evidence[name] is True
+                        for name in (
+                            "native_codes_exact",
+                            "native_feedback_exact",
+                            "native_key_prefix_exact",
+                            "native_value_prefix_exact",
+                        )
+                    )
+                    sequence_evidence.append(
+                        {
+                            "operation": operation,
+                            **batch_evidence,
+                        }
+                    )
+                else:
+                    audit_unsupported_native_fallback(
+                        talker,
+                        batch_frames,
+                        batch_requests,
+                        "unsupported_batch",
+                        "unsupported_batch_native_exact",
+                    )
+                    sequence_evidence.append(
+                        {
+                            "operation": operation,
+                            "request_ids": [
+                                request.request_id for request in batch_requests
+                            ],
+                            "conditional_graph_launches": 0,
+                            "rounds": 0,
+                            "native_exact": True,
+                        }
+                    )
         final_counters = talker.p16_telemetry_counters()
         final_graph_diagnostics = talker.predictor_speculative_graph_diagnostics()
+        expected_speculative_frames = 9 if backend == "conditional" else 3
+        expected_conditional_launches = 5 if backend == "conditional" else 0
         require(
             c1_index == 3
-            and final_counters["frames"] == 3
-            and final_counters["rounds"] == final_counters["spec_graph_replays"]
+            and final_counters["frames"] == expected_speculative_frames
+            and (
+                final_counters["rounds"] == final_counters["spec_graph_replays"]
+                if backend == "host"
+                else 0
+                < final_counters["spec_graph_replays"]
+                <= final_counters["rounds"]
+            )
             and final_counters["conditional_graph_launches"]
-            == (3 if backend == "conditional" else 0)
+            == expected_conditional_launches
             and final_counters["graph_capture_failures"] == 0
             and final_counters["eager_spec_rounds"] == 0
             and final_counters["invalid_probability_rows"] == 0
@@ -2431,16 +2688,18 @@ def audit_capacity_four_batch_fallback(
             "alternating_c1_b2_c1_b4_c1": len(sequence_evidence) == len(sequence),
             "eligible_frames_sequentially_exact": audit_totals.valid_kv_rounds
             == audit_totals.rounds,
-            "unsupported_batches_native_exact": True,
+            "batch_execution_exact": batch_rows_exact,
             "physical_conditional_launches_exact": final_counters[
                 "conditional_graph_launches"
             ]
-            == (3 if backend == "conditional" else 0),
+            == expected_conditional_launches,
             "conditional_startup_capture_exact": (
                 backend != "conditional"
                 or (
-                    startup_graph_diagnostics["opening_pair_graph_captures"] == 1
-                    and startup_graph_diagnostics["full_round_graph_captures"] == 14
+                    startup_graph_diagnostics["opening_pair_graph_captures"]
+                    == 1 + len(talker.code_predictor_conditional_runtime.batch_graphs)
+                    and startup_graph_diagnostics["full_round_graph_captures"]
+                    == 14 + len(talker.code_predictor_conditional_runtime.batch_graphs)
                 )
             ),
             "no_conditional_recapture_after_startup": (conditional_recapture_stable),
@@ -2449,6 +2708,7 @@ def audit_capacity_four_batch_fallback(
             "backend": backend,
             "checks": checks,
             "sequence": sequence_evidence,
+            "batch_comparison": batch_comparison_evidence,
             "counter_totals": final_counters,
             "graph_diagnostics": final_graph_diagnostics,
         }
@@ -2716,7 +2976,7 @@ def candidate_control_main() -> int:
                 close_runtime(scheduler)
             result = {"checks": checks, "codes": codes, "feedback": feedback}
         else:
-            result = audit_capacity_four_batch_fallback(
+            result = audit_capacity_four_batch_execution(
                 arguments.model,
                 arguments.draft,
                 device,
@@ -3168,8 +3428,8 @@ def run_validation(arguments: ValidationArguments) -> dict[str, JsonValue]:
             ]
             is True
             and capacity_four_checks["no_conditional_recapture_after_startup"] is True,
-            "unsupported_batch_native_exact": capacity_four_checks[
-                "unsupported_batches_native_exact"
+            "capacity_four_batch_execution_exact": capacity_four_checks[
+                "batch_execution_exact"
             ]
             is True,
             "unsupported_sampling_native_exact": unsupported_sampling_exact,
