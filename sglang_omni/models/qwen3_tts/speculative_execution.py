@@ -66,12 +66,14 @@ from sglang_omni.models.qwen3_tts.speculative_workspace import (
 from sglang_omni.platforms import current_platform
 from sglang_omni.platforms.device_graph import DeviceGraphPool, ReplayableGraph
 from sglang_omni.utils.predictor_grouped_heads import (
+    GroupedLMHeadGemm,
+    grouped_lm_head_gemm_available,
     grouped_lm_head_warp_accumulate,
     grouped_lm_head_warp_accumulate_available,
 )
 from sglang_omni.utils.predictor_layers import (
-    FusedPredictorLayers,
     FullBatchPredictorGemm,
+    FusedPredictorLayers,
     p16_fused_predictor_scratch_rows,
 )
 from sglang_omni.utils.process import terminate_gpu_worker
@@ -321,9 +323,7 @@ class ConditionalBatchedGraph:
 
 
 class PredictorSpeculativeMixin:
-    def configure_code_predictor_p26(
-        self, components: frozenset[P26Component]
-    ) -> None:
+    def configure_code_predictor_p26(self, components: frozenset[P26Component]) -> None:
         self.code_predictor_p26_components = components
         if components and (
             not self.code_predictor_p16_enabled
@@ -335,6 +335,7 @@ class PredictorSpeculativeMixin:
                 self.predictor_max_batch_size, MAX_SPECULATIVE_BATCH_SIZE
             )
         full_batch_runtime: FullBatchPredictorGemm | None = None
+        grouped_lm_head_runtime: GroupedLMHeadGemm | None = None
         for component in components:
             match component:
                 case "verifier":
@@ -360,8 +361,27 @@ class PredictorSpeculativeMixin:
                     else:
                         draft_runtime.reserve_batched_gemm(batch_capacity)
                 case "heads":
-                    raise RuntimeError("P26 grouped LM-head GEMM is unavailable")
+                    packed_head_weights = self.code_predictor_spec_lm_head_weights
+                    if packed_head_weights is None:
+                        raise RuntimeError(
+                            "P26 grouped LM-head GEMM requires packed Predictor heads"
+                        )
+                    elif not grouped_lm_head_gemm_available():
+                        raise RuntimeError(
+                            "P26 grouped LM-head GEMM requires FlashInfer "
+                            "grouped_mm_bf16"
+                        )
+                    else:
+                        grouped_lm_head_runtime = GroupedLMHeadGemm(
+                            packed_head_weights.shape[0],
+                            packed_head_weights.shape[1],
+                            packed_head_weights.shape[2],
+                            batch_capacity * _P16_VERIFY_WIDTH,
+                            self.predictor_device,
+                            packed_head_weights.dtype,
+                        )
         self.code_predictor_p26_full_batch_runtime = full_batch_runtime
+        self.code_predictor_p26_grouped_lm_head_runtime = grouped_lm_head_runtime
 
     def code_predictor_p26_enabled_for_batch(
         self, component: P26Component, batch_size: int
@@ -2497,19 +2517,47 @@ class PredictorSpeculativeMixin:
                                 "draft", batch_size
                             ),
                         )
-                    with self.code_predictor_spec_nvtx_range("draft GEMV"):
-                        proposal_logits = grouped_lm_head_warp_accumulate(
-                            draft_hidden,
-                            packed_head_weights,
-                            None,
-                            round_workspace.proposal_query_head_indices[
-                                proposal_index, :batch_size
-                            ],
-                            round_workspace.proposal_query_active_rows[
-                                proposal_index, :batch_size
-                            ],
-                            output=round_workspace.proposal_query_logits[:batch_size],
-                        )
+                    with self.code_predictor_spec_nvtx_range("draft LM head"):
+                        if self.code_predictor_p26_enabled_for_batch(
+                            "heads", batch_size
+                        ):
+                            grouped_lm_head_runtime = (
+                                self.code_predictor_p26_grouped_lm_head_runtime
+                            )
+                            if grouped_lm_head_runtime is None:
+                                raise RuntimeError(
+                                    "P26 grouped LM-head GEMM was not reserved"
+                                )
+                            else:
+                                proposal_logits = grouped_lm_head_runtime.project(
+                                    draft_hidden,
+                                    packed_head_weights,
+                                    None,
+                                    round_workspace.proposal_query_head_indices[
+                                        proposal_index, :batch_size
+                                    ],
+                                    round_workspace.proposal_query_active_rows[
+                                        proposal_index, :batch_size
+                                    ],
+                                    output=round_workspace.proposal_query_logits[
+                                        :batch_size
+                                    ],
+                                )
+                        else:
+                            proposal_logits = grouped_lm_head_warp_accumulate(
+                                draft_hidden,
+                                packed_head_weights,
+                                None,
+                                round_workspace.proposal_query_head_indices[
+                                    proposal_index, :batch_size
+                                ],
+                                round_workspace.proposal_query_active_rows[
+                                    proposal_index, :batch_size
+                                ],
+                                output=round_workspace.proposal_query_logits[
+                                    :batch_size
+                                ],
+                            )
                     proposal_logits_rows = round_workspace.proposal_logits[
                         :proposal_rows
                     ].view(batch_size, proposal_width, vocab_size)
@@ -2654,6 +2702,21 @@ class PredictorSpeculativeMixin:
                         )
                     else:
                         pass
+                elif self.code_predictor_p26_enabled_for_batch("heads", batch_size):
+                    grouped_lm_head_runtime = (
+                        self.code_predictor_p26_grouped_lm_head_runtime
+                    )
+                    if grouped_lm_head_runtime is None:
+                        raise RuntimeError("P26 grouped LM-head GEMM was not reserved")
+                    else:
+                        grouped_lm_head_runtime.project(
+                            verified_hiddens.reshape(target_rows, -1),
+                            packed_head_weights,
+                            None,
+                            query_depths.reshape(-1),
+                            valid_queries.reshape(-1),
+                            output=target_logits,
+                        )
                 else:
                     grouped_lm_head_warp_accumulate(
                         verified_hiddens.reshape(target_rows, -1),

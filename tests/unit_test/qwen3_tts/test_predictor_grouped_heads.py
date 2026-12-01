@@ -11,6 +11,8 @@ from sglang_omni.models.qwen3_tts.sampling_kernels import (
     build_speculative_probability_candidates,
 )
 from sglang_omni.utils.predictor_grouped_heads import (
+    GroupedLMHeadGemm,
+    grouped_lm_head_gemm_available,
     grouped_lm_head_warp_accumulate,
     grouped_lm_head_warp_accumulate_available,
 )
@@ -163,3 +165,120 @@ def test_warp_accumulate_lm_head_accepts_strided_per_request_selectors() -> None
     expected[-1].zero_()
 
     torch.testing.assert_close(actual, expected, atol=0.08, rtol=0.02)
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not grouped_lm_head_gemm_available(),
+    reason="FlashInfer grouped BF16 GEMM is required",
+)
+@torch.inference_mode()
+def test_grouped_gemm_lm_head_matches_selected_native_projection_top_k_50() -> None:
+    device = torch.device("cuda")
+    head_count = 16
+    vocab_size = 2048
+    hidden_size = 1024
+    row_count = 8
+    vocab_indices = torch.arange(vocab_size, device=device)
+    hidden_scales = torch.tensor(
+        [1.0, 0.5, 2.0, 1.0, 0.5, 2.0, 1.0, 0.5],
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    hidden_states = torch.empty(
+        (row_count, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    hidden_states.copy_(hidden_scales[:, None] / 32.0)
+    head_values = torch.arange(head_count, device=device)[:, None]
+    logit_values = 100 - (vocab_indices[None, :] + 137 * head_values).remainder(
+        vocab_size
+    )
+    packed_weights = (
+        logit_values.to(torch.bfloat16)[:, :, None]
+        .div(32.0)
+        .expand(head_count, vocab_size, hidden_size)
+        .contiguous()
+    )
+    head_indices = torch.tensor(
+        [2, 2, 7, 3, 8, 9, 0, 4], device=device, dtype=torch.long
+    )
+    active_rows = torch.tensor(
+        [True, True, True, False, True, True, True, True],
+        device=device,
+        dtype=torch.bool,
+    )
+    hidden_indices = torch.tensor(
+        [7, 6, 5, 4, 3, 2, 1, 0], device=device, dtype=torch.long
+    )
+    output = torch.empty((row_count, vocab_size), device=device, dtype=torch.bfloat16)
+    runtime = GroupedLMHeadGemm(
+        head_count,
+        vocab_size,
+        hidden_size,
+        row_count,
+        device,
+        torch.bfloat16,
+    )
+    actual = runtime.project(
+        hidden_states,
+        packed_weights,
+        hidden_indices,
+        head_indices,
+        active_rows,
+        output=output,
+    )
+    expected = torch.zeros_like(actual)
+    for row_index in range(row_count):
+        if active_rows[row_index]:
+            expected[row_index].copy_(
+                F.linear(
+                    hidden_states[hidden_indices[row_index]],
+                    packed_weights[head_indices[row_index]],
+                )
+            )
+        else:
+            expected[row_index].zero_()
+
+    logits_difference = (actual.float() - expected.float()).abs()
+    torch.testing.assert_close(
+        actual,
+        expected,
+        atol=0,
+        rtol=0,
+        msg=(
+            "maximum grouped LM-head logit difference: "
+            f"{logits_difference.max().item()}"
+        ),
+    )
+    assert torch.count_nonzero(actual[3]).item() == 0
+
+    temperatures = torch.full((row_count,), 1.0, device=device, dtype=torch.float32)
+    top_ks = torch.full((row_count,), 50, device=device, dtype=torch.long)
+    top_ps = torch.ones((row_count,), device=device, dtype=torch.float32)
+    grouped_candidates = build_speculative_probability_candidates(
+        actual.contiguous(),
+        temperatures,
+        top_ks,
+        top_ps,
+        active_rows,
+        max_top_k=50,
+        has_top_p=False,
+        has_unbounded_top_k=False,
+    )
+    native_candidates = build_speculative_probability_candidates(
+        expected.contiguous(),
+        temperatures,
+        top_ks,
+        top_ps,
+        active_rows,
+        max_top_k=50,
+        has_top_p=False,
+        has_unbounded_top_k=False,
+    )
+    assert grouped_candidates is not None
+    assert native_candidates is not None
+    torch.testing.assert_close(
+        grouped_candidates[0], native_candidates[0], atol=0, rtol=0
+    )
+    assert torch.equal(grouped_candidates[1], native_candidates[1])

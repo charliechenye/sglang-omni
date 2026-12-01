@@ -9,6 +9,11 @@ WARP_ACCUMULATE_OUTPUTS_PER_CTA = 4
 WARP_ACCUMULATE_BLOCK_HIDDEN = 64
 
 try:
+    from flashinfer.grouped_mm import grouped_mm_bf16
+except ImportError:  # pragma: no cover - depends on runtime image
+    grouped_mm_bf16 = None
+
+try:
     import triton
     import triton.language as tl
 except ImportError:  # pragma: no cover - depends on runtime image
@@ -95,6 +100,207 @@ else:
 def grouped_lm_head_warp_accumulate_available() -> bool:
     """Return whether the one-output-per-warp BF16 projection is importable."""
     return triton is not None and grouped_lm_head_warp_accumulate_kernel is not None
+
+
+def grouped_lm_head_gemm_available() -> bool:
+    """Return whether FlashInfer's grouped BF16 GEMM can be imported."""
+    return grouped_mm_bf16 is not None
+
+
+class GroupedLMHeadGemm:
+    """Route fixed row buckets through FlashInfer's cuDNN grouped BF16 GEMM."""
+
+    def __init__(
+        self,
+        head_count: int,
+        vocab_size: int,
+        hidden_size: int,
+        max_rows: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        if head_count <= 0 or vocab_size <= 0 or hidden_size <= 0 or max_rows <= 0:
+            raise ValueError("grouped LM-head GEMM dimensions must be positive")
+        elif dtype is not torch.bfloat16:
+            raise ValueError("grouped LM-head GEMM requires BF16 tensors")
+        elif not grouped_lm_head_gemm_available():
+            raise RuntimeError("FlashInfer grouped BF16 GEMM is unavailable")
+        else:
+            self.head_count: int = head_count
+            self.vocab_size: int = vocab_size
+            self.hidden_size: int = hidden_size
+            self.max_rows: int = max_rows
+            self.safe_head_indices: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.long
+            )
+            self.sorted_head_indices: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.long
+            )
+            self.permutation: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.long
+            )
+            self.row_valid: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.bool
+            )
+            self.selector_valid: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.bool
+            )
+            self.sorted_hidden_indices: torch.Tensor = torch.empty(
+                (max_rows,), device=device, dtype=torch.long
+            )
+            self.head_ids: torch.Tensor = torch.arange(
+                head_count, device=device, dtype=torch.long
+            )
+            self.group_membership: torch.Tensor = torch.empty(
+                (max_rows, head_count), device=device, dtype=torch.bool
+            )
+            self.group_counts: torch.Tensor = torch.empty(
+                (head_count,), device=device, dtype=torch.int32
+            )
+            self.group_indptr: torch.Tensor = torch.empty(
+                (head_count + 1,), device=device, dtype=torch.int32
+            )
+            self.sorted_hidden_states: torch.Tensor = torch.empty(
+                (max_rows, hidden_size), device=device, dtype=dtype
+            )
+            self.sorted_logits: torch.Tensor = torch.empty(
+                (max_rows, vocab_size), device=device, dtype=dtype
+            )
+
+    @torch.no_grad()
+    def project(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weights: torch.Tensor,
+        hidden_indices: torch.Tensor | None,
+        head_indices: torch.Tensor,
+        active_rows: torch.Tensor,
+        *,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if head_indices.ndim != 1:
+            raise ValueError("grouped LM-head selectors must be one-dimensional")
+        else:
+            rows = head_indices.shape[0]
+        if hidden_states.ndim != 2 or hidden_states.shape[1] != self.hidden_size:
+            raise ValueError("grouped LM-head hidden states have an invalid shape")
+        elif packed_weights.shape != (
+            self.head_count,
+            self.vocab_size,
+            self.hidden_size,
+        ):
+            raise ValueError("grouped LM-head weights have an invalid shape")
+        elif active_rows.shape != (rows,):
+            raise ValueError("grouped LM-head selectors must align with rows")
+        elif (
+            active_rows.dtype is not torch.bool or head_indices.dtype is not torch.long
+        ):
+            raise ValueError("grouped LM-head selectors must use bool and int64")
+        elif hidden_indices is not None and (
+            hidden_indices.shape != (rows,) or hidden_indices.dtype is not torch.long
+        ):
+            raise ValueError("grouped LM-head hidden indices must align with rows")
+        elif rows > self.max_rows or (
+            hidden_indices is None and rows > hidden_states.shape[0]
+        ):
+            raise ValueError("grouped LM-head rows exceed reserved capacity")
+        elif output.shape != (rows, self.vocab_size):
+            raise ValueError("grouped LM-head output has an invalid shape")
+        elif any(
+            tensor.device != hidden_states.device
+            for tensor in (packed_weights, head_indices, active_rows, output)
+        ):
+            raise ValueError("grouped LM-head tensors must share one device")
+        elif (
+            hidden_indices is not None and hidden_indices.device != hidden_states.device
+        ):
+            raise ValueError("grouped LM-head tensors must share one device")
+        elif (
+            hidden_states.device != self.head_ids.device
+            or not hidden_states.is_contiguous()
+            or not packed_weights.is_contiguous()
+            or not output.is_contiguous()
+        ):
+            raise ValueError("grouped LM-head GEMM tensors have unsupported storage")
+        elif (
+            hidden_states.dtype is not torch.bfloat16
+            or packed_weights.dtype is not torch.bfloat16
+            or output.dtype is not torch.bfloat16
+        ):
+            raise ValueError("grouped LM-head GEMM requires BF16 tensors")
+        else:
+            pass
+        row_valid = self.row_valid[:rows]
+        selector_valid = self.selector_valid[:rows]
+        torch.ge(head_indices, 0, out=row_valid)
+        torch.lt(head_indices, self.head_count, out=selector_valid)
+        row_valid.logical_and_(selector_valid)
+        row_valid.logical_and_(active_rows)
+        if hidden_indices is not None:
+            torch.ge(hidden_indices, 0, out=selector_valid)
+            row_valid.logical_and_(selector_valid)
+            torch.lt(hidden_indices, hidden_states.shape[0], out=selector_valid)
+            row_valid.logical_and_(selector_valid)
+        else:
+            pass
+        safe_head_indices = self.safe_head_indices[:rows]
+        torch.where(row_valid, head_indices, 0, out=safe_head_indices)
+        torch.sort(
+            safe_head_indices,
+            stable=True,
+            out=(self.sorted_head_indices[:rows], self.permutation[:rows]),
+        )
+        permutation = self.permutation[:rows]
+        if hidden_indices is None:
+            torch.index_select(
+                hidden_states,
+                0,
+                permutation,
+                out=self.sorted_hidden_states[:rows],
+            )
+        else:
+            torch.where(row_valid, hidden_indices, 0, out=safe_head_indices)
+            torch.index_select(
+                safe_head_indices,
+                0,
+                permutation,
+                out=self.sorted_hidden_indices[:rows],
+            )
+            torch.index_select(
+                hidden_states,
+                0,
+                self.sorted_hidden_indices[:rows],
+                out=self.sorted_hidden_states[:rows],
+            )
+        torch.eq(
+            self.sorted_head_indices[:rows, None],
+            self.head_ids[None, :],
+            out=self.group_membership[:rows],
+        )
+        torch.sum(
+            self.group_membership[:rows],
+            dim=0,
+            dtype=torch.int32,
+            out=self.group_counts,
+        )
+        self.group_indptr.zero_()
+        torch.cumsum(
+            self.group_counts,
+            dim=0,
+            dtype=torch.int32,
+            out=self.group_indptr[1:],
+        )
+        grouped_mm_bf16(
+            self.sorted_hidden_states[:rows],
+            packed_weights,
+            self.group_indptr,
+            out=self.sorted_logits[:rows],
+            out_dtype=torch.bfloat16,
+            backend="cudnn",
+        )
+        output.index_copy_(0, permutation, self.sorted_logits[:rows])
+        output.masked_fill_(~row_valid[:, None], 0.0)
+        return output
 
 
 def grouped_lm_head_warp_accumulate(

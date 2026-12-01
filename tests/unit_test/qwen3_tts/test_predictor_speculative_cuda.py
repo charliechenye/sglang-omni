@@ -45,15 +45,16 @@ from sglang_omni.models.qwen3_tts.speculative_rng import (
     speculative_uniforms,
     speculative_uniforms_frame_pool,
 )
-from sglang_omni.utils.predictor_layers import (
-    FullBatchPredictorGemm,
-    MAX_FUSED_ROWS,
+from sglang_omni.utils.predictor_grouped_heads import (
+    GroupedLMHeadGemm,
+    grouped_lm_head_gemm_available,
 )
+from sglang_omni.utils.predictor_layers import MAX_FUSED_ROWS, FullBatchPredictorGemm
 from sglang_omni.vendor.sglang.layers import RMSNorm
 from tests.unit_test.qwen3_tts.test_predictor_cuda_graph import (
+    BF16_GEMM_ROUNDING,
     DTYPE,
     FUSED_HIDDEN,
-    BF16_GEMM_ROUNDING,
     real_shape_layer,
     real_shape_talker,
 )
@@ -502,9 +503,8 @@ def test_batched_draft_gemm_matches_three_chained_gemv_steps() -> None:
     )
     for step_index in range(3):
         for active_row_index, row_index in enumerate((0, 2, 3)):
-            table_row = (
-                (int(step_depths[step_index][row_index]) - 1) * 2048
-                + int(step_tokens[step_index][row_index])
+            table_row = (int(step_depths[step_index][row_index]) - 1) * 2048 + int(
+                step_tokens[step_index][row_index]
             )
             embedding_depth_lut[table_row].fill_(
                 step_embedding_values[step_index][active_row_index]
@@ -580,8 +580,8 @@ def test_batched_draft_gemm_matches_three_chained_gemv_steps() -> None:
             gemv_hidden[active_row_indices],
             **BF16_GEMM_ROUNDING,
         )
-        expected_input_projection = (
-            gemm_hidden.new_empty((batch_size, hidden_size), dtype=torch.float32)
+        expected_input_projection = gemm_hidden.new_empty(
+            (batch_size, hidden_size), dtype=torch.float32
         )
         expected_input_projection.copy_(
             torch.mm(
@@ -603,9 +603,9 @@ def test_batched_draft_gemm_matches_three_chained_gemv_steps() -> None:
         expected_residual = (gemm_input_hidden.float() + output_bias.float()).to(
             torch.bfloat16
         )
-        expected_hidden = (
-            expected_activation.float() + expected_residual.float()
-        ).to(torch.bfloat16)
+        expected_hidden = (expected_activation.float() + expected_residual.float()).to(
+            torch.bfloat16
+        )
         torch.testing.assert_close(
             gemm_hidden[active_row_indices],
             expected_hidden[active_row_indices],
@@ -723,7 +723,9 @@ def test_packed_predictor_matches_sequential_native_hidden_and_kv_prefixes(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize(("batch_size", "verify_width"), [(3, 2), (3, 4), (64, 2), (64, 4)])
+@pytest.mark.parametrize(
+    ("batch_size", "verify_width"), [(3, 2), (3, 4), (64, 2), (64, 4)]
+)
 @torch.inference_mode()
 def test_full_batch_predictor_gemm_matches_tiled_hidden_and_kv(
     batch_size: int,
@@ -748,9 +750,11 @@ def test_full_batch_predictor_gemm_matches_tiled_hidden_and_kv(
     )
     position_values = [
         [
-            2 + row_index % 7 + query_index
-            if query_index <= row_index % verify_width
-            else -1
+            (
+                2 + row_index % 7 + query_index
+                if query_index <= row_index % verify_width
+                else -1
+            )
             for query_index in range(verify_width)
         ]
         for row_index in range(batch_size)
@@ -833,8 +837,237 @@ def test_full_batch_predictor_gemm_matches_tiled_hidden_and_kv(
         msg=f"maximum valid value difference: {value_difference.max().item()}",
     )
     unchanged_cache_slots = ~changed_cache_slots
-    assert torch.equal(candidate_keys[unchanged_cache_slots], initial_keys[unchanged_cache_slots])
-    assert torch.equal(candidate_values[unchanged_cache_slots], initial_values[unchanged_cache_slots])
+    assert torch.equal(
+        candidate_keys[unchanged_cache_slots], initial_keys[unchanged_cache_slots]
+    )
+    assert torch.equal(
+        candidate_values[unchanged_cache_slots], initial_values[unchanged_cache_slots]
+    )
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not grouped_lm_head_gemm_available(),
+    reason="FlashInfer grouped BF16 GEMM is required",
+)
+@torch.inference_mode()
+def test_p26_components_replay_in_conditional_child_with_current_inputs() -> None:
+    device = torch.device("cuda")
+    require_h200_conditional_graph(device)
+    torch.manual_seed(731)
+    batch_size = 3
+    verify_width = 4
+    layers = [real_shape_layer(device) for _ in range(5)]
+    final_norm = RMSNorm(FUSED_HIDDEN, eps=1e-6).to(device=device, dtype=DTYPE)
+    talker = real_shape_talker(device, layers, final_norm, fused=True)
+    fused = talker.predictor_fused_layers
+    assert fused is not None
+    predictor_runtime = FullBatchPredictorGemm(
+        fused.shape, layers, batch_size, device, DTYPE
+    )
+    query_embeddings = torch.randn(
+        (batch_size, verify_width, FUSED_HIDDEN), device=device, dtype=DTYPE
+    )
+    positions = torch.tensor(
+        [[3, 4, -1, -1], [6, 7, 8, -1], [10, 11, 12, 13]],
+        device=device,
+        dtype=torch.long,
+    ).reshape(-1)
+    draft_hidden_states = torch.randn(
+        (batch_size, 1024), device=device, dtype=torch.bfloat16
+    )
+    draft_embedding_lut = torch.zeros(
+        (14 * 2048, 1024), device=device, dtype=torch.bfloat16
+    )
+    draft_runtime = P16DraftRuntime(
+        hidden_weight=torch.eye(1024, device=device, dtype=torch.bfloat16),
+        output_weight=torch.eye(1024, device=device, dtype=torch.bfloat16),
+        output_bias=torch.zeros(1024, device=device, dtype=torch.bfloat16),
+        embedding_depth_lut=draft_embedding_lut,
+        activation=torch.zeros((batch_size, 1024), device=device, dtype=torch.bfloat16),
+        output=torch.zeros((batch_size, 1024), device=device, dtype=torch.bfloat16),
+        output_alternate=torch.zeros(
+            (batch_size, 1024), device=device, dtype=torch.bfloat16
+        ),
+        depth_rows=torch.empty(batch_size, device=device, dtype=torch.long),
+        active_rows=torch.empty(batch_size, device=device, dtype=torch.bool),
+    )
+    draft_runtime.reserve_batched_gemm(batch_size)
+    initial_draft_tokens = (3, 8, 19)
+    initial_draft_depths = (1, 4, 7)
+    draft_token_ids = torch.tensor(
+        initial_draft_tokens, device=device, dtype=torch.long
+    )
+    draft_depths = torch.tensor(initial_draft_depths, device=device, dtype=torch.long)
+    draft_active_rows = torch.ones(batch_size, device=device, dtype=torch.bool)
+    for row_index, (draft_depth, draft_token) in enumerate(
+        zip(initial_draft_depths, initial_draft_tokens, strict=True)
+    ):
+        table_row = (draft_depth - 1) * 2048 + draft_token
+        draft_embedding_lut[table_row].fill_(0.125 * (row_index + 1))
+    head_count = 16
+    vocab_size = 2048
+    lm_head_weights = torch.randn(
+        (head_count, vocab_size, FUSED_HIDDEN), device=device, dtype=torch.bfloat16
+    )
+    grouped_runtime = GroupedLMHeadGemm(
+        head_count,
+        vocab_size,
+        FUSED_HIDDEN,
+        batch_size * verify_width,
+        device,
+        torch.bfloat16,
+    )
+    proposal_head_indices = torch.tensor([2, 2, 7], device=device, dtype=torch.long)
+    proposal_active_rows = torch.tensor(
+        [True, True, False], device=device, dtype=torch.bool
+    )
+    proposal_logits = torch.empty(
+        (batch_size, vocab_size), device=device, dtype=torch.bfloat16
+    )
+    target_head_indices = torch.arange(
+        batch_size * verify_width, device=device, dtype=torch.long
+    ).remainder(head_count)
+    target_active_rows = positions >= 0
+    target_logits = torch.empty(
+        (batch_size * verify_width, vocab_size),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    control_state = torch.zeros((2,), device=device, dtype=torch.int32)
+    row_state = torch.zeros((batch_size, 3), device=device, dtype=torch.int32)
+    live_rows = torch.ones(batch_size, device=device, dtype=torch.bool)
+    controller_active_rows = torch.empty_like(live_rows)
+    captured_predictor_outputs: list[torch.Tensor | None] = [None]
+
+    def run_candidate_operations() -> None:
+        captured_predictor_outputs[0] = predictor_runtime.forward_packed(
+            layers=layers,
+            final_norm=final_norm,
+            token_embeds=query_embeddings,
+            batch_size=batch_size,
+            positions=positions,
+            k_cache=talker.predictor_k_cache,
+            v_cache=talker.predictor_v_cache,
+        )
+        draft_runtime.step(
+            draft_hidden_states,
+            draft_token_ids,
+            draft_depths,
+            active_rows=draft_active_rows,
+            hidden_output=draft_runtime.output,
+            use_batched_gemm=True,
+        )
+        grouped_runtime.project(
+            draft_runtime.output,
+            lm_head_weights,
+            None,
+            proposal_head_indices,
+            proposal_active_rows,
+            output=proposal_logits,
+        )
+        grouped_runtime.project(
+            captured_predictor_outputs[0].reshape(
+                batch_size * verify_width, FUSED_HIDDEN
+            ),
+            lm_head_weights,
+            None,
+            target_head_indices,
+            target_active_rows,
+            output=target_logits,
+        )
+
+    run_candidate_operations()
+    talker.predictor_k_cache.zero_()
+    talker.predictor_v_cache.zero_()
+    opening_graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(opening_graph):
+        control_state.zero_()
+        row_state.zero_()
+        row_state[:, 0].fill_(1)
+        controller_active_rows.copy_(live_rows)
+    opening_graph.instantiate()
+
+    round_graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(round_graph):
+        run_candidate_operations()
+        row_state[:, 0].fill_(15)
+        row_state[:, 1].add_(1)
+        controller_active_rows.zero_()
+        control_state[0].add_(1)
+    round_graph.instantiate()
+    controller = ConditionalGraphController(
+        load_conditional_graph_extension(),
+        [opening_graph, round_graph],
+        control_state,
+        row_state=row_state,
+        active_rows=controller_active_rows,
+    )
+    try:
+        controller.launch()
+        completion_event = torch.cuda.Event()
+        completion_event.record()
+        completion_event.synchronize()
+        first_predictor_output = captured_predictor_outputs[0]
+        assert first_predictor_output is not None
+        first_predictor_output = first_predictor_output.clone()
+        first_draft_output = draft_runtime.output.clone()
+        first_proposal_logits = proposal_logits.clone()
+        first_target_logits = target_logits.clone()
+        first_key_cache = talker.predictor_k_cache.clone()
+        first_value_cache = talker.predictor_v_cache.clone()
+
+        torch.manual_seed(732)
+        query_embeddings.copy_(torch.randn_like(query_embeddings))
+        positions.copy_(
+            torch.tensor(
+                [[6, 7, -1, -1], [9, 10, 11, -1], [12, 13, 14, -1]],
+                device=device,
+                dtype=torch.long,
+            ).reshape(-1)
+        )
+        torch.manual_seed(733)
+        draft_hidden_states.copy_(torch.randn_like(draft_hidden_states))
+        draft_token_ids.copy_(torch.tensor([41, 29, 17], device=device))
+        draft_depths.copy_(torch.tensor([3, 8, 12], device=device))
+        replay_draft_tokens = (41, 29, 17)
+        replay_draft_depths = (3, 8, 12)
+        for row_index, (draft_depth, draft_token) in enumerate(
+            zip(replay_draft_depths, replay_draft_tokens, strict=True)
+        ):
+            table_row = (draft_depth - 1) * 2048 + draft_token
+            draft_embedding_lut[table_row].fill_(0.25 * (row_index + 1))
+        draft_active_rows.copy_(torch.tensor([True, False, True], device=device))
+        proposal_head_indices.copy_(torch.tensor([9, 4, 1], device=device))
+        proposal_active_rows.copy_(torch.tensor([True, False, True], device=device))
+        target_head_indices.copy_(
+            torch.tensor(
+                [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4],
+                device=device,
+                dtype=torch.long,
+            )
+        )
+        target_active_rows.copy_(positions >= 0)
+        talker.predictor_k_cache.zero_()
+        talker.predictor_v_cache.zero_()
+        controller.launch()
+        completion_event.record()
+        completion_event.synchronize()
+
+        second_predictor_output = captured_predictor_outputs[0]
+        assert second_predictor_output is not None
+        assert not torch.equal(first_predictor_output, second_predictor_output)
+        assert not torch.equal(first_draft_output, draft_runtime.output)
+        assert not torch.equal(first_proposal_logits, proposal_logits)
+        assert not torch.equal(first_target_logits, target_logits)
+        assert not torch.equal(first_key_cache, talker.predictor_k_cache)
+        assert not torch.equal(first_value_cache, talker.predictor_v_cache)
+        assert torch.count_nonzero(target_logits[~target_active_rows]).item() == 0
+        assert row_state[:, 0].eq(15).all()
+        assert not controller_active_rows.any()
+    finally:
+        controller.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

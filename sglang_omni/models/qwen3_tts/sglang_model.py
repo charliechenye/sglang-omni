@@ -92,10 +92,11 @@ from sglang_omni.sampling.sampler_compile import (
     compile_sampler_functions,
 )
 from sglang_omni.scheduling.types import SchedulerRequest
+from sglang_omni.utils.predictor_grouped_heads import GroupedLMHeadGemm
 from sglang_omni.utils.predictor_layers import (
     ATTENTION_ROWS,
-    FullBatchPredictorGemm,
     MAX_FUSED_ROWS,
+    FullBatchPredictorGemm,
     decode_attention,
     resolve_fused_predictor_layers,
 )
@@ -1227,9 +1228,8 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, PredictorSpeculativeMixin, nn.M
         self.code_predictor_spec_graph_pool = None
         self.code_predictor_p16_backend: Literal["host", "conditional"] = "host"
         self.code_predictor_p26_components: frozenset[P26Component] = frozenset()
-        self.code_predictor_p26_full_batch_runtime: (
-            FullBatchPredictorGemm | None
-        ) = None
+        self.code_predictor_p26_full_batch_runtime: FullBatchPredictorGemm | None = None
+        self.code_predictor_p26_grouped_lm_head_runtime: GroupedLMHeadGemm | None = None
         self.code_predictor_conditional_runtime = ConditionalPredictorRuntime()
         self.code_predictor_spec_conditional_graph_launch_count = 0
         self.code_predictor_spec_lm_head_weights: torch.Tensor | None = None

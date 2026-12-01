@@ -664,10 +664,7 @@ if HAS_TRITON:
         position_valid = (position >= 0) & (position < position_limit)
         safe_position = tl.minimum(tl.maximum(position, 0), position_limit - 1)
         cache_row = row // tokens_per_row
-        cache_base = (
-            cache_row * cache_stride_row
-            + safe_position * cache_stride_slot
-        )
+        cache_base = cache_row * cache_stride_row + safe_position * cache_stride_slot
         if head < query_heads + key_value_heads:
             if head < query_heads:
                 weight = q_norm_weight
@@ -679,11 +676,15 @@ if HAS_TRITON:
             sum_squares = tl.sum(low * low, 0) + tl.sum(high * high, 0)
             rstd = libdevice.rsqrt(sum_squares / head_dim + norm_epsilon)
             norm_low = (
-                low * rstd * tl.load(weight + half_indices).to(tl.float32)
-            ).to(tl.bfloat16).to(tl.float32)
+                (low * rstd * tl.load(weight + half_indices).to(tl.float32))
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
             norm_high = (
-                high * rstd * tl.load(weight + half + half_indices).to(tl.float32)
-            ).to(tl.bfloat16).to(tl.float32)
+                (high * rstd * tl.load(weight + half + half_indices).to(tl.float32))
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
             rope_base = safe_position * head_dim
             cos = tl.load(COS_SIN + rope_base + half_indices)
             sin = tl.load(COS_SIN + rope_base + half + half_indices)
@@ -1578,51 +1579,59 @@ class FullBatchPredictorGemm:
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
-        self.shape = shape
-        self.max_batch_size = max_batch_size
-        self.max_rows = max_batch_size * 4
+        self.shape: PredictorLayerShape = shape
+        self.max_batch_size: int = max_batch_size
+        self.max_rows: int = max_batch_size * 4
         query_size = shape.num_q_heads * shape.head_dim
         qkv_size = query_size + 2 * shape.num_kv_heads * shape.head_dim
-        self.q = torch.empty((self.max_rows, query_size), device=device, dtype=dtype)
-        self.attention_output = torch.empty_like(self.q)
-        self.residual = torch.empty(
+        self.q: torch.Tensor = torch.empty(
+            (self.max_rows, query_size), device=device, dtype=dtype
+        )
+        self.attention_output: torch.Tensor = torch.empty_like(self.q)
+        self.residual: torch.Tensor = torch.empty(
             (self.max_rows, shape.hidden_size), device=device, dtype=dtype
         )
-        self.norm_input_bf16 = torch.empty_like(self.residual)
-        self.norm_input_fp32 = torch.empty_like(self.residual, dtype=torch.float32)
-        self.norm_rstd = torch.empty(
+        self.norm_input_bf16: torch.Tensor = torch.empty_like(self.residual)
+        self.norm_input_fp32: torch.Tensor = torch.empty_like(
+            self.residual, dtype=torch.float32
+        )
+        self.norm_rstd: torch.Tensor = torch.empty(
             (self.max_rows, 1), device=device, dtype=torch.float32
         )
-        self.qkv_projection_fp32 = torch.empty(
+        self.qkv_projection_fp32: torch.Tensor = torch.empty(
             (self.max_rows, qkv_size), device=device, dtype=torch.float32
         )
-        self.qkv_projection_bf16 = torch.empty(
+        self.qkv_projection_bf16: torch.Tensor = torch.empty(
             (self.max_rows, qkv_size), device=device, dtype=dtype
         )
-        self.gate_up_projection_fp32 = torch.empty(
+        self.gate_up_projection_fp32: torch.Tensor = torch.empty(
             (self.max_rows, 2 * shape.intermediate_size),
             device=device,
             dtype=torch.float32,
         )
-        self.gate_up_projection_bf16 = torch.empty(
+        self.gate_up_projection_bf16: torch.Tensor = torch.empty(
             (self.max_rows, 2 * shape.intermediate_size),
             device=device,
             dtype=dtype,
         )
-        self.activation_fp32 = torch.empty(
+        self.activation_fp32: torch.Tensor = torch.empty(
             (self.max_rows, shape.intermediate_size),
             device=device,
             dtype=torch.float32,
         )
-        self.activation_bf16 = torch.empty_like(self.activation_fp32, dtype=dtype)
-        self.projection_fp32 = torch.empty(
+        self.activation_bf16: torch.Tensor = torch.empty_like(
+            self.activation_fp32, dtype=dtype
+        )
+        self.projection_fp32: torch.Tensor = torch.empty(
             (self.max_rows, shape.hidden_size), device=device, dtype=torch.float32
         )
-        self.projection_bf16 = torch.empty_like(self.projection_fp32, dtype=dtype)
-        self.input_norm_weights_fp32 = torch.stack(
+        self.projection_bf16: torch.Tensor = torch.empty_like(
+            self.projection_fp32, dtype=dtype
+        )
+        self.input_norm_weights_fp32: torch.Tensor = torch.stack(
             [layer.input_layernorm.weight.detach().float() for layer in layers]
         ).to(device=device)
-        self.post_attention_norm_weights_fp32 = torch.stack(
+        self.post_attention_norm_weights_fp32: torch.Tensor = torch.stack(
             [layer.post_attention_layernorm.weight.detach().float() for layer in layers]
         ).to(device=device)
 
@@ -1678,9 +1687,7 @@ class FullBatchPredictorGemm:
                 out=self.qkv_projection_fp32[:rows],
             )
             self.qkv_projection_fp32[:rows].mul_(input_rstd)
-            self.qkv_projection_bf16[:rows].copy_(
-                self.qkv_projection_fp32[:rows]
-            )
+            self.qkv_projection_bf16[:rows].copy_(self.qkv_projection_fp32[:rows])
             full_batch_qk_norm_rope_store_kernel[
                 (rows, shape.num_q_heads + 2 * shape.num_kv_heads)
             ](
