@@ -67,6 +67,9 @@ CONFIGURED = "configured"  # {"nodes": {name: kind}}
 REPLY_PROGRESS = "reply.progress"
 # {"audio_ms": float}; an interrupt stopped the reply after audio_ms of its audio reached the client
 REPLY_DELIVERED = "reply.delivered"
+# Playback of the named reply turn is temporarily paused or resumed.
+REPLY_PAUSED = "reply.paused"
+REPLY_RESUMED = "reply.resumed"
 # {"text_end": int}; after the client's truncate, the history keeps the cut reply's first text_end characters, sent again whenever the cut moves
 REPLY_HEARD = "reply.heard"
 # {"language"?: str}; the synthesizer starts the audio of the reply's next sentence, spoken in language when it tags one

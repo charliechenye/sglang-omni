@@ -130,14 +130,23 @@ def with_language(
 
 
 def transcript_chunk(
-    text: str, is_final: bool, language: str | None = None
+    text: str,
+    is_final: bool,
+    language: str | None = None,
+    *,
+    utterance_end_ms: float | None = None,
 ) -> TimedChunk:
+    payload = with_language({"text": text, "is_final": is_final}, language)
+    if utterance_end_ms is not None:
+        payload["utterance_end_ms"] = utterance_end_ms
+    else:
+        pass
     return TimedChunk(
         TRANSCRIPT,
         0,
         0,
         0,
-        with_language({"text": text, "is_final": is_final}, language),
+        payload,
         format=TRANSCRIPT_FORMAT,
     )
 

@@ -41,6 +41,8 @@ from sglang_omni.proto.streams import (
     INTERRUPT,
     NODE_CONTROLS,
     REPLY_DELIVERED,
+    REPLY_PAUSED,
+    REPLY_RESUMED,
     REPORT_CONTROLS,
     SESSION_CONTROL,
     SPEECH_STARTED,
@@ -619,10 +621,28 @@ class SessionGraphRunner(CoordinatorSessions):
                 continue
             else:
                 pass
+            event = control_type(chunk)
+            if event in (REPLY_PAUSED, REPLY_RESUMED):
+                assert chunk.turn is not None
+                now = asyncio.get_running_loop().time()
+                for target, _ in graph.graph.control_targets(name, INTERRUPT):
+                    if target in graph.pacers:
+                        if event == REPLY_PAUSED:
+                            graph.pacers[target].pause(chunk.turn, now)
+                        else:
+                            graph.pacers[target].resume(chunk.turn, now)
+                    else:
+                        pass
+            else:
+                pass
             is_published = self.is_client_output(graph, name, chunk)
-            control_targets = graph.graph.control_targets(name, edge_event(chunk))
+            if event in (REPLY_PAUSED, REPLY_RESUMED):
+                control_targets = []
+                readers = []
+            else:
+                control_targets = graph.graph.control_targets(name, edge_event(chunk))
+                readers = graph.graph.reading_nodes(name, output.format)
             pacer = graph.pacers.get(name)
-            readers = graph.graph.reading_nodes(name, output.format)
             if delivery is None or (
                 is_published
                 and not control_targets
@@ -761,19 +781,26 @@ class SessionGraphRunner(CoordinatorSessions):
         while True:
             pacer.unsent.extend(pacer.release(loop.time()))
             while pacer.unsent:
-                # Note (Junnan Li): A released chunk waits in the pacer, where an interrupt still drops it, until the client's queue has room.
                 if graph.outputs.full():
                     await asyncio.sleep(FULL_QUEUE_RETRY_S)
                     continue
                 else:
                     pass
-                output, size = pacer.unsent.popleft()
+                released = pacer.pop_ready_unsent()
+                if released is None:
+                    break
+                else:
+                    output, size = released
                 if any(
                     is_interrupted_reply(output, turn)
                     for turn in graph.interrupted_turns.get(name, ())
                 ):
                     graph.output_bytes -= size
                     continue
+                else:
+                    pass
+                if control_type(output) == REPLY_RESUMED:
+                    assert self.reserve_graph_output(graph, name, output) == size
                 else:
                     pass
                 await self.publish_graph_output(graph, name, output, size)

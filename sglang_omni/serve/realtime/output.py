@@ -46,6 +46,16 @@ class ResponseProgress(ResponseEvent):
 
 
 @dataclass(frozen=True)
+class ResponsePaused(ResponseEvent):
+    pass
+
+
+@dataclass(frozen=True)
+class ResponseResumed(ResponseEvent):
+    pass
+
+
+@dataclass(frozen=True)
 class ResponseHeard(ResponseEvent):
     """After the client's truncate, the history keeps the ended reply's first text_end characters; it follows the response's end."""
 
@@ -127,6 +137,8 @@ OutputEvent = (
     | TextFinished
     | AudioDelta
     | ResponseProgress
+    | ResponsePaused
+    | ResponseResumed
     | ResponseHeard
     | AudioFinished
     | ResponseFinished

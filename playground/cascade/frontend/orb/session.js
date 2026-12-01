@@ -395,6 +395,12 @@ export class DuplexSession {
         this.emit("progress", event.response_id);
         break;
       }
+      case "sglang.response.paused":
+        this.emit("responsePaused", event.response_id);
+        break;
+      case "sglang.response.resumed":
+        this.emit("responseResumed", event.response_id);
+        break;
       case "response.done": {
         const reply = this.reply(event.response && event.response.id);
         if (reply) reply.status = event.response.status || null;

@@ -39,6 +39,8 @@ from sglang_omni.proto.streams import (
     INTERRUPT,
     PCM16,
     REPLY_DELIVERED,
+    REPLY_PAUSED,
+    REPLY_RESUMED,
     control_type,
 )
 from sglang_omni.scheduling.session import (
@@ -1199,7 +1201,12 @@ def paced_speaker_runtime(runner: SessionGraphRunner) -> SessionGraphRuntime:
     """A paced speaker the client interrupts and a listener reads controls from, beside a dialog; both the speaker and the dialog publish, and the speaker's node session is registered."""
     nodes = {
         "speaker": SessionNode(
-            ("speaker",), ("input",), controls=(ControlEdge("input", "interrupt"),)
+            ("speaker",),
+            ("input",),
+            controls=(
+                ControlEdge("input", "interrupt"),
+                ControlEdge("dialog", INTERRUPT),
+            ),
         ),
         "dialog": SessionNode(("dialog",), ("input",)),
         "listener": SessionNode(("listener",), ("speaker:session",)),
@@ -1278,6 +1285,65 @@ async def test_an_interrupt_drops_the_turn_output_the_client_has_not_taken():
     ]
     assert graph.output_bytes == 0
     await outputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dialog_pause_holds_already_released_audio_and_terminal_until_resume():
+    runner = NodeOutputsRunner([])
+    graph = paced_speaker_runtime(runner)
+    pacer = graph.pacers["speaker"]
+    payload = bytes(range(256)) * 62 + bytes(range(32))
+    start = reply_output("session", {"type": "turn.started"}, 1)
+    audio = replace(speaker_audio(1, 0), duration_ms=500, payload=payload)
+    done = reply_output("session", {"type": "turn.done"}, 1)
+    for output in (start, audio, done):
+        size = wire_size(output.to_dict())
+        graph.output_bytes += size
+        pacer.offer(output, size)
+    initially_released = pacer.release(asyncio.get_running_loop().time())
+    assert [
+        control_type(output) or output.format for output, _ in initially_released
+    ] == [
+        "turn.started",
+        "pcm16",
+    ]
+    pacer.unsent.extend(initially_released)
+
+    runner.node_outputs = [reply_output("session", {"type": REPLY_PAUSED}, 1)]
+    await runner.route_graph_outputs(graph, "dialog")
+    paused = await graph.outputs.get()
+    assert control_type(paused[0]) == REPLY_PAUSED
+    graph.output_bytes -= paused[1]
+
+    pacer.end_input()
+    delivery = asyncio.create_task(runner.deliver_paced_outputs(graph, "speaker"))
+    started = await graph.outputs.get()
+    graph.output_bytes -= started[1]
+    assert control_type(started[0]) == "turn.started"
+    assert graph.outputs.empty()
+
+    runner.node_outputs = [reply_output("session", {"type": REPLY_RESUMED}, 1)]
+    await runner.route_graph_outputs(graph, "dialog")
+    resumed = await graph.outputs.get()
+    assert control_type(resumed[0]) == REPLY_RESUMED
+    graph.output_bytes -= resumed[1]
+    first_audio = await graph.outputs.get()
+    graph.output_bytes -= first_audio[1]
+    second_audio = await graph.outputs.get()
+    graph.output_bytes -= second_audio[1]
+    done = await graph.outputs.get()
+    graph.output_bytes -= done[1]
+    assert [
+        control_type(entry[0]) or entry[0].format
+        for entry in (first_audio, second_audio, done)
+    ] == [
+        "pcm16",
+        "pcm16",
+        "turn.done",
+    ]
+    assert first_audio[0].payload + second_audio[0].payload == payload
+    delivery.cancel()
+    await asyncio.gather(delivery, return_exceptions=True)
 
 
 QUEUED_AUDIO_OF_TURN_1 = (speaker_audio(1, 0), 0, "speaker")

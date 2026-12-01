@@ -31,11 +31,14 @@ from sglang_omni.proto.streams import (
     MESSAGES,
     PCM_F32,
     REPLY_DELIVERED,
+    REPLY_PAUSED,
     REPLY_PROGRESS,
+    REPLY_RESUMED,
     REPLY_TRUNCATED,
     SESSION_CONTROL,
     SPEECH_ERROR,
     SPEECH_STARTED,
+    SPEECH_STOPPED,
     SPOKEN_TEXT_END,
     TEXT_DELTA,
     TOOL_CALL,
@@ -194,10 +197,16 @@ async def test_what_was_heard_keeps_rewriting_the_answer_later_prompts_read():
             transcript_chunk("question", True),
             speech_call(),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=1200),
+            transcript_chunk("wait", True, utterance_end_ms=1200),
         ],
     )
-    assert turn_events(outputs)[-2:] == [(INTERRUPT, 1), (TURN_INTERRUPTED, 1)]
+    assert turn_events(outputs)[-3:] == [
+        (INTERRUPT, 1),
+        (TURN_INTERRUPTED, 1),
+        (TURN_QUEUED, 2),
+    ]
     assert answers(dialog.messages)["call_1"]["heard_prefix"] == ""
 
     await drain(dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=2300)])
@@ -353,7 +362,9 @@ async def test_an_interrupted_text_without_a_call_is_cut_like_a_call():
             text_chunk(SPEECH, 1),
             control_chunk(TURN_DONE, turn=1),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=1200),
+            transcript_chunk("wait", True, utterance_end_ms=1200),
             control_chunk(REPLY_DELIVERED, turn=1, audio_ms=1100),
         ],
     )
@@ -382,7 +393,9 @@ async def test_speech_over_an_unannounced_prompt_stops_the_model_and_tells_the_c
     dialog = speech_dialog()
     # A refused call prompts the model again in a turn the client has not heard of.
     await drain(dialog, [transcript_chunk("question", True), speech_call(text="")])
-    outputs = await drain(dialog, [control_chunk(SPEECH_STARTED)])
+    outputs = await drain(
+        dialog, [lambda: dialog.control(control_chunk(INTERRUPT, turn=2))]
+    )
     assert turn_events(outputs) == [(INTERRUPT, 2)]
 
     outputs = await drain(dialog, [transcript_chunk("next", True)])
@@ -403,8 +416,7 @@ async def test_speech_over_the_first_prompt_joins_the_utterances_as_a_plain_repl
         [
             transcript_chunk("question", True),
             text_chunk("Some text.", 1),
-            control_chunk(SPEECH_STARTED),
-            control_chunk(REPLY_DELIVERED, turn=1, audio_ms=0),
+            lambda: dialog.control(control_chunk(INTERRUPT, turn=1)),
         ],
     )
     outputs = await drain(dialog, [transcript_chunk("next", True)])
@@ -414,9 +426,9 @@ async def test_speech_over_the_first_prompt_joins_the_utterances_as_a_plain_repl
 
 
 @pytest.mark.asyncio
-async def test_a_waiting_utterance_is_answered_when_the_speech_ends():
+async def test_a_confirmed_utterance_waits_for_delivery_before_the_next_prompt():
     dialog = speech_dialog()
-    await drain(
+    outputs = await drain(
         dialog,
         [
             transcript_chunk("question", True),
@@ -424,10 +436,14 @@ async def test_a_waiting_utterance_is_answered_when_the_speech_ends():
             transcript_chunk("next", True),
         ],
     )
-    outputs = await drain(dialog, [control_chunk(TURN_DONE, turn=1)])
+    assert len(prompts(outputs)) == 1
+    outputs = await drain(dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=0)])
     [prompt] = prompts(outputs)
     assert prompt[-1].content == "next"
-    assert answers(prompt)["call_1"] == COMPLETED
+    assert answers(prompt)["call_1"] == {
+        "status": "interrupted",
+        "heard_prefix": "",
+    }
     assert turn_events(outputs) == [(TURN_STARTED, 2)]
 
 
@@ -554,9 +570,10 @@ async def test_only_a_cut_speech_adds_a_note_to_the_prompt_the_client_set():
                 )
                 for text_end, audio_ms in SPEECH_PROGRESS_POINTS
             ],
-            control_chunk(SPEECH_STARTED),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=1200),
+            transcript_chunk("last", True, utterance_end_ms=1200),
             control_chunk(REPLY_DELIVERED, turn=2, audio_ms=1100),
-            transcript_chunk("last", True),
         ],
     )
     first, _, last = prompts(outputs)
@@ -1050,10 +1067,16 @@ async def test_a_speech_cut_while_the_model_writes_keeps_what_was_heard():
             transcript_chunk("question", True),
             *speech_pieces(['{"text": "One two.', "\\nThree four."]),
             *progress_of(dialog),
-            control_chunk(SPEECH_STARTED),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=1200),
+            transcript_chunk("wait", True, utterance_end_ms=1200),
         ],
     )
-    assert turn_events(outputs)[-2:] == [(INTERRUPT, 1), (TURN_INTERRUPTED, 1)]
+    assert turn_events(outputs)[-3:] == [
+        (INTERRUPT, 1),
+        (TURN_INTERRUPTED, 1),
+        (TURN_QUEUED, 2),
+    ]
     await drain(dialog, [control_chunk(REPLY_DELIVERED, turn=1, audio_ms=1200)])
     assert answers(dialog.messages)["call_1"] == {
         "status": "interrupted",
@@ -1065,6 +1088,34 @@ async def test_a_speech_cut_while_the_model_writes_keeps_what_was_heard():
     assert json.loads(dialog.messages[2].tool_calls[0].function.arguments) == {
         "text": "One two.\nThree four."
     }
+
+
+@pytest.mark.asyncio
+async def test_false_barge_in_preserves_a_streaming_speech_call():
+    dialog = speech_dialog()
+    outputs = await drain(
+        dialog,
+        [
+            transcript_chunk("question", True),
+            *speech_pieces(['{"te', 'xt": "One']),
+            control_chunk(SPEECH_STARTED, t_ms=100),
+            control_chunk(SPEECH_STOPPED, t_ms=200),
+            transcript_chunk(" \n", True, utterance_end_ms=200),
+            *speech_pieces([" two."]),
+            speech_call(text="One two."),
+        ],
+    )
+    outputs += await drain(dialog, [control_chunk(TURN_DONE, turn=1)])
+    assert streamed(outputs) == ["One", " two."]
+    assert completed_calls(outputs) == ["One two."]
+    assert [event for event, turn in turn_events(outputs) if turn == 1] == [
+        TURN_QUEUED,
+        TURN_STARTED,
+        REPLY_PAUSED,
+        REPLY_RESUMED,
+    ]
+    assert len(prompts(outputs)) == 1
+    assert answers(dialog.messages) == {"call_1": COMPLETED}
 
 
 @pytest.mark.asyncio

@@ -31,7 +31,9 @@ from sglang_omni.proto.streams import (
     PCM16,
     PCM_F32,
     REPLY_HEARD,
+    REPLY_PAUSED,
     REPLY_PROGRESS,
+    REPLY_RESUMED,
     REPLY_TRUNCATED,
     SESSION_CONTROL,
     SPEECH_ERROR,
@@ -60,7 +62,9 @@ from sglang_omni.serve.realtime.output import (
     PluginChunk,
     ResponseFinished,
     ResponseHeard,
+    ResponsePaused,
     ResponseProgress,
+    ResponseResumed,
     ResponseStarted,
     SpeechStarted,
     SpeechStopped,
@@ -201,6 +205,8 @@ class SessionBridge(InteractionAdapter):
             TURN_INTERRUPTED: partial(self.finish_response, "cancelled", "interrupted"),
             CONFIGURED: self.on_configured,
             REPLY_PROGRESS: self.on_progress,
+            REPLY_PAUSED: self.on_paused,
+            REPLY_RESUMED: self.on_resumed,
             REPLY_HEARD: self.on_heard,
         }
         self.session_identity: SessionIdentity | None = None
@@ -489,6 +495,18 @@ class SessionBridge(InteractionAdapter):
                     output.payload["audio_ms"],
                 )
             ]
+        else:
+            return []
+
+    def on_paused(self, output: OutputChunk) -> list[OutputEvent]:
+        if self.response_id is not None and output.turn == self.response_turn:
+            return [ResponsePaused(self.response_id)]
+        else:
+            return []
+
+    def on_resumed(self, output: OutputChunk) -> list[OutputEvent]:
+        if self.response_id is not None and output.turn == self.response_turn:
+            return [ResponseResumed(self.response_id)]
         else:
             return []
 

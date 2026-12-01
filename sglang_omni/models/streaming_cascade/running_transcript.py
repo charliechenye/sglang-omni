@@ -37,6 +37,7 @@ class RunningTranscript(StreamComponent):
         self.committed_chars = 0
         self.clock_ms = 0.0
         self.finalize_at_ms: float | None = None
+        self.finalize_boundary_ms: float | None = None
 
     def adopt(self, previous: StreamComponent) -> None:
         if isinstance(previous, RunningTranscript):
@@ -44,6 +45,7 @@ class RunningTranscript(StreamComponent):
             self.committed_chars = previous.committed_chars
             self.clock_ms = previous.clock_ms
             self.finalize_at_ms = previous.finalize_at_ms
+            self.finalize_boundary_ms = previous.finalize_boundary_ms
         else:
             pass
 
@@ -61,9 +63,21 @@ class RunningTranscript(StreamComponent):
     ) -> None:
         async for chunk in self.run(inputs):
             emit(chunk)
-        if self.running():
-            emit(transcript_chunk(self.running(), True))
+        if self.running() or self.finalize_boundary_ms is not None:
+            emit(
+                transcript_chunk(
+                    self.running(),
+                    True,
+                    utterance_end_ms=(
+                        self.finalize_boundary_ms
+                        if self.finalize_boundary_ms is not None
+                        else self.clock_ms
+                    ),
+                )
+            )
             self.committed_chars = len(self.full_text)
+            self.finalize_at_ms = None
+            self.finalize_boundary_ms = None
         else:
             pass
 
@@ -79,13 +93,20 @@ class RunningTranscript(StreamComponent):
                 self.clock_ms = chunk.t_start_ms + chunk.duration_ms
             elif control_type(chunk) == SPEECH_STOPPED:
                 self.finalize_at_ms = float(chunk.payload["t_ms"]) + self.config.tail_ms
+                self.finalize_boundary_ms = float(chunk.payload["t_ms"])
             elif control_type(chunk) == COMMIT:
                 self.finalize_at_ms = self.clock_ms + self.config.tail_ms
+                self.finalize_boundary_ms = chunk.t_start_ms
             else:
                 pass
             if self.finalize_at_ms is not None and self.clock_ms >= self.finalize_at_ms:
                 self.finalize_at_ms = None
-                yield transcript_chunk(self.running(), True)
+                yield transcript_chunk(
+                    self.running(),
+                    True,
+                    utterance_end_ms=self.finalize_boundary_ms,
+                )
+                self.finalize_boundary_ms = None
                 self.committed_chars = len(self.full_text)
             else:
                 pass

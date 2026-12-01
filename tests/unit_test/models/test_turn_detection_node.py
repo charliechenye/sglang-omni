@@ -54,7 +54,9 @@ from sglang_omni.proto.streams import (
     AUDIO,
     COMMIT,
     CONFIGURE,
+    INTERRUPT,
     PCM16,
+    REPLY_PAUSED,
     SEGMENTATION_MODE,
     SEMANTIC_VAD,
     SERVER_VAD,
@@ -996,7 +998,9 @@ def held_pause_then_end() -> list[TimedChunk]:
 
 
 @pytest.mark.asyncio
-async def test_the_dialog_interrupts_on_turn_start_not_on_a_held_pause() -> None:
+async def test_the_dialog_waits_for_a_final_transcript_to_interrupt_a_paused_reply() -> (
+    None
+):
     boundaries = [
         chunk
         for chunk in held_pause_then_end()
@@ -1010,14 +1014,23 @@ async def test_the_dialog_interrupts_on_turn_start_not_on_a_held_pause() -> None
             text_chunk("Hello world.", 1),
             *boundaries[1:],
             boundaries[0],
+            transcript_chunk(
+                "follow up",
+                True,
+                utterance_end_ms=max(
+                    float(chunk.payload["t_ms"]) for chunk in boundaries
+                ),
+            ),
         ],
     )
     assert [control_type(output) for output in outputs] == [
         TURN_QUEUED,
         TURN_STARTED,
         None,
-        "interrupt",
+        REPLY_PAUSED,
+        INTERRUPT,
         TURN_INTERRUPTED,
+        TURN_QUEUED,
     ]
 
 

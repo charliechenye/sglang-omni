@@ -6,7 +6,7 @@ import base64
 import json
 import re
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 from urllib.parse import urlencode
 
@@ -34,7 +34,13 @@ from sglang_omni.models.streaming_cascade.base import (
     with_language,
 )
 from sglang_omni.proto.session import TimedChunk
-from sglang_omni.proto.streams import SESSION_INPUT_SAMPLE_RATE_HZ
+from sglang_omni.proto.streams import (
+    AUDIO,
+    COMMIT,
+    SESSION_INPUT_SAMPLE_RATE_HZ,
+    SPEECH_STOPPED,
+    control_type,
+)
 from sglang_omni.scheduling.session import ChunkEmitter
 
 
@@ -47,6 +53,7 @@ class OpenUtterance:
         emit: ChunkEmitter,
     ) -> None:
         self.audio: asyncio.Queue[TimedChunk | None] = asyncio.Queue()
+        self.utterance_end_ms: float | None = None
         self.task = asyncio.ensure_future(self.pump(transcribe, emit))
 
     async def pump(
@@ -55,7 +62,22 @@ class OpenUtterance:
         emit: ChunkEmitter,
     ) -> None:
         async for transcript in transcribe(iterate(self.audio)):
-            emit(transcript)
+            if (
+                self.utterance_end_ms is not None
+                and isinstance(transcript.payload, dict)
+                and transcript.payload["is_final"] is True
+            ):
+                emit(
+                    replace(
+                        transcript,
+                        payload={
+                            **transcript.payload,
+                            "utterance_end_ms": self.utterance_end_ms,
+                        },
+                    )
+                )
+            else:
+                emit(transcript)
 
     def feed(self, chunk: TimedChunk) -> None:
         if self.task.done():
@@ -64,7 +86,8 @@ class OpenUtterance:
         else:
             self.audio.put_nowait(chunk)
 
-    async def finish(self) -> None:
+    async def finish(self, utterance_end_ms: float | None) -> None:
+        self.utterance_end_ms = utterance_end_ms
         self.audio.put_nowait(None)
         await self.task
 
@@ -78,7 +101,7 @@ class UtteranceRecognizer(StreamComponent):
 
     `utterance()` receives the audio of one utterance and yields transcripts,
     the last one final. A commit with no audio yields an empty final
-    transcript, so the dialog answers it with turn.empty.
+    transcript, which the dialog ignores as user input.
     """
 
     def __init__(self) -> None:
@@ -91,12 +114,24 @@ class UtteranceRecognizer(StreamComponent):
         self, inputs: AsyncIterator[TimedChunk], emit: ChunkEmitter
     ) -> None:
         current: OpenUtterance | None = None
+        latest_audio_end_ms = 0.0
         try:
             async for chunk in inputs:
+                if chunk.modality == AUDIO:
+                    latest_audio_end_ms = chunk.t_start_ms + chunk.duration_ms
+                else:
+                    pass
+                event_type = control_type(chunk)
+                if event_type == SPEECH_STOPPED:
+                    utterance_end_ms = float(chunk.payload["t_ms"])
+                elif event_type == COMMIT:
+                    utterance_end_ms = chunk.t_start_ms
+                else:
+                    utterance_end_ms = None
                 for action in self.segmenter.step(chunk):
-                    current = await self.act(action, current, emit)
+                    current = await self.act(action, current, emit, utterance_end_ms)
             for action in self.segmenter.finish():
-                current = await self.act(action, current, emit)
+                current = await self.act(action, current, emit, latest_audio_end_ms)
         finally:
             if current is not None:
                 await current.cancel()
@@ -108,16 +143,17 @@ class UtteranceRecognizer(StreamComponent):
         action: TimedChunk | str,
         current: OpenUtterance | None,
         emit: ChunkEmitter,
+        utterance_end_ms: float | None,
     ) -> OpenUtterance | None:
         if action == OPEN_UTTERANCE:
             return OpenUtterance(self.utterance, emit)
         elif action == EMPTY_UTTERANCE:
-            emit(transcript_chunk("", True))
+            emit(transcript_chunk("", True, utterance_end_ms=utterance_end_ms))
             return current
         elif current is None:
             raise RuntimeError(f"recognizer received {action!r} outside an utterance")
         elif action == FINISH_UTTERANCE:
-            await current.finish()
+            await current.finish(utterance_end_ms)
             return None
         else:
             current.feed(action)

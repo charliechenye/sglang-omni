@@ -20,6 +20,7 @@ from sglang_omni.proto.session import (
     SessionIdentity,
     SessionNode,
     TimedChunk,
+    wire_size,
 )
 from sglang_omni.proto.streams import PCM_F32, control_type
 from sglang_omni.serve.realtime.output_buffer import OutputBuffer
@@ -152,6 +153,7 @@ def test_an_interruption_drops_what_its_turn_still_holds(pacer):
     pacer.release(100.0)
     held = sum(size for _, size in pacer.items)
     assert pacer.purge(None) == 0
+    pacer.pause(1, 100.1)
     assert pacer.offer(control("turn.interrupted"), 10) == held
     assert labels(pacer.release(100.0)) == ["turn.interrupted"]
     offer_reply(pacer, 10, first=10, turn=2, done=False)
@@ -185,6 +187,80 @@ def test_a_horizon_below_one_sample_holds_the_whole_chunk(pacer):
     assert [item.t_start_ms for item, _ in pacer.items] == [LEAD_MS]
     ((head, _),) = pacer.release(100.001)
     assert (head.duration_ms, len(head.payload)) == (1, 32)
+
+
+def test_pause_preserves_pcm_order_and_freezes_pacing_until_resume(pacer):
+    payload = bytes(range(256)) * 62 + bytes(range(128))
+    audio_output = output(0, 500, payload, "pcm16")
+    start = control("turn.started")
+    done = control("turn.done", 500)
+    offered_size = sum(
+        wire_size(item.to_dict()) for item in (start, audio_output, done)
+    )
+    pacer.offer(start, wire_size(start.to_dict()))
+    pacer.offer(audio_output, wire_size(audio_output.to_dict()))
+    pacer.offer(done, wire_size(done.to_dict()))
+
+    initial = pacer.release(10.0)
+    assert labels(initial) == ["turn.started", "pcm16"]
+    initial_audio = initial[1][0]
+    assert (initial_audio.t_start_ms, initial_audio.duration_ms) == (0, 250)
+    pacer.unsent.extend(initial)
+    pacer.pause(1, 10.1)
+
+    started_unsent = pacer.pop_ready_unsent()
+    assert started_unsent is not None
+    assert labels([started_unsent]) == ["turn.started"]
+    next_turn = control("turn.started", turn=2)
+    pacer.unsent.append((next_turn, wire_size(next_turn.to_dict())))
+    next_started = pacer.pop_ready_unsent()
+    assert next_started is not None
+    assert labels([next_started]) == ["turn.started"]
+    assert pacer.pop_ready_unsent() is None
+    assert pacer.release(19.0) == []
+
+    pacer.resume(1, 20.1)
+    queued_audio = pacer.pop_ready_unsent()
+    assert queued_audio is not None
+    assert queued_audio[0] == initial_audio
+    first_resumed = pacer.release(20.1)
+    second_resumed = pacer.release(20.25)
+    assert labels(first_resumed) == ["pcm16"]
+    assert labels(second_resumed) == ["pcm16"]
+    assert (first_resumed[0][0].t_start_ms, first_resumed[0][0].duration_ms) == (
+        250,
+        100,
+    )
+    assert (second_resumed[0][0].t_start_ms, second_resumed[0][0].duration_ms) == (
+        350,
+        150,
+    )
+    assert "turn.done" not in labels(second_resumed)
+    terminal = pacer.release(20.5)
+    assert labels(terminal) == ["turn.done"]
+
+    sent_audio = [
+        initial_audio,
+        first_resumed[0][0],
+        second_resumed[0][0],
+    ]
+    assert b"".join(item.payload for item in sent_audio) == payload
+    for item in sent_audio:
+        pacer.sent(item)
+    assert pacer.delivered_ms(1) == 500
+    assert (
+        sum(
+            size
+            for released in (initial, first_resumed, second_resumed, terminal)
+            for _, size in released
+        )
+        == offered_size
+    )
+
+    silent = DeliveryPacer(LEAD_MS, asyncio.Event())
+    silent.pause(2, 30.0)
+    silent.offer(control("turn.done", turn=2), 10)
+    assert labels(silent.release(31.0)) == ["reply.resumed", "turn.done"]
 
 
 QWEN_CHUNK_BYTES = 6400

@@ -370,6 +370,12 @@ function sessionListeners() {
       }
       playbackNode.port.postMessage({ type: "push", samples, responseId }, [samples.buffer]);
     },
+    responsePaused: (responseId) => {
+      if (playbackNode) playbackNode.port.postMessage({ type: "pause", responseId });
+    },
+    responseResumed: (responseId) => {
+      if (playbackNode) playbackNode.port.postMessage({ type: "resume", responseId });
+    },
     response: ({ open, id, status }) => {
       if (open) mutedResponse = false;
       awaitingAudio = open;

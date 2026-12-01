@@ -28,7 +28,9 @@ from sglang_omni.proto.streams import (
     MAX_HISTORY_CHARS,
     REPLY_DELIVERED,
     REPLY_HEARD,
+    REPLY_PAUSED,
     REPLY_PROGRESS,
+    REPLY_RESUMED,
     REPLY_TRUNCATED,
     SPEECH_ERROR,
     SPEECH_STARTED,
@@ -363,6 +365,9 @@ class Dialog(StreamComponent):
         self.language: str | None = None
         # note (luojiaxuan): From a speech.started to the speech.stopped or commit that ends the utterance; the node that reports speech also stops it at the end of the input.
         self.is_user_speaking = False
+        self.pending_input_boundaries: deque[float] = deque()
+        self.resolved_input_boundary_ms = -math.inf
+        self.paused_reply_turn: int | None = None
         # note (luojiaxuan): Whether the graph reports the audio it delivered of a reply this dialog interrupts; a graph without audio does not.
         self.awaits_delivery = True
 
@@ -397,6 +402,9 @@ class Dialog(StreamComponent):
             self.heard_ms = previous.heard_ms
             self.language = previous.language
             self.is_user_speaking = previous.is_user_speaking
+            self.pending_input_boundaries = previous.pending_input_boundaries
+            self.resolved_input_boundary_ms = previous.resolved_input_boundary_ms
+            self.paused_reply_turn = previous.paused_reply_turn
         else:
             pass
 
@@ -439,15 +447,45 @@ class Dialog(StreamComponent):
     def handle(self, chunk: TimedChunk) -> None:
         assert self.emit is not None
         if chunk.format == TRANSCRIPT_FORMAT and chunk.payload["is_final"]:
-            self.turns += 1
-            self.waiting.append(
-                (
-                    self.turns,
-                    str(chunk.payload["text"]).strip(),
-                    chunk_language(chunk),
+            boundary = chunk.payload.get("utterance_end_ms")
+            assert not self.pending_input_boundaries or isinstance(
+                boundary, (int, float)
+            ), "final transcript is missing its utterance boundary"
+            if isinstance(boundary, (int, float)):
+                boundary_ms = float(boundary)
+                while (
+                    self.pending_input_boundaries
+                    and self.pending_input_boundaries[0] <= boundary_ms
+                ):
+                    self.pending_input_boundaries.popleft()
+                self.resolved_input_boundary_ms = max(
+                    self.resolved_input_boundary_ms, boundary_ms
                 )
-            )
-            self.emit(control_chunk(TURN_QUEUED, turn=self.turns))
+            else:
+                pass
+            text = str(chunk.payload["text"]).strip()
+            if not text:
+                if (
+                    not self.pending_input_boundaries
+                    and self.paused_reply_turn is not None
+                ):
+                    if self.announced_turn == self.paused_reply_turn:
+                        self.emit(
+                            control_chunk(REPLY_RESUMED, turn=self.paused_reply_turn)
+                        )
+                    else:
+                        pass
+                    self.paused_reply_turn = None
+                else:
+                    pass
+            else:
+                if self.reply is not None or self.paused_reply_turn is not None:
+                    self.interrupt_reply()
+                else:
+                    pass
+                self.turns += 1
+                self.waiting.append((self.turns, text, chunk_language(chunk)))
+                self.emit(control_chunk(TURN_QUEUED, turn=self.turns))
         elif chunk.format == TEXT_DELTA and self.is_reply(chunk):
             style = chunk_style(chunk)
             if style is not None and (
@@ -487,8 +525,17 @@ class Dialog(StreamComponent):
                 self.end_reply(len(self.messages) - 1, reply, self.reply_style_starts)
         elif control_type(chunk) == SPEECH_STARTED:
             self.is_user_speaking = True
-            if self.reply is not None:
-                self.interrupt_reply()
+            boundary_ms = float(chunk.payload["t_ms"])
+            if boundary_ms >= self.resolved_input_boundary_ms:
+                self.pending_input_boundaries.append(boundary_ms)
+                if self.reply is not None and self.paused_reply_turn != self.reply_turn:
+                    self.paused_reply_turn = self.reply_turn
+                    if self.announced_turn == self.reply_turn:
+                        self.emit(control_chunk(REPLY_PAUSED, turn=self.reply_turn))
+                    else:
+                        pass
+                else:
+                    pass
             else:
                 pass
         elif control_type(chunk) in (SPEECH_STOPPED, COMMIT):
@@ -526,6 +573,10 @@ class Dialog(StreamComponent):
         self.truncatable_progress, self.progress = self.progress, []
         self.delivered_ms = math.inf
         self.heard_ms = None
+        if self.paused_reply_turn == self.reply_turn:
+            self.paused_reply_turn = None
+        else:
+            pass
         self.reply = None
 
     def speech_call_error(self, call: ToolCall, is_busy: bool) -> str | None:
@@ -588,6 +639,10 @@ class Dialog(StreamComponent):
             self.announced_turn = self.reply_turn
             self.emit(control_chunk(TURN_QUEUED, turn=self.reply_turn))
             self.emit(control_chunk(TURN_STARTED, turn=self.reply_turn))
+            if self.paused_reply_turn == self.reply_turn:
+                self.emit(control_chunk(REPLY_PAUSED, turn=self.reply_turn))
+            else:
+                pass
         else:
             pass
 
@@ -726,6 +781,10 @@ class Dialog(StreamComponent):
                 entry.tool_call_id, result, is_cut=bool(heard)
             )
             self.progress = []
+            if self.paused_reply_turn == self.reply_turn:
+                self.paused_reply_turn = None
+            else:
+                pass
             self.reply = None
             self.should_follow_up = True
 
@@ -754,6 +813,14 @@ class Dialog(StreamComponent):
     def end_silent_inference(self) -> None:
         """The prompt led to no speech: a turn the client was told about ends empty, and the history shows the unanswered utterance as interrupt_reply does."""
         assert self.emit is not None
+        if self.paused_reply_turn == self.reply_turn:
+            if self.announced_turn == self.reply_turn:
+                self.emit(control_chunk(REPLY_RESUMED, turn=self.reply_turn))
+            else:
+                pass
+            self.paused_reply_turn = None
+        else:
+            pass
         self.reply = None
         if self.messages[-1].role == "user":
             self.messages.append(ChatMessage(role="assistant"))
@@ -821,6 +888,7 @@ class Dialog(StreamComponent):
         self.speech = None
         self.text_reader = None
         self.should_follow_up = False
+        self.paused_reply_turn = None
         self.emit(control_chunk(INTERRUPT, turn=turn))
         if self.announced_turn == turn:
             self.emit(control_chunk(TURN_INTERRUPTED, turn=turn))
@@ -833,6 +901,7 @@ class Dialog(StreamComponent):
         while (
             self.reply is None
             and self.waiting
+            and not self.pending_input_boundaries
             and (
                 not self.awaits_delivery
                 or self.delivered_ms is not None
@@ -841,15 +910,12 @@ class Dialog(StreamComponent):
         ):
             for output in self.respond(*self.waiting.popleft()):
                 self.emit(output)
-            if self.reply is not None and self.is_user_speaking:
-                self.interrupt_reply()
-            else:
-                pass
         if (
             self.should_follow_up
             and self.reply is None
             and not self.waiting
             and not self.is_user_speaking
+            and not self.pending_input_boundaries
         ):
             self.follow_up()
         else:

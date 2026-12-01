@@ -1131,6 +1131,128 @@ def test_reconstruction_cuts_playout_at_a_cancelled_response(
     assert transcript["text"] == {"response.output_audio_transcript.delta": "hi"}
 
 
+def test_reconstruction_preserves_pause_silence_and_discards_cancelled_audio(
+    tmp_path: Path,
+) -> None:
+    records = [
+        record
+        for record in reconstruction_records("completed")
+        if record["direction"] == "send"
+    ]
+    records.extend(
+        [
+            {
+                "direction": "receive",
+                "time_s": 10.5,
+                "event": {
+                    "type": "response.output_audio.delta",
+                    "response_id": "resp_0",
+                    "delta": encode(samples(2400, 1)),
+                },
+            },
+            {
+                "direction": "receive",
+                "time_s": 10.51,
+                "event": {
+                    "type": "sglang.response.paused",
+                    "response_id": "resp_0",
+                },
+            },
+            {
+                "direction": "receive",
+                "time_s": 10.71,
+                "event": {
+                    "type": "sglang.response.resumed",
+                    "response_id": "resp_0",
+                },
+            },
+            {
+                "direction": "receive",
+                "time_s": 10.8,
+                "event": {
+                    "type": "response.output_audio.delta",
+                    "response_id": "resp_0",
+                    "delta": encode(samples(2400, 2)),
+                },
+            },
+        ]
+    )
+    write_trace(tmp_path / "continuous.jsonl", records)
+
+    summary = reconstruct_output(tmp_path, profile=TURN_BASED)
+
+    assert summary["errors"] == []
+    assert summary["media_samples"] == 4800
+    assert summary["barge_in"]["cuts"] == 0
+    playout = json.loads((tmp_path / "playout.json").read_text())
+    assert [chunk["playout_start_sample"] for chunk in playout["chunks"]] == [
+        12000,
+        17040,
+        19200,
+    ]
+    played, rate = soundfile.read(str(tmp_path / "output-playout.wav"), dtype="int16")
+    assert rate == OUTPUT_RATE and len(played) == 21600
+    assert not played[:12000].any()
+    assert (played[12000:12240] == 1).all()
+    assert not played[12240:17040].any()
+    assert (played[17040:19200] == 1).all()
+    assert (played[19200:] == 2).all()
+    media, media_rate = soundfile.read(
+        str(tmp_path / "output-media.wav"), dtype="int16"
+    )
+    assert media_rate == OUTPUT_RATE
+    assert (media[:2400] == 1).all() and (media[2400:] == 2).all()
+
+    records = [record for record in records if record["direction"] == "send"]
+    records.extend(
+        [
+            {
+                "direction": "receive",
+                "time_s": 10.5,
+                "event": {
+                    "type": "response.output_audio.delta",
+                    "response_id": "resp_0",
+                    "delta": encode(samples(2400, 1)),
+                },
+            },
+            {
+                "direction": "receive",
+                "time_s": 10.51,
+                "event": {
+                    "type": "sglang.response.paused",
+                    "response_id": "resp_0",
+                },
+            },
+            {
+                "direction": "receive",
+                "time_s": 10.6,
+                "event": {
+                    "type": "response.done",
+                    "response": {"id": "resp_0", "status": "cancelled"},
+                },
+            },
+        ]
+    )
+    write_trace(tmp_path / "continuous.jsonl", records)
+
+    summary = reconstruct_output(tmp_path, profile=TURN_BASED)
+
+    assert summary["errors"] == []
+    assert summary["media_samples"] == 2400
+    assert summary["barge_in"]["cuts"] == 1
+    cancelled, rate = soundfile.read(
+        str(tmp_path / "output-playout.wav"), dtype="int16"
+    )
+    assert rate == OUTPUT_RATE and len(cancelled) == 14400
+    assert (cancelled[12000:12240] == 1).all()
+    assert not cancelled[12240:].any()
+    media, media_rate = soundfile.read(
+        str(tmp_path / "output-media.wav"), dtype="int16"
+    )
+    assert media_rate == OUTPUT_RATE
+    assert (media == 1).all()
+
+
 def make_turn_based_run(
     root: Path,
     input_pcm: bytes,
