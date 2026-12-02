@@ -395,6 +395,8 @@ function sessionListeners(activeSession) {
     if (playbackNode) playbackNode.port.postMessage({ type: "cancel", responseId });
   };
   const resetPlaybackControl = () => {
+    if (!usesTentativePlayback()) return;
+    else {}
     tentativeResponseId = null;
     pendingSpeechItemIds.clear();
     finalizedSpeechItemIds.clear();
@@ -414,12 +416,21 @@ function sessionListeners(activeSession) {
     } else {}
   };
   const onTranscriptionCompleted = ({ itemId, transcript }) => {
-    if (!usesTentativePlayback() || typeof itemId !== "string" || typeof transcript !== "string") return;
+    if (!usesTentativePlayback() || tentativeResponseId === null) return;
+    if (typeof itemId !== "string") {
+      discardResponse(tentativeResponseId);
+      return;
+    } else {}
+    if (!pendingSpeechItemIds.has(itemId)) return;
+    else {}
+    if (typeof transcript !== "string") {
+      discardResponse(tentativeResponseId);
+      return;
+    } else {}
     finalizedSpeechItemIds.add(itemId);
-    if (!pendingSpeechItemIds.has(itemId) || tentativeResponseId === null) return;
     const responseId = tentativeResponseId;
     if (responseId !== lastResponseId || discardedResponseIds.has(responseId)) return;
-    if (transcript.length > 0) {
+    if (transcript.trim().length > 0) {
       discardResponse(responseId);
     } else {
       pendingSpeechItemIds.delete(itemId);
@@ -429,22 +440,25 @@ function sessionListeners(activeSession) {
       } else {}
     }
   };
-  const onTranscriptionFailed = ({ itemId }) => {
-    if (!usesTentativePlayback() || tentativeResponseId === null) return;
-    if (typeof itemId === "string" && !pendingSpeechItemIds.has(itemId)) return;
-    discardResponse(tentativeResponseId);
-  };
   return {
     state: (state) => {
       if (state !== "ready") stopCamera();
-      if (state === "closed" || state === "closing" || state === "error") stopInput();
-      if (state === "closed" || state === "closing") {
-        resetPlaybackControl();
-        if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
-      } else if (state === "error") {
-        if (tentativeResponseId !== null) discardResponse(tentativeResponseId);
-        resetPlaybackControl();
-        if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+      if (state === "closed" || state === "error") stopInput();
+      else {}
+      if (usesTentativePlayback()) {
+        if (state === "closed" || state === "closing") {
+          resetPlaybackControl();
+          if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+          else {}
+        } else if (state === "error") {
+          if (tentativeResponseId !== null) discardResponse(tentativeResponseId);
+          else {}
+          resetPlaybackControl();
+          if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+          else {}
+        } else {
+          {}
+        }
       } else {}
       setButtons();
     },
@@ -502,7 +516,6 @@ function sessionListeners(activeSession) {
     speech_started: onSpeechStarted,
     speech_stopped: () => {},
     transcription_completed: onTranscriptionCompleted,
-    transcription_failed: onTranscriptionFailed,
     explicitStop: () => {
       if (!usesTentativePlayback()) return;
       if (lastResponseId !== null) discardedResponseIds.add(lastResponseId);
@@ -673,10 +686,6 @@ async function stopInput() {
 async function closeNow() {
   await stopInput();
   stopCamera();
-  if (session) session.listeners.explicitStop();
-  else {}
-  if (session) session.listeners.resetPlaybackControl();
-  else {}
   if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
   if (session && isOpen()) session.close();
   else if (socket) socket.close();

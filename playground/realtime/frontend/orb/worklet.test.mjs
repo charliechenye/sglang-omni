@@ -197,11 +197,16 @@ test("turn-based cancellation preserves the next reply and clear stops playback"
   const playback = createPlayback(24000);
   playback.send({ type: "config", turnBased: true });
   playback.send({ type: "push", samples: new Float32Array(72000).fill(0.2), responseId: "old" });
-  playback.send({ type: "push", samples: new Float32Array(48000).fill(-0.2), responseId: "new" });
-  playback.render();
+  assert.ok(playback.render(480).some((sample) => sample > 0));
+  playback.send({ type: "pause", responseId: "old" });
+  assert.ok(playback.render(480).every((sample) => sample === 0));
+  assert.ok(playback.render(480).every((sample) => sample === 0));
   playback.send({ type: "cancel", responseId: "old" });
-  const output = playback.render(48240);
-  assert.ok(output.subarray(240).every((sample) => sample === Math.fround(-0.2)));
+  assert.ok(playback.render(480).every((sample) => sample === 0));
+
+  playback.send({ type: "push", samples: new Float32Array(48000).fill(-0.2), responseId: "new" });
+  const output = playback.render(48000);
+  assert.ok(output.every((sample) => sample === Math.fround(-0.2)));
   assert.equal(playback.statuses.at(-1).droppedMs, 0);
   playback.send({ type: "push", samples: new Float32Array(72000).fill(0.2), responseId: "new" });
   playback.send({ type: "clear" });

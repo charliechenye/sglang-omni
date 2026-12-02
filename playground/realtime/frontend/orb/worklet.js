@@ -345,6 +345,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     const output = outputs[0][0];
     if (this.heldResponseId !== null) {
       output.fill(0);
+      this.lastSample = 0;
+      this.fadeRemaining = 0;
       this.statusEnergy = 0;
       this.statusSamples = output.length;
       this.reportStatus(output.length);

@@ -526,32 +526,34 @@ test("a stop's mute does not carry into the next session", async () => {
   assert.notEqual(app.run("mood(0, 0, performance.now()).line"), "Muted until you speak");
 });
 
-test("tentative playback resumes the same completed response after a matching empty final", async () => {
-  const app = createApp({ tentativePlayback: true });
-  await app.connect();
-  const socket = app.sockets[0];
-  socket.open();
-  grant(socket, 1000, 24000, "turn_based");
-  await app.settled();
-  const node = app.nodes[0];
-  socket.receive({ type: "response.created", response: { id: "old" } });
-  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
-  await app.settled();
-  assert.deepEqual(node.messages.filter((message) => message.type === "pause").map((message) => message.responseId), ["old"]);
+test("tentative playback resumes the same completed response after an empty final", async () => {
+  for (const transcript of ["", " "]) {
+    const app = createApp({ tentativePlayback: true });
+    await app.connect();
+    const socket = app.sockets[0];
+    socket.open();
+    grant(socket, 1000, 24000, "turn_based");
+    await app.settled();
+    const node = app.nodes[0];
+    socket.receive({ type: "response.created", response: { id: "old" } });
+    socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+    await app.settled();
+    assert.deepEqual(node.messages.filter((message) => message.type === "pause").map((message) => message.responseId), ["old"]);
 
-  socket.receive({ type: "input_audio_buffer.speech_stopped", item_id: "speech-1", audio_end_ms: 100 });
-  socket.receive({ type: "response.output_audio.delta", response_id: "old", delta: Buffer.alloc(48000, 32).toString("base64") });
-  socket.receive({ type: "response.done", response: { id: "old", status: "completed" } });
-  await app.settled();
-  assert.ok(node.render(480).every((sample) => sample === 0));
-  assert.equal(node.messages.filter((message) => message.type === "resume").length, 0);
+    socket.receive({ type: "input_audio_buffer.speech_stopped", item_id: "speech-1", audio_end_ms: 100 });
+    socket.receive({ type: "response.output_audio.delta", response_id: "old", delta: Buffer.alloc(48000, 32).toString("base64") });
+    socket.receive({ type: "response.done", response: { id: "old", status: "completed" } });
+    await app.settled();
+    assert.ok(node.render(480).every((sample) => sample === 0));
+    assert.equal(node.messages.filter((message) => message.type === "resume").length, 0);
 
-  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
-  await app.settled();
-  assert.deepEqual(node.messages.filter((message) => message.type === "resume").map((message) => message.responseId), ["old"]);
-  assert.ok(node.render(2400).some((sample) => sample > 0.2));
-  assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
-  await socket.close();
+    socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript });
+    await app.settled();
+    assert.deepEqual(node.messages.filter((message) => message.type === "resume").map((message) => message.responseId), ["old"]);
+    assert.ok(node.render(2400).some((sample) => sample > 0.2));
+    assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
+    await socket.close();
+  }
 });
 
 test("overlapping and stale speech events only resolve the response items they name", async () => {
@@ -630,7 +632,7 @@ test("a matching nonempty final discards active and completed response tails", a
   }
 });
 
-test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds", async () => {
+test("explicit stop, fatal error, reconnect and opt-out preserve session lifecycle", async () => {
   const speech = Buffer.alloc(48000, 32).toString("base64");
   const stoppedApp = createApp({ tentativePlayback: true });
   await stoppedApp.connect();
@@ -659,19 +661,20 @@ test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds",
   await failedApp.settled();
   const failedNode = failedApp.nodes[0];
   failedSocket.receive({ type: "response.created", response: { id: "failed" } });
-  failedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
-  failedSocket.receive({ type: "conversation.item.input_audio_transcription.failed", item_id: "speech-1", error: { code: "asr_failed" } });
   failedSocket.receive({ type: "response.output_audio.delta", response_id: "failed", delta: speech });
-  failedSocket.receive({ type: "response.created", response: { id: "next" } });
-  failedSocket.receive({ type: "response.output_audio.delta", response_id: "next", delta: speech });
-  failedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-2", audio_start_ms: 100 });
-  failedSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-2" });
-  failedSocket.receive({ type: "response.created", response: { id: "recovered" } });
-  failedSocket.receive({ type: "response.output_audio.delta", response_id: "recovered", delta: speech });
+  failedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
   await failedApp.settled();
-  assert.equal(failedNode.messages.filter((message) => message.type === "cancel" && message.responseId === "failed").length, 1);
-  assert.equal(failedNode.messages.filter((message) => message.type === "cancel" && message.responseId === "next").length, 1);
-  assert.deepEqual(failedNode.messages.filter((message) => message.type === "push").map((message) => message.responseId), ["next", "recovered"]);
+  assert.equal(failedNode.messages.filter((message) => message.type === "pause").length, 1);
+  failedSocket.receive({
+    type: "error",
+    sglang: { fatal: true },
+    error: { code: "internal_error", message: "ASR failed" },
+  });
+  await failedApp.settled();
+  assert.ok(failedNode.messages.some((message) => message.type === "clear"));
+  assert.ok(failedNode.render(480).every((sample) => sample === 0));
+  failedSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+  await failedApp.settled();
   assert.equal(failedNode.messages.filter((message) => message.type === "resume").length, 0);
   assert.equal(failedSocket.sent.filter((event) => event.type === "response.cancel").length, 0);
   await failedSocket.close();
@@ -693,8 +696,13 @@ test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds",
   await reconnectApp.settled();
   oldSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "old-speech", transcript: "" });
   newSocket.receive({ type: "response.created", response: { id: "new" } });
+  newSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "new-speech", audio_start_ms: 0 });
+  newSocket.receive({ type: "response.output_audio.delta", response_id: "new", delta: speech });
+  newSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "new-speech" });
   await reconnectApp.settled();
   assert.equal(reconnectApp.nodes[0].messages.filter((message) => message.type === "resume").length, 0);
+  assert.equal(reconnectApp.nodes[0].messages.filter((message) => message.type === "cancel" && message.responseId === "new").length, 1);
+  assert.equal(newSocket.sent.filter((event) => event.type === "response.cancel").length, 0);
   await newSocket.close();
 
   for (const interaction of ["turn_based", "native"]) {
@@ -702,7 +710,7 @@ test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds",
     await disabledApp.connect();
     const disabledSocket = disabledApp.sockets[0];
     disabledSocket.open();
-    grant(disabledSocket, 1000, 24000, interaction);
+    grant(disabledSocket, 1000, 24000, interaction, true);
     await disabledApp.settled();
     disabledSocket.receive({ type: "response.created", response: { id: "ordinary" } });
     disabledSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
@@ -710,6 +718,18 @@ test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds",
     disabledSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
     await disabledApp.settled();
     assert.equal(disabledApp.nodes[0].messages.filter((message) => ["pause", "resume"].includes(message.type)).length, 0);
+    disabledApp.interrupt();
+    assert.equal(disabledSocket.sent.filter((event) => event.type === "response.cancel").length, 1);
+    const node = disabledApp.nodes[0];
+    const clearsBeforeClosing = node.messages.filter((message) => message.type === "clear").length;
+    assert.ok(clearsBeforeClosing > 0);
+    const resetsBeforeClosing = node.messages.filter((message) => message.type === "reset").length;
+    disabledApp.run("window.stopInputCalls = 0; window.originalStopInput = stopInput; stopInput = async () => { window.stopInputCalls += 1; await window.originalStopInput(); };");
+    disabledApp.session.close();
+    assert.equal(disabledApp.run("window.stopInputCalls"), 0);
+    assert.equal(node.messages.filter((message) => message.type === "clear").length, clearsBeforeClosing);
     await disabledSocket.close();
+    assert.equal(disabledApp.run("window.stopInputCalls"), 1);
+    assert.equal(node.messages.filter((message) => message.type === "reset").length, resetsBeforeClosing + 1);
   }
 });

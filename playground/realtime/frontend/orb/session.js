@@ -378,22 +378,9 @@ export class DuplexSession {
         });
         break;
       case "conversation.item.input_audio_transcription.completed":
-        if (typeof event.item_id === "string" && typeof event.transcript === "string") {
-          this.emit("transcription_completed", {
-            itemId: event.item_id,
-            transcript: event.transcript,
-          });
-        } else {
-          this.emit("transcription_failed", {
-            itemId: typeof event.item_id === "string" ? event.item_id : null,
-            error: { code: "malformed_transcription", message: "completed transcription is missing its item ID or transcript" },
-          });
-        }
-        break;
-      case "conversation.item.input_audio_transcription.failed":
-        this.emit("transcription_failed", {
-          itemId: typeof event.item_id === "string" ? event.item_id : null,
-          error: event.error || null,
+        this.emit("transcription_completed", {
+          itemId: event.item_id,
+          transcript: event.transcript,
         });
         break;
       case "response.created":
