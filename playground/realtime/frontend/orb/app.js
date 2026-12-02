@@ -373,10 +373,79 @@ function pcm16ToFloat(bytes, sourceRate, targetRate) {
 function sessionListeners(activeSession) {
   let boundPlaybackNode = null;
   let lastResponseId = null;
+  let tentativeResponseId = null;
+  const pendingSpeechItemIds = new Set();
+  const finalizedSpeechItemIds = new Set();
+  const discardedResponseIds = new Set();
+  const usesTentativePlayback = () => window.DEMO_TENTATIVE_PLAYBACK === true && activeSession.turnBased;
+  const retirePendingSpeechItems = () => {
+    for (const itemId of pendingSpeechItemIds) finalizedSpeechItemIds.add(itemId);
+    pendingSpeechItemIds.clear();
+  };
+  const discardResponse = (responseId) => {
+    if (!responseId) return;
+    if (usesTentativePlayback()) {
+      if (discardedResponseIds.has(responseId)) return;
+      discardedResponseIds.add(responseId);
+      if (tentativeResponseId === responseId) {
+        tentativeResponseId = null;
+        retirePendingSpeechItems();
+      } else {}
+    } else {}
+    if (playbackNode) playbackNode.port.postMessage({ type: "cancel", responseId });
+  };
+  const resetPlaybackControl = () => {
+    tentativeResponseId = null;
+    pendingSpeechItemIds.clear();
+    finalizedSpeechItemIds.clear();
+    discardedResponseIds.clear();
+    lastResponseId = null;
+  };
+  const onSpeechStarted = ({ itemId }) => {
+    if (!usesTentativePlayback() || typeof itemId !== "string") return;
+    if (finalizedSpeechItemIds.has(itemId)) return;
+    if (!lastResponseId || discardedResponseIds.has(lastResponseId)) return;
+    if (tentativeResponseId === null) {
+      tentativeResponseId = lastResponseId;
+      pendingSpeechItemIds.add(itemId);
+      if (playbackNode) playbackNode.port.postMessage({ type: "pause", responseId: tentativeResponseId });
+    } else if (tentativeResponseId === lastResponseId) {
+      pendingSpeechItemIds.add(itemId);
+    } else {}
+  };
+  const onTranscriptionCompleted = ({ itemId, transcript }) => {
+    if (!usesTentativePlayback() || typeof itemId !== "string" || typeof transcript !== "string") return;
+    finalizedSpeechItemIds.add(itemId);
+    if (!pendingSpeechItemIds.has(itemId) || tentativeResponseId === null) return;
+    const responseId = tentativeResponseId;
+    if (responseId !== lastResponseId || discardedResponseIds.has(responseId)) return;
+    if (transcript.length > 0) {
+      discardResponse(responseId);
+    } else {
+      pendingSpeechItemIds.delete(itemId);
+      if (pendingSpeechItemIds.size === 0) {
+        tentativeResponseId = null;
+        if (playbackNode) playbackNode.port.postMessage({ type: "resume", responseId });
+      } else {}
+    }
+  };
+  const onTranscriptionFailed = ({ itemId }) => {
+    if (!usesTentativePlayback() || tentativeResponseId === null) return;
+    if (typeof itemId === "string" && !pendingSpeechItemIds.has(itemId)) return;
+    discardResponse(tentativeResponseId);
+  };
   return {
     state: (state) => {
       if (state !== "ready") stopCamera();
-      if (state === "closed" || state === "error") stopInput();
+      if (state === "closed" || state === "closing" || state === "error") stopInput();
+      if (state === "closed" || state === "closing") {
+        resetPlaybackControl();
+        if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+      } else if (state === "error") {
+        if (tentativeResponseId !== null) discardResponse(tentativeResponseId);
+        resetPlaybackControl();
+        if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
+      } else {}
       setButtons();
     },
     granted: async () => {
@@ -386,6 +455,7 @@ function sessionListeners(activeSession) {
       configurePlayback(activeSession.unitMs, activeSession.turnBased);
       const node = playbackNode;
       if (node !== boundPlaybackNode) {
+        if (boundPlaybackNode !== null && usesTentativePlayback() && lastResponseId !== null) discardResponse(lastResponseId);
         boundPlaybackNode = node;
         const generation = ++playbackGeneration;
         node.port.onmessage = ({ data }) => {
@@ -400,7 +470,8 @@ function sessionListeners(activeSession) {
       startMic().catch((error) => warn(`Microphone: ${error.message}`, true));
     },
     audio: ({ bytes, responseId }) => {
-      if (!playbackNode) return;
+      if (!playbackNode || ["closing", "closed", "error"].includes(activeSession.state)) return;
+      if (discardedResponseIds.has(responseId)) return;
       awaitingAudio = false;
       const samples = pcm16ToFloat(bytes, activeSession.outputRate, playbackContext.sampleRate);
       if (mutedResponse) {
@@ -417,10 +488,10 @@ function sessionListeners(activeSession) {
       setButtons();
       if (playbackNode) {
         // note (luojiaxuan): turn-based playback never trims, so once the user has taken the turn the previous reply's leftovers are dropped by its id.
-        if (open && activeSession.turnBased && lastResponseId !== null) playbackNode.port.postMessage({ type: "cancel", responseId: lastResponseId });
+        if (open && activeSession.turnBased && lastResponseId !== null && lastResponseId !== id) discardResponse(lastResponseId);
         if (open) playbackNode.port.postMessage({ type: "open" });
         // A cancelled reply stops now; a completed one plays out what is buffered.
-        else if (status === "cancelled") playbackNode.port.postMessage({ type: "cancel", responseId: id });
+        else if (status === "cancelled") discardResponse(id);
         else playbackNode.port.postMessage({ type: "flush" });
       }
       // A new answer means whatever is still queued belongs to the previous one.
@@ -428,6 +499,18 @@ function sessionListeners(activeSession) {
       if (open) lastResponseId = id;
       renderTranscript();
     },
+    speech_started: onSpeechStarted,
+    speech_stopped: () => {},
+    transcription_completed: onTranscriptionCompleted,
+    transcription_failed: onTranscriptionFailed,
+    explicitStop: () => {
+      if (!usesTentativePlayback()) return;
+      if (lastResponseId !== null) discardedResponseIds.add(lastResponseId);
+      if (tentativeResponseId !== null) discardedResponseIds.add(tentativeResponseId);
+      retirePendingSpeechItems();
+      tentativeResponseId = null;
+    },
+    resetPlaybackControl,
     text: renderTranscript,
     unit: (unit) => {
       // The model stopped talking (a unit without audio): what is still queued was
@@ -447,6 +530,8 @@ async function connect() {
   connecting = true;
   await stopInput();
   stopCamera();
+  if (session) session.listeners.resetPlaybackControl();
+  else {}
   sessionStart = null;
   muted = false;
   mutedResponse = false;
@@ -498,6 +583,7 @@ async function connect() {
       if (socket !== activeSocket) return;
       connecting = false;
       socket = null;
+      activeSession.listeners.resetPlaybackControl();
       await stopInput();
       stopCamera();
       if (CLOSE_MESSAGES[event.code]) warn(CLOSE_MESSAGES[event.code], true);
@@ -587,6 +673,10 @@ async function stopInput() {
 async function closeNow() {
   await stopInput();
   stopCamera();
+  if (session) session.listeners.explicitStop();
+  else {}
+  if (session) session.listeners.resetPlaybackControl();
+  else {}
   if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
   if (session && isOpen()) session.close();
   else if (socket) socket.close();
@@ -596,6 +686,8 @@ async function closeNow() {
 function interrupt() {
   mutedResponse = true;
   mutedAt = performance.now();
+  if (session) session.listeners.explicitStop();
+  else {}
   if (session) session.cancelReply();
   if (playbackNode) playbackNode.port.postMessage({ type: "clear" });
   setButtons();

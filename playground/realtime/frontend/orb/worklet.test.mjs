@@ -207,3 +207,60 @@ test("turn-based cancellation preserves the next reply and clear stops playback"
   playback.send({ type: "clear" });
   assert.ok(playback.render(480).subarray(240).every((sample) => sample === 0));
 });
+
+test("pause retains every queued and buffered sample without adapting jitter", () => {
+  const playback = createPlayback(24000);
+  playback.send({ type: "config", initialSamples: 128, maxJitterSamples: 24000, turnBased: true });
+  playback.send({ type: "open" });
+  const first = Float32Array.from({ length: 4800 }, (_, index) => Math.sin(index / 17));
+  const second = Float32Array.from({ length: 2400 }, (_, index) => Math.cos(index / 23));
+  playback.send({ type: "push", samples: first, responseId: "reply" });
+  assert.deepEqual(playback.render(2528), first.slice(0, 2528));
+  const beforePause = playback.statuses.at(-1);
+
+  playback.send({ type: "pause", responseId: "reply" });
+  playback.send({ type: "push", samples: second, responseId: "reply" });
+  assert.ok(playback.render(2400).every((sample) => sample === 0));
+  const duringPause = playback.statuses.at(-1);
+  assert.equal(duringPause.playedMs, beforePause.playedMs);
+  assert.equal(duringPause.underruns, beforePause.underruns);
+  assert.equal(duringPause.targetMs, beforePause.targetMs);
+
+  playback.send({ type: "resume", responseId: "reply" });
+  playback.send({ type: "flush" });
+  assert.deepEqual(playback.render(4672), Float32Array.from([...first.slice(2528), ...second]));
+  playback.render(160);
+  assert.equal(playback.statuses.at(-1).underruns, 0);
+  assert.equal(playback.statuses.at(-1).playedMs, 300);
+});
+
+test("flush keeps a hold, matching cancel drops it, and reset clears stale holds", () => {
+  const playback = createPlayback(24000);
+  playback.send({ type: "config", initialSamples: 128, turnBased: true });
+  playback.send({ type: "open" });
+  playback.send({ type: "push", samples: new Float32Array(2400).fill(0.2), responseId: "old" });
+  playback.send({ type: "pause", responseId: "old" });
+  playback.send({ type: "flush" });
+  playback.send({ type: "resume", responseId: "stale" });
+  assert.ok(playback.render(2400).every((sample) => sample === 0));
+  playback.send({ type: "cancel", responseId: "old" });
+  playback.send({ type: "resume", responseId: "old" });
+  assert.ok(playback.render(480).every((sample) => sample === 0));
+
+  playback.send({ type: "pause", responseId: "reset" });
+  playback.send({ type: "push", samples: new Float32Array(2400).fill(-0.2), responseId: "reset" });
+  playback.send({ type: "reset", generation: 2 });
+  playback.send({ type: "resume", responseId: "reset" });
+  playback.send({ type: "open" });
+  playback.send({ type: "push", samples: new Float32Array(2400).fill(0.4), responseId: "next" });
+  playback.send({ type: "flush" });
+  assert.ok(playback.render(2400).some((sample) => sample > 0.39));
+
+  playback.send({ type: "pause", responseId: "next" });
+  playback.send({ type: "clear" });
+  playback.send({ type: "resume", responseId: "next" });
+  playback.send({ type: "open" });
+  playback.send({ type: "push", samples: new Float32Array(2400).fill(-0.4), responseId: "after-clear" });
+  playback.send({ type: "flush" });
+  assert.ok(playback.render(2400).subarray(240).every((sample) => sample < -0.39));
+});

@@ -10,14 +10,14 @@ const workletSource = readFileSync(new URL("./worklet.js", import.meta.url), "ut
 
 // elements receives the page's elements by id, so a test can read a control's state or label; microphone grants a fake
 // microphone whose capture node a test feeds frames; the clock is performance.now, advanced by advance(ms).
-function createApp({ actualSampleRate, loadModule = async () => {}, sessionOptions = {}, elements = new Map(), microphone = false } = {}) {
+function createApp({ actualSampleRate, loadModule = async () => {}, sessionOptions = {}, elements = new Map(), microphone = false, tentativePlayback = false } = {}) {
   const nodes = [];
   const sockets = [];
   const clock = { now: 12345 };
   let microphoneRequests = 0;
   const context = vm.createContext({
     DuplexSession,
-    window: { DEMO_WS_URL: "ws://localhost/v1/realtime", addEventListener() {} },
+    window: { DEMO_WS_URL: "ws://localhost/v1/realtime", DEMO_TENTATIVE_PLAYBACK: tentativePlayback, addEventListener() {} },
     location: { search: "" },
     URLSearchParams,
     performance: { now: () => clock.now },
@@ -125,10 +125,11 @@ function createApp({ actualSampleRate, loadModule = async () => {}, sessionOptio
   };
 }
 
-function grant(socket, unitMilliseconds, outputSampleRate = 24000, interaction = "native") {
+function grant(socket, unitMilliseconds, outputSampleRate = 24000, interaction = "native", supportsCancel = false) {
   socket.receive({ type: "session.updated", session: { sglang: { granted: {
     native_unit_ms: unitMilliseconds,
     interaction,
+    supports_cancel: supportsCancel,
     input_audio_format: { rate: 16000 },
     output_audio_format: { rate: outputSampleRate },
   } } } });
@@ -523,4 +524,192 @@ test("a stop's mute does not carry into the next session", async () => {
   const playback = app.nodes[0];
   assert.equal(playback.messages.filter((message) => message.type === "push").length, 2);
   assert.notEqual(app.run("mood(0, 0, performance.now()).line"), "Muted until you speak");
+});
+
+test("tentative playback resumes the same completed response after a matching empty final", async () => {
+  const app = createApp({ tentativePlayback: true });
+  await app.connect();
+  const socket = app.sockets[0];
+  socket.open();
+  grant(socket, 1000, 24000, "turn_based");
+  await app.settled();
+  const node = app.nodes[0];
+  socket.receive({ type: "response.created", response: { id: "old" } });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+  await app.settled();
+  assert.deepEqual(node.messages.filter((message) => message.type === "pause").map((message) => message.responseId), ["old"]);
+
+  socket.receive({ type: "input_audio_buffer.speech_stopped", item_id: "speech-1", audio_end_ms: 100 });
+  socket.receive({ type: "response.output_audio.delta", response_id: "old", delta: Buffer.alloc(48000, 32).toString("base64") });
+  socket.receive({ type: "response.done", response: { id: "old", status: "completed" } });
+  await app.settled();
+  assert.ok(node.render(480).every((sample) => sample === 0));
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, 0);
+
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+  await app.settled();
+  assert.deepEqual(node.messages.filter((message) => message.type === "resume").map((message) => message.responseId), ["old"]);
+  assert.ok(node.render(2400).some((sample) => sample > 0.2));
+  assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
+  await socket.close();
+});
+
+test("overlapping and stale speech events only resolve the response items they name", async () => {
+  const app = createApp({ tentativePlayback: true });
+  await app.connect();
+  const socket = app.sockets[0];
+  socket.open();
+  grant(socket, 1000, 24000, "turn_based");
+  await app.settled();
+  const node = app.nodes[0];
+  socket.receive({ type: "response.created", response: { id: "old" } });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-2", audio_start_ms: 100 });
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 200 });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "pause").length, 1);
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, 0);
+
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-2", transcript: "" });
+  await app.settled();
+  assert.deepEqual(node.messages.filter((message) => message.type === "resume").map((message) => message.responseId), ["old"]);
+
+  socket.receive({ type: "response.created", response: { id: "next" } });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-3", audio_start_ms: 300 });
+  await app.settled();
+  const cancellationsBeforeStaleFinal = node.messages.filter((message) => message.type === "cancel").length;
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-2", transcript: "" });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, 1);
+  assert.equal(node.messages.filter((message) => message.type === "cancel").length, cancellationsBeforeStaleFinal);
+
+  socket.receive({ type: "response.created", response: { id: "latest" } });
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-3", transcript: "" });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, 1);
+  assert.equal(node.messages.filter((message) => message.type === "cancel").filter((message) => message.responseId === "next").length, 1);
+  await socket.close();
+});
+
+test("a matching nonempty final discards active and completed response tails", async () => {
+  for (const completedBeforeFinal of [false, true]) {
+    const app = createApp({ tentativePlayback: true });
+    await app.connect();
+    const socket = app.sockets[0];
+    socket.open();
+    grant(socket, 1000, 24000, "turn_based");
+    await app.settled();
+    const node = app.nodes[0];
+    const oldAudio = Buffer.alloc(48000, 32).toString("base64");
+    const nextAudio = Buffer.alloc(48000, -32).toString("base64");
+    socket.receive({ type: "response.created", response: { id: "old" } });
+    socket.receive({ type: "response.output_audio.delta", response_id: "old", delta: oldAudio });
+    if (completedBeforeFinal) {
+      socket.receive({ type: "response.done", response: { id: "old", status: "completed" } });
+    } else {}
+    socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+    socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "hello" });
+    await app.settled();
+    assert.equal(node.messages.filter((message) => message.type === "cancel" && message.responseId === "old").length, 1);
+    assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
+    const oldPushCount = node.messages.filter((message) => message.type === "push").length;
+    socket.receive({ type: "response.output_audio.delta", response_id: "old", delta: oldAudio });
+    if (!completedBeforeFinal) {
+      socket.receive({ type: "response.done", response: { id: "old", status: "cancelled" } });
+    } else {}
+    socket.receive({ type: "response.created", response: { id: "next" } });
+    socket.receive({ type: "response.output_audio.delta", response_id: "next", delta: nextAudio });
+    await app.settled();
+    assert.equal(node.messages.filter((message) => message.type === "push").length, oldPushCount + 1);
+    assert.equal(node.messages.filter((message) => message.type === "push").at(-1).responseId, "next");
+    assert.ok(node.render(2000).slice(240).every((sample) => sample < 0));
+    assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
+    await socket.close();
+  }
+});
+
+test("explicit stop, ASR failure, reconnect and opt-out retire tentative holds", async () => {
+  const speech = Buffer.alloc(48000, 32).toString("base64");
+  const stoppedApp = createApp({ tentativePlayback: true });
+  await stoppedApp.connect();
+  const stoppedSocket = stoppedApp.sockets[0];
+  stoppedSocket.open();
+  grant(stoppedSocket, 1000, 24000, "turn_based", true);
+  await stoppedApp.settled();
+  const stoppedNode = stoppedApp.nodes[0];
+  stoppedSocket.receive({ type: "response.created", response: { id: "held" } });
+  stoppedSocket.receive({ type: "response.output_audio.delta", response_id: "held", delta: speech });
+  stoppedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+  await stoppedApp.settled();
+  stoppedApp.interrupt();
+  assert.equal(stoppedSocket.sent.filter((event) => event.type === "response.cancel").length, 1);
+  stoppedSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+  await stoppedApp.settled();
+  assert.equal(stoppedNode.messages.filter((message) => message.type === "resume").length, 0);
+  assert.ok(stoppedNode.render(480).subarray(240).every((sample) => sample === 0));
+  await stoppedSocket.close();
+
+  const failedApp = createApp({ tentativePlayback: true });
+  await failedApp.connect();
+  const failedSocket = failedApp.sockets[0];
+  failedSocket.open();
+  grant(failedSocket, 1000, 24000, "turn_based");
+  await failedApp.settled();
+  const failedNode = failedApp.nodes[0];
+  failedSocket.receive({ type: "response.created", response: { id: "failed" } });
+  failedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+  failedSocket.receive({ type: "conversation.item.input_audio_transcription.failed", item_id: "speech-1", error: { code: "asr_failed" } });
+  failedSocket.receive({ type: "response.output_audio.delta", response_id: "failed", delta: speech });
+  failedSocket.receive({ type: "response.created", response: { id: "next" } });
+  failedSocket.receive({ type: "response.output_audio.delta", response_id: "next", delta: speech });
+  failedSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-2", audio_start_ms: 100 });
+  failedSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-2" });
+  failedSocket.receive({ type: "response.created", response: { id: "recovered" } });
+  failedSocket.receive({ type: "response.output_audio.delta", response_id: "recovered", delta: speech });
+  await failedApp.settled();
+  assert.equal(failedNode.messages.filter((message) => message.type === "cancel" && message.responseId === "failed").length, 1);
+  assert.equal(failedNode.messages.filter((message) => message.type === "cancel" && message.responseId === "next").length, 1);
+  assert.deepEqual(failedNode.messages.filter((message) => message.type === "push").map((message) => message.responseId), ["next", "recovered"]);
+  assert.equal(failedNode.messages.filter((message) => message.type === "resume").length, 0);
+  assert.equal(failedSocket.sent.filter((event) => event.type === "response.cancel").length, 0);
+  await failedSocket.close();
+
+  const reconnectApp = createApp({ tentativePlayback: true });
+  await reconnectApp.connect();
+  const oldSocket = reconnectApp.sockets[0];
+  oldSocket.open();
+  grant(oldSocket, 1000, 24000, "turn_based");
+  await reconnectApp.settled();
+  oldSocket.receive({ type: "response.created", response: { id: "old" } });
+  oldSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "old-speech", audio_start_ms: 0 });
+  await reconnectApp.settled();
+  await oldSocket.close();
+  await reconnectApp.connect();
+  const newSocket = reconnectApp.sockets.at(-1);
+  newSocket.open();
+  grant(newSocket, 1000, 24000, "turn_based");
+  await reconnectApp.settled();
+  oldSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "old-speech", transcript: "" });
+  newSocket.receive({ type: "response.created", response: { id: "new" } });
+  await reconnectApp.settled();
+  assert.equal(reconnectApp.nodes[0].messages.filter((message) => message.type === "resume").length, 0);
+  await newSocket.close();
+
+  for (const interaction of ["turn_based", "native"]) {
+    const disabledApp = createApp({ tentativePlayback: false });
+    await disabledApp.connect();
+    const disabledSocket = disabledApp.sockets[0];
+    disabledSocket.open();
+    grant(disabledSocket, 1000, 24000, interaction);
+    await disabledApp.settled();
+    disabledSocket.receive({ type: "response.created", response: { id: "ordinary" } });
+    disabledSocket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-1", audio_start_ms: 0 });
+    disabledSocket.receive({ type: "response.output_audio.delta", response_id: "ordinary", delta: speech });
+    disabledSocket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-1", transcript: "" });
+    await disabledApp.settled();
+    assert.equal(disabledApp.nodes[0].messages.filter((message) => ["pause", "resume"].includes(message.type)).length, 0);
+    await disabledSocket.close();
+  }
 });

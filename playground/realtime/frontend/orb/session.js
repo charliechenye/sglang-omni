@@ -372,6 +372,29 @@ export class DuplexSession {
       case "input_audio_buffer.speech_stopped":
         this.userSpeaking = event.type === "input_audio_buffer.speech_started";
         if (this.userSpeaking) this.lastSpeechStartedAt = this.now();
+        this.emit(this.userSpeaking ? "speech_started" : "speech_stopped", {
+          itemId: event.item_id,
+          audioTimeMs: this.userSpeaking ? event.audio_start_ms : event.audio_end_ms,
+        });
+        break;
+      case "conversation.item.input_audio_transcription.completed":
+        if (typeof event.item_id === "string" && typeof event.transcript === "string") {
+          this.emit("transcription_completed", {
+            itemId: event.item_id,
+            transcript: event.transcript,
+          });
+        } else {
+          this.emit("transcription_failed", {
+            itemId: typeof event.item_id === "string" ? event.item_id : null,
+            error: { code: "malformed_transcription", message: "completed transcription is missing its item ID or transcript" },
+          });
+        }
+        break;
+      case "conversation.item.input_audio_transcription.failed":
+        this.emit("transcription_failed", {
+          itemId: typeof event.item_id === "string" ? event.item_id : null,
+          error: event.error || null,
+        });
         break;
       case "response.created":
         this.responseOpen = true;

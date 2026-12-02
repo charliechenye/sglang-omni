@@ -184,6 +184,7 @@ def create_app(
     api_base: str,
     model_name: str | None = None,
     preset_root: Path = DEFAULT_PRESET_ROOT,
+    tentative_playback: bool = False,
 ) -> web.Application:
     app = web.Application()
 
@@ -295,17 +296,20 @@ def create_app(
     app.router.add_get("/orb", index)
     app.router.add_get("/api/presets", list_presets)
     app.router.add_get("/api/presets/{mode}/{preset_id}/audio", preset_audio)
-    if model_name is not None:
+    if model_name is not None or tentative_playback:
 
         async def deployment_config(request: web.Request) -> web.Response:
             source = (FRONTEND / "orb" / "config.js").read_text()
-            return web.Response(
-                text=source
-                + "\nwindow.DEMO_MODEL_NAME = "
-                + json.dumps(model_name)
-                + ";\n",
-                content_type="application/javascript",
+            if model_name is not None:
+                source += "\nwindow.DEMO_MODEL_NAME = " + json.dumps(model_name) + ";\n"
+            else:
+                pass
+            source += (
+                "\nwindow.DEMO_TENTATIVE_PLAYBACK = "
+                + json.dumps(tentative_playback)
+                + ";\n"
             )
+            return web.Response(text=source, content_type="application/javascript")
 
         app.router.add_get("/static/orb/config.js", deployment_config)
     else:
@@ -322,6 +326,11 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model-name", default=None)
     parser.add_argument(
+        "--tentative-playback",
+        action="store_true",
+        help="enable tentative playback recovery for turn-based deployments",
+    )
+    parser.add_argument(
         "--preset-root",
         type=Path,
         default=DEFAULT_PRESET_ROOT,
@@ -329,7 +338,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     web.run_app(
-        create_app(args.api_base.rstrip("/"), args.model_name, args.preset_root),
+        create_app(
+            args.api_base.rstrip("/"),
+            args.model_name,
+            args.preset_root,
+            args.tentative_playback,
+        ),
         host=args.host,
         port=args.port,
     )

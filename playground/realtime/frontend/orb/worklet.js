@@ -85,6 +85,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     // gap after response.done (flush) is the model going quiet, not a stall.
     this.responseOpen = false;
     this.underruns = 0;
+    this.heldResponseId = null;
     this.port.onmessage = ({ data }) => {
       if (data.type === "push" && data.samples) {
         // Each chunk remembers its response so a cancel drops only that reply.
@@ -94,7 +95,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         // A network stall lets audio pile up while the server keeps generating in
         // real time; without a cap the backlog never shrinks and playback drifts
         // behind the transcript. Skip ahead by dropping the oldest samples.
-        if (this.queuedSamples > this.maxSamples) this.trim(this.keepSamples);
+        if (this.queuedSamples > this.maxSamples && this.heldResponseId === null) this.trim(this.keepSamples);
+        else {}
       } else if (data.type === "config") {
         // Sent once the server grants its unit size; tunes buffering per model.
         if (data.initialSamples) this.initialSamples = this.target = data.initialSamples;
@@ -110,7 +112,18 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.trim(data.keepSamples || 0);
       } else if (data.type === "open") {
         this.responseOpen = true;
+      } else if (data.type === "pause") {
+        this.heldResponseId = data.responseId;
+      } else if (data.type === "resume") {
+        if (this.heldResponseId === data.responseId) {
+          this.heldResponseId = null;
+          if (this.queuedSamples > 0 || this.outPos < this.outBuf.length) this.started = true;
+          else {}
+        } else {
+          {}
+        }
       } else if (data.type === "clear") {
+        this.heldResponseId = null;
         this.queue = [];
         this.headOffset = 0;
         this.queuedSamples = 0;
@@ -128,6 +141,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this.cancel(data.responseId);
       } else if (data.type === "reset") {
         this.generation = data.generation ?? null;
+        this.heldResponseId = null;
         this.responseOpen = false;
         this.target = this.initialSamples;
         this.sinceUnderrun = 0;
@@ -152,6 +166,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
   // Drops every queued sample of one response; audio of a later response keeps its place.
   cancel(responseId) {
+    if (this.heldResponseId === responseId) this.heldResponseId = null;
+    else {}
     const playing = (this.queue.length && this.queue[0].responseId === responseId) || this.outResponseId === responseId;
     if (this.queue.length && this.queue[0].responseId === responseId) this.headOffset = 0;
     this.queue = this.queue.filter((chunk) => chunk.responseId !== responseId);
@@ -167,6 +183,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   }
 
   trim(keepSamples) {
+    if (this.heldResponseId !== null) return;
+    else {}
     // Turn-based replies can arrive ahead of playback without becoming stale.
     if (this.turnBased) return;
     while (this.queuedSamples > keepSamples && this.queue.length) {
@@ -325,6 +343,13 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     const output = outputs[0][0];
+    if (this.heldResponseId !== null) {
+      output.fill(0);
+      this.statusEnergy = 0;
+      this.statusSamples = output.length;
+      this.reportStatus(output.length);
+      return true;
+    } else {}
     if (!this.started && this.queuedSamples >= this.target) this.started = true;
     this.sinceUnderrun += output.length;
     if (this.target > this.initialSamples && this.sinceUnderrun > sampleRate * 10) {
@@ -353,7 +378,12 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       this.statusEnergy += value * value;
       this.statusSamples += 1;
     }
-    this.statusCountdown -= output.length;
+    this.reportStatus(output.length);
+    return true;
+  }
+
+  reportStatus(sampleCount) {
+    this.statusCountdown -= sampleCount;
     if (this.statusCountdown <= 0) {
       this.statusCountdown = Math.round(sampleRate / 10);
       this.port.postMessage({
@@ -372,7 +402,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       this.statusEnergy = 0;
       this.statusSamples = 0;
     }
-    return true;
   }
 }
 

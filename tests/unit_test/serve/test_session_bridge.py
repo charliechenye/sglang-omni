@@ -270,6 +270,76 @@ async def test_a_reply_the_talker_cut_at_its_token_budget_ends_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_overlapping_speech_ids_keep_their_user_item_associations():
+    """A later speech start replaced the item used by an earlier final transcript."""
+    h = Harness()
+    await h.open()
+    h.client.control(SPEECH_STARTED, speech_id=1, t_ms=10.0)
+    h.client.control(SPEECH_STOPPED, t_ms=20.0)
+    h.client.control(SPEECH_STARTED, speech_id=2, t_ms=30.0)
+    h.client.control(SPEECH_STOPPED, t_ms=40.0)
+    h.client.emit(
+        TRANSCRIPT,
+        TRANSCRIPT_FORMAT,
+        {"text": "first", "is_final": True, "speech_id": 1},
+    )
+    h.client.emit(
+        TRANSCRIPT,
+        TRANSCRIPT_FORMAT,
+        {"text": "second", "is_final": True, "speech_id": 2},
+    )
+    await settle()
+
+    starts = [event for event in h.published if isinstance(event, SpeechStarted)]
+    finals = [
+        event
+        for event in h.published
+        if isinstance(event, InputTranscription) and event.is_final
+    ]
+    assert [event.item_id for event in starts] == ["item_user_0", "item_user_1"]
+    assert [(event.item_id, event.text) for event in finals] == [
+        ("item_user_0", "first"),
+        ("item_user_1", "second"),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_identified_final_before_start_keeps_its_item_without_replacing_another():
+    """An early final transcript was attached to the currently active, unrelated speech item."""
+    h = Harness()
+    await h.open()
+    h.client.control(SPEECH_STARTED, speech_id=2, t_ms=10.0)
+    h.client.control(SPEECH_STOPPED, t_ms=20.0)
+    h.client.emit(
+        TRANSCRIPT,
+        TRANSCRIPT_FORMAT,
+        {"text": "first", "is_final": True, "speech_id": 1},
+    )
+    h.client.control(SPEECH_STARTED, speech_id=1, t_ms=30.0)
+    h.client.control(SPEECH_STOPPED, t_ms=40.0)
+    h.client.emit(
+        TRANSCRIPT,
+        TRANSCRIPT_FORMAT,
+        {"text": "second", "is_final": True, "speech_id": 2},
+    )
+    await settle()
+
+    starts = [event for event in h.published if isinstance(event, SpeechStarted)]
+    finals = [
+        event
+        for event in h.published
+        if isinstance(event, InputTranscription) and event.is_final
+    ]
+    assert [event.item_id for event in starts] == ["item_user_0", "item_user_1"]
+    assert [(event.item_id, event.text) for event in finals] == [
+        ("item_user_1", "first"),
+        ("item_user_0", "second"),
+    ]
+    await h.bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_a_speech_the_speech_service_failed_ends_failed():
     """A speech the speech service failed ended as a completed response, so the client could not tell it from one that was spoken."""
     h = Harness()

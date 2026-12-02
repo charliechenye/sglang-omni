@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 
 import numpy as np
@@ -153,6 +154,14 @@ def session_params(config: SessionConfiguration) -> dict[str, object]:
     return params
 
 
+@dataclass(kw_only=True)
+class SpeechItemAssociation:
+    item_id: str
+    has_started: bool = False
+    has_stopped: bool = False
+    has_final_transcript: bool = False
+
+
 class SessionBridge(InteractionAdapter):
     def __init__(
         self,
@@ -217,6 +226,8 @@ class SessionBridge(InteractionAdapter):
         self.user_count = 0
         self.user_item_id: str | None = None
         self.is_user_item_open = False
+        self.speech_item_associations: dict[int, SpeechItemAssociation] = {}
+        self.latest_speech_id: int | None = None
         self.turn_count = 0
         self.response_id: str | None = None
         self.response_item_id = ""
@@ -431,10 +442,30 @@ class SessionBridge(InteractionAdapter):
             return projection(output)
 
     def new_user_item(self) -> str:
-        self.user_item_id = f"item_user_{self.user_count}"
+        item_id = f"item_user_{self.user_count}"
         self.user_count += 1
-        self.is_user_item_open = True
-        return self.user_item_id
+        return item_id
+
+    def speech_item_association(self, speech_id: int) -> SpeechItemAssociation:
+        association = self.speech_item_associations.get(speech_id)
+        if association is None:
+            association = SpeechItemAssociation(item_id=self.new_user_item())
+            self.speech_item_associations[speech_id] = association
+        else:
+            pass
+        return association
+
+    def release_speech_item_association(
+        self, speech_id: int, association: SpeechItemAssociation
+    ) -> None:
+        if (
+            association.has_started
+            and association.has_stopped
+            and association.has_final_transcript
+        ):
+            self.speech_item_associations.pop(speech_id)
+        else:
+            pass
 
     def start_response(self, turn: int | None) -> list[OutputEvent]:
         if self.response_id is not None:
@@ -452,12 +483,27 @@ class SessionBridge(InteractionAdapter):
 
     def on_transcript(self, output: OutputChunk) -> list[OutputEvent]:
         payload = output.payload
-        item_id = (
-            self.user_item_id
-            if self.user_item_id is not None and self.is_user_item_open
-            else self.new_user_item()
-        )
-        self.is_user_item_open = not payload["is_final"]
+        speech_id = payload.get("speech_id")
+        is_final = payload["is_final"]
+        if type(speech_id) is int:
+            association = self.speech_item_association(speech_id)
+            item_id = association.item_id
+            if is_final:
+                association.has_final_transcript = True
+            else:
+                pass
+            if self.user_item_id == item_id:
+                self.is_user_item_open = not is_final
+            else:
+                pass
+            self.release_speech_item_association(speech_id, association)
+        else:
+            if self.user_item_id is not None and self.is_user_item_open:
+                item_id = self.user_item_id
+            else:
+                item_id = self.new_user_item()
+            self.user_item_id = item_id
+            self.is_user_item_open = not is_final
         return [InputTranscription(item_id, payload["text"], payload["is_final"])]
 
     def on_text_delta(self, output: OutputChunk) -> list[OutputEvent]:
@@ -500,12 +546,44 @@ class SessionBridge(InteractionAdapter):
             return []
 
     def on_speech_started(self, output: OutputChunk) -> list[OutputEvent]:
-        return [SpeechStarted(self.new_user_item(), output.payload["t_ms"])]
+        speech_id = output.payload.get("speech_id")
+        if type(speech_id) is int:
+            association = self.speech_item_association(speech_id)
+            association.has_started = True
+            item_id = association.item_id
+            self.latest_speech_id = speech_id
+            self.release_speech_item_association(speech_id, association)
+            is_open = not association.has_final_transcript
+        else:
+            item_id = self.new_user_item()
+            self.latest_speech_id = None
+            is_open = True
+        self.user_item_id = item_id
+        self.is_user_item_open = is_open
+        return [SpeechStarted(item_id, output.payload["t_ms"])]
 
     def on_speech_stopped(self, output: OutputChunk) -> list[OutputEvent]:
-        item_id = (
-            self.user_item_id if self.user_item_id is not None else self.new_user_item()
-        )
+        speech_id = output.payload.get("speech_id")
+        if type(speech_id) is int:
+            association = self.speech_item_association(speech_id)
+            association.has_stopped = True
+            item_id = association.item_id
+            self.release_speech_item_association(speech_id, association)
+        elif self.latest_speech_id is not None:
+            association = self.speech_item_associations.get(self.latest_speech_id)
+            if association is not None:
+                association.has_stopped = True
+                item_id = association.item_id
+                self.release_speech_item_association(self.latest_speech_id, association)
+            else:
+                item_id = self.user_item_id or self.new_user_item()
+        else:
+            if self.user_item_id is not None:
+                item_id = self.user_item_id
+            else:
+                item_id = self.new_user_item()
+                self.user_item_id = item_id
+                self.is_user_item_open = True
         return [SpeechStopped(item_id, output.payload["t_ms"])]
 
     def on_turn_queued(self, output: OutputChunk) -> list[OutputEvent]:
