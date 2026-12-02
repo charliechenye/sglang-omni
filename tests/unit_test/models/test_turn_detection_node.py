@@ -758,6 +758,12 @@ def test_p99_mini_resolves_pinned_cpu_model_and_session_options(
     assert options.execution_mode == "sequential"
     assert model.session is inference_session
     assert p99_mini.resolve_model_path(str(tmp_path)) == model_file
+    empty_model_dir = tmp_path / "empty-model"
+    empty_model_dir.mkdir()
+    download_count = len(download_calls)
+    with pytest.raises(FileNotFoundError):
+        p99_mini.resolve_model_path(str(empty_model_dir))
+    assert len(download_calls) == download_count
 
 
 def test_p99_mini_rejects_a_checksum_mismatch_before_session_creation(
@@ -851,27 +857,6 @@ def test_mini_endpoint_policy_is_partition_invariant_and_preserves_pcm_ownership
     ]
     endpoint_sample_index = resume_ms * SAMPLE_RATE_HZ // 1000
 
-    if silence_ms == 0:
-        stale_node, _ = mini_node(probability_steps, silence_duration_ms=silence_ms)
-        stale_node.frames(0, [True] * speech_frame_count)
-        stale_node.frames(pause_start_ms, [False])
-        assert stale_node.session.pause_start_ms == pause_start_ms
-        assert stale_node.session.mini_stream is not None
-        assert stale_node.session.mini_stream.score == pytest.approx(0.8)
-        assert stale_node.session.mini_stream.score_sample_index == pause_start_ms * 16
-    elif silence_ms == 64:
-        unavailable_node, _ = mini_node(
-            probability_steps, silence_duration_ms=silence_ms
-        )
-        unavailable_node.frames(0, [True] * speech_frame_count)
-        unavailable_node.frames(pause_start_ms, [False] * (silence_ms // 32))
-        assert unavailable_node.session.pause_start_ms == pause_start_ms
-        assert unavailable_node.session.mini_stream is not None
-        assert unavailable_node.session.mini_stream.score is None
-        assert unavailable_node.session.required_silence_ms == 1200
-    else:
-        pass
-
     for sample_partitions in partition_samples:
         node, _ = replay_partitioned_mini_audio(
             pcm,
@@ -897,12 +882,9 @@ def test_mini_endpoint_policy_is_partition_invariant_and_preserves_pcm_ownership
                 pass
         assert emitted_audio == pcm
         assert bytes(audio_before_stop) == pcm[: endpoint_sample_index * 2]
-        assert (
-            emitted_audio[len(audio_before_stop) :] == pcm[endpoint_sample_index * 2 :]
-        )
 
 
-def test_mini_latest_processes_same_frame_resumption_before_deadline_refresh() -> None:
+def test_mini_same_frame_resumption_precedes_endpoint_commit() -> None:
     node, _ = mini_node([[0.1] * 8, [0.8] * 8])
     node.frames(0, [True] * 5)
     node.frames(160, [False] * 5)

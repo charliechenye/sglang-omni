@@ -6,10 +6,15 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 import numpy as np
 from huggingface_hub import hf_hub_download
+
+if TYPE_CHECKING:
+    import onnxruntime as ort
+else:
+    pass
 
 P99_MINI_MODEL_REPO = "p99lab/turn-1-mini"
 P99_MINI_MODEL_REVISION = "d548240397d5449901559eb09f87cdfcad70420e"
@@ -30,28 +35,16 @@ P99_MINI_STATE_SHAPES = {
 }
 P99_MINI_OUTPUT_NAMES = [
     "probs",
-    "new_state_audio",
-    "new_state_conv1",
-    "new_state_conv2",
-    "new_state_k",
-    "new_state_v",
-    "new_state_k_valid",
-    "new_state_h6",
+    *(f"new_{name}" for name in P99_MINI_STATE_SHAPES),
 ]
 P99_MINI_STEP_BYTES = P99_MINI_STEP_SAMPLES * 2
-
-
-class MiniInferenceSession(Protocol):
-    def run(
-        self, output_names: list[str], input_feed: dict[str, np.ndarray]
-    ) -> list[np.ndarray]: ...
 
 
 class P99MiniModel:
     """One immutable CPU session that creates isolated recurrent streams."""
 
-    def __init__(self, session: MiniInferenceSession) -> None:
-        self.session: MiniInferenceSession = session
+    def __init__(self, session: ort.InferenceSession) -> None:
+        self.session: ort.InferenceSession = session
 
     @classmethod
     def load(cls, model_path: str | None = None) -> P99MiniModel:
@@ -109,12 +102,14 @@ class P99MiniStream:
         self.cursor_sample_index += len(pcm16) // 2
         consumed_byte_count = 0
         while len(self.pending_pcm) - consumed_byte_count >= P99_MINI_STEP_BYTES:
-            step_end_byte_count = consumed_byte_count + P99_MINI_STEP_BYTES
-            audio_step_pcm = bytes(
-                self.pending_pcm[consumed_byte_count:step_end_byte_count]
-            )
             audio_step = (
-                np.frombuffer(audio_step_pcm, dtype="<i2").astype(np.float32) / 32768.0
+                np.frombuffer(
+                    self.pending_pcm,
+                    dtype="<i2",
+                    count=P99_MINI_STEP_SAMPLES,
+                    offset=consumed_byte_count,
+                ).astype(np.float32)
+                / 32768.0
             )
             outputs = self.model.session.run(
                 P99_MINI_OUTPUT_NAMES,
@@ -131,7 +126,7 @@ class P99MiniStream:
             self.state_inputs = dict(
                 zip(P99_MINI_STATE_SHAPES, outputs[1:], strict=True)
             )
-            consumed_byte_count = step_end_byte_count
+            consumed_byte_count += P99_MINI_STEP_BYTES
             self.score = score
             self.score_sample_index = (
                 self.cursor_sample_index
@@ -145,24 +140,33 @@ class P99MiniStream:
 
 def resolve_model_path(model_path: str | None) -> Path:
     """Resolve the pinned model, a local file or directory, or a Hub repository."""
-    if model_path is not None:
+    if model_path is None:
+        repository_id = P99_MINI_MODEL_REPO
+        revision = P99_MINI_MODEL_REVISION
+    else:
         local_path = Path(model_path).expanduser()
-        if local_path.is_dir():
-            local_path = local_path / P99_MINI_MODEL_FILENAME
-        else:
-            pass
         if local_path.is_file():
             return local_path
+        else:
+            pass
+        if local_path.is_dir():
+            local_model_path = local_path / P99_MINI_MODEL_FILENAME
+            if local_model_path.is_file():
+                return local_model_path
+            else:
+                raise FileNotFoundError(
+                    f"p99 Mini model not found at {local_model_path}"
+                )
         else:
             pass
         if model_path.count("/") != 1:
             raise FileNotFoundError(f"p99 Mini model not found at {local_path}")
         else:
             pass
-    else:
-        pass
-    repository_id = P99_MINI_MODEL_REPO if model_path is None else model_path
-    revision = P99_MINI_MODEL_REVISION if repository_id == P99_MINI_MODEL_REPO else None
+        repository_id = model_path
+        revision = (
+            P99_MINI_MODEL_REVISION if repository_id == P99_MINI_MODEL_REPO else None
+        )
 
     return Path(
         hf_hub_download(
