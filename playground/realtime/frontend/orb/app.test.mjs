@@ -592,6 +592,29 @@ test("overlapping and stale speech events only resolve the response items they n
   await app.settled();
   assert.equal(node.messages.filter((message) => message.type === "resume").length, 1);
   assert.equal(node.messages.filter((message) => message.type === "cancel").filter((message) => message.responseId === "next").length, 1);
+
+  const pausesBeforeEarlyFinal = node.messages.filter((message) => message.type === "pause").length;
+  const resumesBeforeEarlyFinal = node.messages.filter((message) => message.type === "resume").length;
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-a", transcript: "" });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-a", audio_start_ms: 400 });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "pause").length, pausesBeforeEarlyFinal);
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, resumesBeforeEarlyFinal);
+
+  socket.receive({ type: "response.created", response: { id: "early-final-hold" } });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-b", audio_start_ms: 500 });
+  await app.settled();
+  const pausesWithItemB = node.messages.filter((message) => message.type === "pause").length;
+  const resumesWithItemB = node.messages.filter((message) => message.type === "resume").length;
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-c", transcript: "" });
+  socket.receive({ type: "input_audio_buffer.speech_started", item_id: "speech-c", audio_start_ms: 600 });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "pause").length, pausesWithItemB);
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, resumesWithItemB);
+  socket.receive({ type: "conversation.item.input_audio_transcription.completed", item_id: "speech-b", transcript: "" });
+  await app.settled();
+  assert.equal(node.messages.filter((message) => message.type === "resume").length, resumesWithItemB + 1);
+  assert.equal(socket.sent.filter((event) => event.type === "response.cancel").length, 0);
   await socket.close();
 });
 
@@ -728,6 +751,11 @@ test("explicit stop, fatal error, reconnect and opt-out preserve session lifecyc
     disabledApp.session.close();
     assert.equal(disabledApp.run("window.stopInputCalls"), 0);
     assert.equal(node.messages.filter((message) => message.type === "clear").length, clearsBeforeClosing);
+    const pushesBeforeClosingAudio = node.messages.filter((message) => message.type === "push").length;
+    disabledApp.run("mutedResponse = false;");
+    disabledSocket.receive({ type: "response.output_audio.delta", response_id: "ordinary", delta: speech });
+    await disabledApp.settled();
+    assert.equal(node.messages.filter((message) => message.type === "push").length, pushesBeforeClosingAudio + 1);
     await disabledSocket.close();
     assert.equal(disabledApp.run("window.stopInputCalls"), 1);
     assert.equal(node.messages.filter((message) => message.type === "reset").length, resetsBeforeClosing + 1);

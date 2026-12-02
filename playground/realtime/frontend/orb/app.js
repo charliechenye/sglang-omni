@@ -416,7 +416,12 @@ function sessionListeners(activeSession) {
     } else {}
   };
   const onTranscriptionCompleted = ({ itemId, transcript }) => {
-    if (!usesTentativePlayback() || tentativeResponseId === null) return;
+    if (!usesTentativePlayback()) return;
+    else {}
+    if (typeof itemId === "string" && typeof transcript === "string") finalizedSpeechItemIds.add(itemId);
+    else {}
+    if (tentativeResponseId === null) return;
+    else {}
     if (typeof itemId !== "string") {
       discardResponse(tentativeResponseId);
       return;
@@ -427,7 +432,6 @@ function sessionListeners(activeSession) {
       discardResponse(tentativeResponseId);
       return;
     } else {}
-    finalizedSpeechItemIds.add(itemId);
     const responseId = tentativeResponseId;
     if (responseId !== lastResponseId || discardedResponseIds.has(responseId)) return;
     if (transcript.trim().length > 0) {
@@ -484,8 +488,12 @@ function sessionListeners(activeSession) {
       startMic().catch((error) => warn(`Microphone: ${error.message}`, true));
     },
     audio: ({ bytes, responseId }) => {
-      if (!playbackNode || ["closing", "closed", "error"].includes(activeSession.state)) return;
+      if (!playbackNode) return;
+      else {}
+      if (usesTentativePlayback() && ["closing", "closed", "error"].includes(activeSession.state)) return;
+      else {}
       if (discardedResponseIds.has(responseId)) return;
+      else {}
       awaitingAudio = false;
       const samples = pcm16ToFloat(bytes, activeSession.outputRate, playbackContext.sampleRate);
       if (mutedResponse) {
