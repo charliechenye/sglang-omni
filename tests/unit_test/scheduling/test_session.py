@@ -17,11 +17,13 @@ import pytest
 import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
+from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, MatchResult
@@ -1022,13 +1024,23 @@ def test_closing_an_ar_session_removes_its_queued_request_before_adapter_close()
 ):
     request_id = "queued-frame"
     identity = SessionIdentity("native")
-    session_request = SimpleNamespace(
+    scheduler = Mock(spec=OmniScheduler)
+    scheduler.session_controller = Mock()
+    native_session = scheduler.session_controller.get.return_value
+    session_request = Req(
         rid=request_id,
-        beam_group=None,
-        omni_data=object(),
-        session=object(),
-        detach_kv=Mock(),
+        origin_input_text="",
+        origin_input_ids=array("q", [1]),
+        sampling_params=SamplingParams(
+            temperature=0.0,
+            max_new_tokens=1,
+        ),
+        vocab_size=128,
     )
+    session_request.omni_data = object()
+    session_request.session = native_session
+    original_kv = session_request.kv
+    session_request.detach_kv = Mock(wraps=session_request.detach_kv)
     unit = SessionUnit(
         request_id=request_id,
         session_identity=identity,
@@ -1038,7 +1050,6 @@ def test_closing_an_ar_session_removes_its_queued_request_before_adapter_close()
         is_enqueued=True,
     )
     adapter = Mock(spec=ARSessionAdapter)
-    scheduler = Mock(spec=OmniScheduler)
     scheduler.enable_overlap = False
     scheduler.scheduler_thread_id = threading.get_ident()
     scheduler.request_admission_lock = threading.RLock()
@@ -1054,21 +1065,35 @@ def test_closing_an_ar_session_removes_its_queued_request_before_adapter_close()
     scheduler.first_emit_done = set()
     scheduler.prefill_start_done = set()
     scheduler.prefill_end_done = set()
-    scheduler.waiting_queue = [session_request]
+    scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+    move([session_request], scheduler.waiting_queue)
+    assert session_request.owner_list is scheduler.waiting_queue
+    assert session_request in scheduler.waiting_queue
     scheduler.mark_running_request_aborted.return_value = False
     scheduler.mark_request_finished_immediately.return_value = []
     scheduler.active_session_unit = MethodType(
         OmniScheduler.active_session_unit, scheduler
     )
     scheduler.abort = MethodType(OmniScheduler.abort, scheduler)
+    scheduler.release_aborted_waiting_request = MethodType(
+        OmniScheduler.release_aborted_waiting_request, scheduler
+    )
     scheduler.run_abort_callback = Mock()
     scheduler.emit_model_path_end_once = Mock()
     scheduler.drain_inbox_for_request = Mock()
     scheduler.synchronize_launched_decode = Mock()
     scheduler.resolve_pending_async = Mock()
-    scheduler.tree_cache = SimpleNamespace(session_records=lambda: {})
-    scheduler.session_controller = Mock()
-    native_session = Mock()
+    scheduler.disaggregation_mode = DisaggregationMode.NULL
+    scheduler.tree_cache = Mock()
+    scheduler.tree_cache.session_records.return_value = {}
+    scheduler.request_retirer = RequestRetirer(
+        tree_cache=scheduler.tree_cache,
+        beam_coordinator=Mock(),
+        hisparse_coordinator=None,
+        uocr_runtime=None,
+        send_abort_output=Mock(),
+        stream_output=Mock(),
+    )
     native_session_open = True
 
     def get_native_session(session_id: str) -> Mock | None:
@@ -1086,16 +1111,28 @@ def test_closing_an_ar_session_removes_its_queued_request_before_adapter_close()
     scheduler.session_bridge = bridge
 
     def close_adapter(session_identity: SessionIdentity) -> None:
-        assert scheduler.waiting_queue == []
+        assert not scheduler.waiting_queue
+        assert session_request.owner_list is None
+        assert session_request.omni_data is None
+        assert session_request.session is None
+        assert bridge.sessions[identity.id].unit is None
+        assert request_id not in bridge.units_by_request_id
+        assert not native_session_open
 
     adapter.close.side_effect = close_adapter
     bridge.close_session(bridge.sessions[identity.id])
 
-    assert scheduler.waiting_queue == []
+    assert not scheduler.waiting_queue
+    assert session_request.owner_list is None
+    assert isinstance(session_request.finished_reason, FINISH_ABORT)
     assert session_request.omni_data is None
-    assert not bridge.units_by_request_id and not bridge.sessions
+    assert session_request.session is None
+    assert not bridge.units_by_request_id
+    assert not bridge.sessions
     assert session_request.detach_kv.call_count == 1
-    assert native_session.abort_req.call_count == 1
+    assert session_request.kv is not original_kv
+    native_session.abort_req.assert_called_once()
+    scheduler.session_controller.close.assert_called_once()
     adapter.on_abort.assert_called_once_with(identity, unit)
     adapter.close.assert_called_once_with(identity)
 
