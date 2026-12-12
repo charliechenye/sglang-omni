@@ -223,8 +223,17 @@ class StreamingVAD:
         else:
             return power_db(power) < self.reference_db - margin
 
-    def process(self, pcm_bytes: bytes) -> list[Emit]:
+    def process(
+        self,
+        pcm_bytes: bytes,
+        *,
+        turn_open: bool | None = None,
+    ) -> list[Emit]:
         """Feed PCM16 LE mono @ 16 kHz; return any state transitions."""
+        if turn_open is not None:
+            assert len(self.leftover_pcm) + len(pcm_bytes) < VAD_FRAME_SAMPLES * 4
+        else:
+            pass
         if not pcm_bytes:
             return []
         else:
@@ -251,12 +260,15 @@ class StreamingVAD:
                     pass
                 if self.is_speech:
                     pass
-                elif self.is_background(power):
+                elif turn_open is not True and self.is_background(power):
                     pass
                 else:
                     self.is_speech = True
-                    self.utterance_power = 0.0
-                    self.utterance_frames = 0
+                    if turn_open is not True:
+                        self.utterance_power = 0.0
+                        self.utterance_frames = 0
+                    else:
+                        pass
                     # OpenAI's contract: speech_started reports the start
                     # offset *minus* prefix_padding so the caller includes
                     # a leading prefix in the committed audio.
@@ -282,9 +294,10 @@ class StreamingVAD:
                     )
                     if self.silence_run_samples >= silence_threshold:
                         self.is_speech = False
-                        self.reference_db = power_db(
-                            self.utterance_power / self.utterance_frames
-                        )
+                        if turn_open is None:
+                            self.finish_utterance()
+                        else:
+                            pass
                         emits.append(
                             Emit(
                                 event_type=VADEvent.SPEECH_STOPPED,
@@ -298,13 +311,25 @@ class StreamingVAD:
 
         return emits
 
+    def finish_utterance(self) -> None:
+        """Finalize the admitted utterance's speech power."""
+        if self.utterance_frames:
+            self.reference_db = power_db(self.utterance_power / self.utterance_frames)
+        else:
+            pass
+
+        self.utterance_power = 0.0
+        self.utterance_frames = 0
+        self.is_speech = False
+        self.run_start_offset = None
+
     def infer(self, frame: np.ndarray) -> float:
         with torch.inference_mode():
             tensor = torch.from_numpy(frame).unsqueeze(0)
             prob = self.vad_model(tensor, VAD_SAMPLE_RATE).item()
         return float(prob)
 
-    def reset(self) -> None:
+    def reset(self, *, preserve_utterance: bool = False) -> None:
         """Keeps the last utterance's level, which describes the speaker rather than the stream."""
         self.leftover_pcm.clear()
         self.samples_consumed = 0
@@ -312,6 +337,11 @@ class StreamingVAD:
         self.silence_run_samples = 0
         self.last_speech_offset = 0
         self.run_start_offset = None
+        if not preserve_utterance:
+            self.utterance_power = 0.0
+            self.utterance_frames = 0
+        else:
+            pass
         if hasattr(self.vad_model, "reset_states"):
             self.vad_model.reset_states()  # type: ignore[union-attr]
         else:

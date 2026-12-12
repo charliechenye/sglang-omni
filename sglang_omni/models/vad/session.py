@@ -41,16 +41,28 @@ class SpeechDetector(Protocol):
     last_speech_offset: int
     samples_consumed: int
 
-    def boundaries(self, pcm: bytes) -> list[tuple[bool, int]]: ...
+    def boundaries(
+        self,
+        pcm: bytes,
+        *,
+        turn_open: bool | None = None,
+    ) -> list[tuple[bool, int]]: ...
 
-    def reset(self) -> None: ...
+    def finish_utterance(self) -> None: ...
+
+    def reset(self, *, preserve_utterance: bool = False) -> None: ...
 
 
 class SileroSpeechDetector(StreamingVAD):
-    def boundaries(self, pcm: bytes) -> list[tuple[bool, int]]:
+    def boundaries(
+        self,
+        pcm: bytes,
+        *,
+        turn_open: bool | None = None,
+    ) -> list[tuple[bool, int]]:
         return [
             (emit.event_type == VADEvent.SPEECH_STARTED, emit.sample_offset)
-            for emit in self.process(pcm)
+            for emit in self.process(pcm, turn_open=turn_open)
         ]
 
 
@@ -179,17 +191,25 @@ class DetectorSession:
             pass
         return sample_count
 
-    def process_pcm(self, pcm: bytes) -> list[tuple[bool, float]]:
+    def process_pcm(
+        self,
+        pcm: bytes,
+        *,
+        turn_open: bool | None = None,
+    ) -> list[tuple[bool, float]]:
         if not pcm or not self.is_enabled:
             return []
         else:
             return [
                 (started, self.boundary_ms(sample_offset))
-                for started, sample_offset in self.detector.boundaries(pcm)
+                for started, sample_offset in self.detector.boundaries(
+                    pcm,
+                    turn_open=turn_open,
+                )
             ]
 
-    def reset(self) -> None:
-        self.detector.reset()
+    def reset(self, *, preserve_utterance: bool = False) -> None:
+        self.detector.reset(preserve_utterance=preserve_utterance)
         self.origin_ms = None
 
 
