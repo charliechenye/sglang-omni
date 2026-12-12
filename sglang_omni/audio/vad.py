@@ -229,9 +229,15 @@ class StreamingVAD:
         *,
         turn_open: bool | None = None,
     ) -> list[Emit]:
-        """Feed PCM16 LE mono @ 16 kHz; return any state transitions."""
+        """Process PCM16 LE mono audio at 16 kHz.
+
+        With turn_open=None, VAD owns the utterance lifecycle. Otherwise,
+        the caller owns the authoritative turn and must finalize it
+        explicitly. Externally owned calls may complete at most one frame.
+        """
+        frame_bytes_count = VAD_FRAME_SAMPLES * 2
         if turn_open is not None:
-            assert len(self.leftover_pcm) + len(pcm_bytes) < VAD_FRAME_SAMPLES * 4
+            assert len(self.leftover_pcm) + len(pcm_bytes) < 2 * frame_bytes_count
         else:
             pass
         if not pcm_bytes:
@@ -241,9 +247,9 @@ class StreamingVAD:
         self.leftover_pcm.extend(pcm_bytes)
         emits: list[Emit] = []
 
-        while len(self.leftover_pcm) >= VAD_FRAME_SAMPLES * 2:
-            frame_bytes = bytes(self.leftover_pcm[: VAD_FRAME_SAMPLES * 2])
-            del self.leftover_pcm[: VAD_FRAME_SAMPLES * 2]
+        while len(self.leftover_pcm) >= frame_bytes_count:
+            frame_bytes = bytes(self.leftover_pcm[:frame_bytes_count])
+            del self.leftover_pcm[:frame_bytes_count]
             frame = np.frombuffer(frame_bytes, dtype="<i2").astype(np.float32) / 32768.0
 
             prob = self.infer(frame)
@@ -293,11 +299,10 @@ class StreamingVAD:
                         self.config.silence_duration_ms * VAD_SAMPLE_RATE // 1000
                     )
                     if self.silence_run_samples >= silence_threshold:
-                        self.is_speech = False
                         if turn_open is None:
                             self.finish_utterance()
                         else:
-                            pass
+                            self.is_speech = False
                         emits.append(
                             Emit(
                                 event_type=VADEvent.SPEECH_STOPPED,
@@ -330,7 +335,10 @@ class StreamingVAD:
         return float(prob)
 
     def reset(self, *, preserve_utterance: bool = False) -> None:
-        """Keeps the last utterance's level, which describes the speaker rather than the stream."""
+        """Reset the detector stream, retaining the last finalized reference.
+
+        Preserve active utterance power only when requested by its owner.
+        """
         self.leftover_pcm.clear()
         self.samples_consumed = 0
         self.is_speech = False

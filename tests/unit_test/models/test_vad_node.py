@@ -78,7 +78,7 @@ class ScriptedDetector:
         return found
 
     def finish_utterance(self) -> None:
-        pass
+        self.is_speech = False
 
     def reset(self, *, preserve_utterance: bool = False) -> None:
         self.resets += 1
