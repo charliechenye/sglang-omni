@@ -394,6 +394,65 @@ def test_stalled_writer_does_not_block_stop_or_inactive_emit(
     recorder.stop(wait=True)
 
 
+@pytest.mark.parametrize(
+    ("sampling_unit", "expected_decisions"),
+    [
+        ("request", [False, False, False, True]),
+        ("session", [False, False, True, True]),
+    ],
+)
+@pytest.mark.parametrize("sample_rate", [1.0, 0.35])
+def test_runtime_sampling_bypasses_hash_only_at_full_rate(
+    sampling_unit: str,
+    expected_decisions: list[bool],
+    sample_rate: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = RequestEventRecorder()
+    recorder.start(
+        "fastpath",
+        str(tmp_path),
+        "stage",
+        mode="runtime",
+        sampling_unit=sampling_unit,
+        sample_rate=sample_rate,
+    )
+    run_state = recorder.active_state
+    assert run_state is not None
+    original_hash = event_recorder_writer.hashlib.blake2b
+    hash_calls = []
+
+    def count_hash(*arguments: object, **keyword_arguments: object):
+        hash_calls.append(True)
+        return original_hash(*arguments, **keyword_arguments)
+
+    monkeypatch.setattr(event_recorder_writer.hashlib, "blake2b", count_hash)
+    try:
+        identities = [
+            (
+                f"request-{index}"
+                if sampling_unit == "request"
+                else (f"session-{index}", 2)
+            )
+            for index in range(4)
+        ]
+        decisions = [
+            recorder.deterministic_sampling_decision(run_state, identity)
+            for identity in identities
+        ]
+        assert decisions == ([True] * 4 if sample_rate == 1.0 else expected_decisions)
+        assert len(hash_calls) == (0 if sample_rate == 1.0 else 4)
+        if sampling_unit == "session":
+            assert not recorder.should_sample_request(run_state, "missing-identity")
+        else:
+            assert (
+                recorder.should_sample_request(run_state, "request-0") == decisions[0]
+            )
+    finally:
+        recorder.stop(wait=True)
+
+
 @pytest.mark.parametrize("sampling_unit", ["request", "session"])
 def test_runtime_sampling_is_deterministic_across_independent_recorders(
     sampling_unit: str,

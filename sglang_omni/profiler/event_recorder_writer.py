@@ -129,6 +129,10 @@ class RequestEventRecorder:
     ) -> bool:
         assert run_state.sample_rate is not None
         assert run_state.sampling_unit is not None
+        if run_state.sample_rate == 1.0:
+            return True
+        else:
+            pass
         digest = hashlib.blake2b(digest_size=8, person=b"sgl-omni-prof")
         sampling_parts = [run_state.run_id, run_state.sampling_unit]
         if isinstance(sampling_identity, str):
