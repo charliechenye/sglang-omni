@@ -439,6 +439,53 @@ def snapshot_metadata(metadata: Mapping[str, object] | None) -> dict[str, JsonVa
         return {}
     else:
         pass
+    if type(metadata) is dict and len(metadata) <= MAX_METADATA_SNAPSHOT_ITEMS:
+        flat_metadata: dict[str, JsonValue] = {}
+        remaining_characters = MAX_METADATA_SNAPSHOT_CHARACTERS
+        for metadata_key, metadata_value in metadata.items():
+            if (
+                type(metadata_key) is not str
+                or len(metadata_key) > MAX_METADATA_STRING_LENGTH
+                or remaining_characters <= len(metadata_key)
+            ):
+                break
+            else:
+                remaining_characters -= len(metadata_key)
+            value_type = type(metadata_value)
+            if value_type is str:
+                if (
+                    len(metadata_value) > MAX_METADATA_STRING_LENGTH
+                    or len(metadata_value) > remaining_characters
+                ):
+                    break
+                else:
+                    remaining_characters -= len(metadata_value)
+            elif value_type is int:
+                # Three bits per decimal digit gives a conservative upper bound.
+                number_characters = max(1, (metadata_value.bit_length() + 2) // 3)
+                number_characters += metadata_value < 0
+                if (
+                    metadata_value.bit_length() > MAX_METADATA_SNAPSHOT_CHARACTERS * 4
+                    or number_characters > remaining_characters
+                ):
+                    break
+                else:
+                    remaining_characters -= number_characters
+            elif value_type is float:
+                # Builtin float repr fits within 32 characters.
+                if remaining_characters < 32:
+                    break
+                else:
+                    remaining_characters -= 32
+            elif metadata_value is None or value_type is bool:
+                pass
+            else:
+                break
+            flat_metadata[metadata_key] = metadata_value
+        else:
+            return flat_metadata
+    else:
+        pass
     remaining_items = [MAX_METADATA_SNAPSHOT_ITEMS]
     remaining_characters = [MAX_METADATA_SNAPSHOT_CHARACTERS]
     truncated = [False]

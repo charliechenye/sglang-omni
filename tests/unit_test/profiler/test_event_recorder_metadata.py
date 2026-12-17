@@ -3,12 +3,19 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 from pathlib import Path
 
 import pytest
 
 from sglang_omni.profiler.event_recorder import RequestEventRecorder, json_default
-from sglang_omni.profiler.event_recorder_types import RecorderRunState
+from sglang_omni.profiler.event_recorder_types import (
+    MAX_METADATA_SNAPSHOT_CHARACTERS,
+    MAX_METADATA_SNAPSHOT_ITEMS,
+    MAX_METADATA_STRING_LENGTH,
+    RecorderRunState,
+    snapshot_metadata,
+)
 from tests.unit_test.profiler.event_recorder_test_utils import read_events, read_status
 
 
@@ -212,3 +219,63 @@ def test_file_write_failure_marks_status_incomplete(
     assert status["write_failures"] >= 1
     assert status["complete"] is False
     assert "event_file_write_failure" in status["incomplete_reasons"]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"text": "hello", "count": -123, "ratio": 0.125, "flag": True, "missing": None},
+        {"nested": {"values": [1, "two", None]}, "other": (False, 3.5)},
+        {"integer": 1 << 2047, "negative": -(1 << 2048)},
+        {"text": "x" * MAX_METADATA_STRING_LENGTH},
+        {"text": "x" * (MAX_METADATA_STRING_LENGTH + 1)},
+        {"k" * MAX_METADATA_STRING_LENGTH: "", "next": 12345},
+        {"k" * (MAX_METADATA_STRING_LENGTH + 1): 1},
+        {str(index): index for index in range(MAX_METADATA_SNAPSHOT_ITEMS)},
+        {str(index): index for index in range(MAX_METADATA_SNAPSHOT_ITEMS + 1)},
+        {"a": "x" * 255, "b": "y" * (MAX_METADATA_SNAPSHOT_CHARACTERS - 257)},
+        {"a": "x" * 255, "b": "y" * (MAX_METADATA_SNAPSHOT_CHARACTERS - 256)},
+        {"a": 1e-300, "b": -1.7976931348623157e308, "c": float("inf")},
+    ],
+)
+def test_metadata_snapshot_matches_generic_mapping(metadata: dict[str, object]) -> None:
+    assert snapshot_metadata(metadata) == snapshot_metadata(UserDict(metadata))
+
+
+def test_flat_metadata_is_owned_without_generic_value_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*arguments: object, **keyword_arguments: object) -> None:
+        raise AssertionError("flat scalars should use the fast path")
+
+    monkeypatch.setattr(
+        "sglang_omni.profiler.event_recorder_types.snapshot_metadata_value", fail
+    )
+    metadata = {"name": "before", "count": 12, "ratio": 1.5, "flag": True, "none": None}
+    snapshot = snapshot_metadata(metadata)
+    metadata["name"] = "after"
+    assert snapshot == {
+        "name": "before",
+        "count": 12,
+        "ratio": 1.5,
+        "flag": True,
+        "none": None,
+    }
+    assert snapshot is not metadata
+
+
+def test_scalar_subclasses_and_unsupported_values_use_generic_snapshot() -> None:
+    class CustomInteger(int):
+        def __str__(self) -> str:
+            return "custom"
+
+    class Unsupported:
+        def __repr__(self) -> str:
+            raise AssertionError("unsupported value must not be formatted")
+
+    value = CustomInteger(7)
+    assert snapshot_metadata({"value": value}) == snapshot_metadata(
+        UserDict({"value": value})
+    )
+    with pytest.raises(TypeError, match="unsupported metadata value Unsupported"):
+        snapshot_metadata({"value": Unsupported()})
