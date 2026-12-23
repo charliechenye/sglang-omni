@@ -10,21 +10,43 @@ import hashlib
 import io
 import itertools
 import json
+import logging
 import os
 import re
 import sys
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 
 import anthropic
 import httpx
+from gateway.browser_observation import (
+    ActionObservation,
+    BrowserHit,
+    BrowserObservationSource,
+    BrowserRead,
+    PageRegistry,
+    browser_completion_evidence,
+    hit_changed,
+    reliable_hit,
+)
 from gateway.click_review import ClickReview, HasExpectedClicks, basic_round
 from gateway.config import settings
+from gateway.observation import (
+    AmbientChanges,
+    CompletionEvidence,
+    Observation,
+    ObservationWindow,
+    VisualSample,
+    WaitOutcome,
+    ambient_changes,
+    grayscale_same,
+    grayscale_thumbnail,
+)
 from gateway.tool_calls import (
     ToolCall,
     ToolCallDelta,
@@ -33,10 +55,12 @@ from gateway.tool_calls import (
     tool_action,
     tool_parameters,
 )
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops
 from playwright.async_api import BrowserContext, ElementHandle
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import JSHandle, Page, Request, async_playwright
+
+logger = logging.getLogger(__name__)
 
 DESKTOP = settings.desktop
 MACOS = DESKTOP and sys.platform == "darwin"
@@ -158,6 +182,7 @@ NOTE_RULE = (
 # The notes on a dense page and the switch after them do not fit in 300.
 LINE_MAX_TOKENS = 600 if NOTES else 300
 SETTLE_S = 0.4
+MIN_SETTLE_S = 0.05
 CLICK_SEQUENCE_HINT = os.environ.get("SGLIVE_CLICK_SEQUENCE_HINT") == "1"
 REPEATED_BATCHES = 3
 REASONING_TOKENS = 2000
@@ -173,6 +198,7 @@ PREFILL = os.environ.get("EXECUTOR_PREFILL", "0") == "1"
 # Note (Jiaxin Deng): one early frame a settle. A second one is still prefilling when the step starts and slows it
 # down whenever the screen has changed again.
 PREFILL_AT_S = 0.125
+FRAME_FRESHNESS_SECONDS = 0.1
 LOADS_TIMEOUT_S = 0.2
 # Note (Jiaxin Deng): a request between two chunks of its prefill is in none of the request counts, only in the tokens.
 LOAD_COUNTS = (
@@ -184,6 +210,9 @@ LOAD_COUNTS = (
 # Note (Jiaxin Deng): with EXECUTOR_PREFILL, the prefill writes its whole reply and a step sending the same request
 # uses it. Only a reply that ended with "stop" counts: the server also sends [DONE] after an error or an abort.
 DRAFT = os.environ.get("EXECUTOR_DRAFT", "0") == "1"
+# Observation changes request a fresh look; they do not establish completion.
+EVENT_DRIVEN = os.environ.get("EXECUTOR_EVENT_DRIVEN", "0") == "1"
+LISTEN_AHEAD = os.environ.get("LISTEN_AHEAD", "0") == "1"
 # A whole card-game turn (five cards, a target each, end turn) fits in one reply.
 MAX_LINES = 12
 BATCH_RULE = (
@@ -566,7 +595,7 @@ class ScreenSample:
 
     @cached_property
     def thumbnail(self) -> Image.Image:
-        return Image.open(io.BytesIO(self.data)).convert("L").resize((128, 80))
+        return grayscale_thumbnail(Image.open(io.BytesIO(self.data)))
 
 
 # On real 1280 px screenshots a counter's digit changed 22 pixels or more by this much, a fading menu bar dot at most 18.
@@ -579,8 +608,7 @@ SMALL_CHANGE_REPEATS = 10
 def looks_same(a: ScreenSample, b: ScreenSample, limit: float = 0.5) -> bool:
     # Note (Jiaxin Deng): games animate their background, so equal bytes never happen; a still game screen
     # differs from the last one by under 0.25 grey levels on average, a real change by 5 or more.
-    difference = ImageChops.difference(a.thumbnail, b.thumbnail)
-    return ImageStat.Stat(difference).mean[0] < limit
+    return grayscale_same(a.thumbnail, b.thumbnail, limit)
 
 
 def small_change(a: ScreenSample, b: ScreenSample) -> str:
@@ -995,6 +1023,39 @@ def changed_under(
     return sum(value > 24 for value in diff) >= 0.01 * len(diff)
 
 
+def target_region_changed(
+    before: bytes,
+    after: bytes,
+    point: tuple[float, float],
+    bounds: tuple[float, float, float, float] | None,
+) -> bool:
+    """Compare the target's local core without including adjacent controls."""
+    old, new = (Image.open(io.BytesIO(shot)).convert("L") for shot in (before, after))
+    if old.size != new.size:
+        return True
+    scale = old.width / VIEWPORT["width"]
+    x, y = point[0] * scale, point[1] * scale
+    left, top, right, bottom = x - 16, y - 16, x + 16, y + 16
+    if bounds is not None:
+        x1, y1, x2, y2 = (value * scale for value in bounds)
+        if x1 <= x < x2 and y1 <= y < y2:
+            left, top = max(left, x1), max(top, y1)
+            right, bottom = min(right, x2), min(bottom, y2)
+    box = tuple(
+        round(value)
+        for value in (
+            max(0, left),
+            max(0, top),
+            min(old.width, right),
+            min(old.height, bottom),
+        )
+    )
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return False
+    diff = ImageChops.difference(old.crop(box), new.crop(box)).tobytes()
+    return sum(value > 24 for value in diff) >= 0.01 * len(diff)
+
+
 def same_target(a: dict, b: dict) -> bool:
     """Whether two actions press the same control: the same name, or clicks within 30 of each other on the 0-1000 grid."""
     names = [
@@ -1031,6 +1092,8 @@ class Tabs:
 
     pages: list[Page]
     index: int = 0
+    tab_generation: int = field(default=0, init=False)
+    observation_pages: PageRegistry = field(default_factory=PageRegistry, init=False)
     # Windows that pages opened since the last look.
     opened: list[Page] = field(default_factory=list, init=False)
     # Windows that have not loaded yet, so they cannot be shown.
@@ -1041,6 +1104,12 @@ class Tabs:
     @property
     def page(self) -> Page:
         return self.pages[self.index]
+
+    def select(self, index: int) -> None:
+        previous = self.page
+        self.index = index
+        if self.page is not previous:
+            self.tab_generation += 1
 
     def watch(self, context: BrowserContext) -> None:
         context.on("page", self.add)
@@ -1081,7 +1150,7 @@ class Tabs:
 
     def follow(self) -> None:
         """Brings a newly opened window to the front and drops the closed ones. Called before the look that the next action is based on, so an action goes to the page that the model saw."""
-        front = self.page
+        previous = front = self.page
         while self.opened:
             page = self.opened.pop(0)
             # A window with no opener to go back to, as from a link with rel=noopener, goes back to the page in front.
@@ -1104,6 +1173,8 @@ class Tabs:
                 else:
                     pass
         self.index = self.pages.index(front)
+        if self.page is not previous:
+            self.tab_generation += 1
 
     async def titles(self) -> list[str]:
         return [await page.title() or page.url for page in self.pages]
@@ -1172,6 +1243,25 @@ def control_key(entry: dict) -> tuple:
     return entry["role"], handle, entry["rect"] if handle is None else None
 
 
+@dataclass(frozen=True)
+class ActionCheck:
+    moved: bool
+    anchor: Observation | None = None
+    hit: BrowserHit | None = None
+    previous_hit: BrowserHit | None = None
+
+
+class ActionPermission(asyncio.Event):
+    def __init__(self) -> None:
+        super().__init__()
+        self.generation = 0
+
+    def clear(self) -> None:
+        if self.is_set():
+            self.generation += 1
+        super().clear()
+
+
 @dataclass
 class Executor:
     base_url: str
@@ -1183,7 +1273,7 @@ class Executor:
     clarifications: list[tuple[str, str]] = field(default_factory=list, init=False)
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
     # Cleared while the user is speaking: user input has priority, so no action starts until it is routed.
-    may_act: asyncio.Event = field(default_factory=asyncio.Event)
+    may_act: ActionPermission = field(default_factory=ActionPermission)
     metrics: list[StepMetric] = field(default_factory=list)
     # The controls of the window in front at the last screenshot; "click #N" refers to this list.
     table: list[dict] = field(default_factory=list)
@@ -1216,6 +1306,11 @@ class Executor:
     key_variable: str = "EXECUTOR_API_KEY"
     # A reasoning model's effort level; its thinking comes out of the same max_tokens budget.
     reasoning: str | None = None
+    action_revision: int = field(default=0, init=False)
+    observation_source: BrowserObservationSource | None = field(
+        default=None, init=False
+    )
+    observation_window: ObservationWindow | None = field(default=None, init=False)
     # The thinking behind the current step's tool calls.
     thinking: str = ""
     # Whether the current step used the reply its prefill drafted; None when drafting is off.
@@ -1302,14 +1397,60 @@ class Executor:
         late = True
         return sent
 
-    async def screenshot(self) -> bytes:
+    @asynccontextmanager
+    async def observing(self):
+        """Observe browser line mode only, with prefill and listen-ahead disabled."""
+        if not EVENT_DRIVEN:
+            yield
+            return
+        restrictions = []
+        if DESKTOP:
+            restrictions.append("DESKTOP=1")
+        if STYLE != "line":
+            restrictions.append(f"EXECUTOR_STYLE={STYLE}")
+        if PREFILL:
+            restrictions.append("EXECUTOR_PREFILL=1")
+        if LISTEN_AHEAD:
+            restrictions.append("LISTEN_AHEAD=1")
+        if self.drafted is not None:
+            restrictions.append("active draft")
+        if restrictions:
+            logger.warning(
+                f"Event-driven observation disabled for this task: {', '.join(restrictions)}"
+            )
+            yield
+            return
+        source = BrowserObservationSource(self.tabs, self.tabs.observation_pages)
+        self.observation_source = source
+        self.observation_window = ObservationWindow(source)
+        try:
+            yield
+        finally:
+            source.close()
+            self.observation_source = None
+            self.observation_window = None
+
+    async def physical_screenshot(
+        self, timeout: int | None, evidence: bool
+    ) -> tuple[bytes, VisualSample | None]:
+        options = {"type": "jpeg", "quality": 70}
+        if timeout is not None:
+            options["timeout"] = timeout
+        source = self.observation_source
+        if source is None:
+            return await self.page.screenshot(**options), None
+        return await source.capture_jpeg(options, evidence)
+
+    async def capture_screen(
+        self, evidence: bool = False
+    ) -> tuple[bytes, VisualSample | None]:
         if MACOS:
-            return await self.page.screenshot()
+            return await self.page.screenshot(), None
         # A capture that lands in the middle of a navigation fails; the page is capturable again shortly after.
         for _ in range(10):
             try:
                 await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
-                return await self.page.screenshot(type="jpeg", quality=70, timeout=2000)
+                return await self.physical_screenshot(2000, evidence)
             except PlaywrightError:
                 if self.page.is_closed():
                     self.tabs.follow()
@@ -1319,7 +1460,11 @@ class Executor:
             self.load_stopped = True
         else:
             pass
-        return await self.page.screenshot(type="jpeg", quality=70)
+        return await self.physical_screenshot(None, evidence)
+
+    async def screenshot(self) -> bytes:
+        screenshot, _ = await self.capture_screen()
+        return screenshot
 
     async def ask_tools_model(
         self, client: httpx.AsyncClient, task: str, outcome: str, image: str
@@ -1990,20 +2135,34 @@ class Executor:
         return await self.held(LAYOUT_JS)
 
     async def place(
-        self, layout: JSHandle | None, points: list, eased: bool
-    ) -> bool | None:
-        """Whether the controls the model aimed at are in place: False if one is elsewhere or another one by now, as a row
-        of a list looks the same when the rows move up; None if there is nothing to tell by, and the pixels decide.
-        """
+        self,
+        layout: JSHandle | None,
+        points: list,
+        eased: bool,
+        hit_points: list[tuple[float, float]] | None = None,
+    ) -> tuple[bool | None, BrowserRead | None]:
+        """Check placement, optionally collecting observation evidence in the same page read."""
+        source = self.observation_source
         if layout is None:
-            return None
+            reading = (
+                await source.read(hit_points, timeout=0.1)
+                if source is not None and hit_points is not None
+                else None
+            )
+            return None, reading
         try:
-            return await self.answered(
-                self.page.evaluate(IN_PLACE_JS, [layout, points, eased])
+            if source is None or hit_points is None:
+                return (
+                    await self.answered(
+                        self.page.evaluate(IN_PLACE_JS, [layout, points, eased])
+                    ),
+                    None,
+                )
+            return await source.place_with_observation(
+                IN_PLACE_JS, layout, points, eased, hit_points
             )
         except PlaywrightError:
-            # The layout went away with its page.
-            return None
+            return None, None
 
     def listed_place(self, action: dict, target) -> bool | None:
         """Whether the listed control a macOS action was aimed at by coordinates is in place; None if it aimed at none."""
@@ -2023,36 +2182,139 @@ class Executor:
         return bool(self.page.in_place(target, control, action))
 
     async def moved_on(
-        self, shot: bytes, action: dict, target, focused, layout, aim, again, acted
-    ) -> bool:
-        """Whether the page has changed where the action lands since shot, or since focused had the focus.
-        again: the step before was skipped. acted: the reply has done actions before this one.
-        """
+        self,
+        shot: bytes,
+        action: dict,
+        target,
+        focused,
+        layout,
+        aim,
+        again,
+        acted,
+        decision: Observation | None = None,
+        previous_click: ActionObservation | None = None,
+        decision_shot: bytes | None = None,
+        recheck: bool = True,
+    ) -> ActionCheck:
+        """Check the existing target and focus guards, repeating after a hold."""
         points = [self.pixel(action)] if "x" in action else []
         if action["action"] == "drag":
             points.append(self.pixel({"x": action["to_x"], "y": action["to_y"]}))
-        # 96 points of the display: its screenshot is 1280 px wide whatever its size, so text on a large one is tiny.
         box_px = 96 * self.image_size[0] / target.size[0] if MACOS else 96
+        source = self.observation_source
         while True:
+            if (
+                source is not None
+                and decision is not None
+                and source.current_surface() != decision.surface
+            ):
+                return ActionCheck(True)
+            visual = reading = None
             if not points:
-                moved = await self.left_field(focused)
+                if source is not None and (
+                    previous_click is not None or action["action"] == "enter"
+                ):
+                    reading = await source.read(
+                        [previous_click.point] if previous_click else [], timeout=0.1
+                    )
+                    if self.stopped.is_set() or (
+                        decision is not None
+                        and source.current_surface() != decision.surface
+                    ):
+                        return ActionCheck(True)
+                if source is not None and decision is not None:
+                    if not await source.verify_surface(decision.surface):
+                        return ActionCheck(True)
+                moved = await self.left_field(focused) if recheck else False
+                if source is not None and decision is not None:
+                    if source.navigation_pending(decision.surface):
+                        if not await source.verify_surface(decision.surface):
+                            return ActionCheck(True)
+                        if recheck:
+                            moved |= await self.left_field(focused)
             else:
-                fresh = await (
-                    self.page.screenshot(target=target) if MACOS else self.screenshot()
+                if source is not None:
+                    fresh, visual = await self.capture_screen(
+                        action["action"] in ("click", "double_click", "drag")
+                    )
+                    if visual is not None and action["action"] == "click":
+                        visual = replace(visual, jpeg=fresh)
+                else:
+                    fresh = await (
+                        self.page.screenshot(target=target)
+                        if MACOS
+                        else self.screenshot()
+                    )
+                hit_points = (
+                    list(points)
+                    if source is not None
+                    and (
+                        action["action"] in ("click", "double_click", "drag")
+                        or previous_click is not None
+                    )
+                    else None
                 )
-                changed = any(changed_under(shot, fresh, p, box_px) for p in points)
+                if previous_click is not None and hit_points is not None:
+                    hit_points.append(previous_click.point)
                 if MACOS:
                     place = self.listed_place(action, target)
                 else:
-                    place = await self.place(
-                        layout, list(zip([aim, *points[1:]], points)), again or acted
+                    place, reading = await self.place(
+                        layout,
+                        list(zip([aim, *points[1:]], points)),
+                        again or acted,
+                        hit_points,
                     )
-                # A control that never stops moving would be skipped at every look. On the look after a skip, pixels
-                # that change around a control that is itself in place are its animation.
-                moved = place is False or (changed and not (again and place))
+                strict_changed = legacy_changed = False
+                for index, point in enumerate(points):
+                    hit = (
+                        reading.hits[index]
+                        if reading and hit_points and index < len(points)
+                        else None
+                    )
+                    visual_only = (hit is not None and hit.kind in ("", "visual")) or (
+                        place is None and not reliable_hit(hit)
+                    )
+                    if (
+                        source is not None
+                        and acted
+                        and decision_shot is not None
+                        and visual_only
+                    ):
+                        strict_changed |= target_region_changed(
+                            decision_shot, fresh, point, hit.bounds if hit else None
+                        )
+                    legacy_changed |= changed_under(shot, fresh, point, box_px)
+                moved = (
+                    place is False
+                    or strict_changed
+                    or (legacy_changed and not (again and place))
+                )
+            if (
+                source is not None
+                and decision is not None
+                and source.current_surface() != decision.surface
+            ):
+                return ActionCheck(True)
+            if source is not None and decision is not None and points:
+                if not await source.verify_surface(decision.surface):
+                    return ActionCheck(True)
             if self.may_act.is_set():
-                return moved
-            # The user began to speak during the check: hold the action, then look at the page as it is by now.
+                semantic = reading.semantic if reading else None
+                anchor = (
+                    Observation(decision.surface, semantic, visual)
+                    if decision is not None
+                    else None
+                )
+                hit = reading.hits[0] if points and reading and reading.hits else None
+                previous_hit = (
+                    reading.hits[-1]
+                    if previous_click and reading and reading.hits
+                    else None
+                )
+                return ActionCheck(moved, anchor, hit, previous_hit)
+            if self.stopped.is_set():
+                return ActionCheck(True)
             await self.may_act.wait()
 
     def pixel(self, action: dict) -> tuple[float, float]:
@@ -2075,8 +2337,16 @@ class Executor:
             # The click may have started a navigation; the new page has no mark to clear or place.
             pass
 
-    async def execute(self, action: dict) -> None:
+    async def execute(
+        self,
+        action: dict,
+        *,
+        wait_anchor: Observation | None = None,
+        wait_min_delay: float = 0.12,
+    ) -> WaitOutcome | None:
         kind = action["action"]
+        if kind != "wait":
+            self.action_revision += 1
         if CLICK_MARK:
             await self.mark(None)
         if kind == "goto":
@@ -2184,7 +2454,7 @@ class Executor:
                 normalize_shortcut(action["key"], desktop=DESKTOP)
             )
         elif kind == "wait":
-            await self.wait_still()
+            return await self.wait_still(wait_anchor, min_delay=wait_min_delay)
         elif kind == "open_app":
             await self.page.open_app(action["name"])
         elif kind == "tab":
@@ -2192,13 +2462,24 @@ class Executor:
                 raise PlaywrightError(
                     f"no tab {action['index']}; {await self.tabs.describe()}"
                 )
-            self.tabs.index = action["index"] - 1
+            self.tabs.select(action["index"] - 1)
             await self.page.bring_to_front()
         else:
             raise ValueError(f"unknown action {kind}")
 
-    async def wait_still(self) -> None:
-        """Waits until the screen stops moving (the opponent's turn is over), between 0.5 s and 3 s."""
+    async def wait_still(
+        self, anchor: Observation | None = None, *, min_delay: float = 0.12
+    ) -> WaitOutcome | None:
+        """Wait for a browser or desktop scene to settle."""
+        if self.observation_window is not None and anchor is not None:
+            entered = time.monotonic()
+            return await self.observation_window.wait_for_change(
+                anchor,
+                not_before=entered,
+                deadline=entered + 1.5,
+                min_delay=min_delay,
+                purpose="wait",
+            )
         if not DESKTOP:
             await asyncio.sleep(1.5)
             return
@@ -2230,11 +2511,17 @@ class Executor:
         clicked_at: tuple[int, int] | None,
         last_batch: Sequence[tuple[int, int]],
         repetitions: int,
+        *,
+        observed_wait: bool = False,
     ) -> str:
         """no_effect's note, naming the focused text field when the no-effect click landed on it."""
         if self.load_stopped and history:
             return STOPPED_NOTE
         note = no_effect(sample, previous, history)
+        if observed_wait and note == "NOTHING HAPPENED: it is your move":
+            note = ""
+        else:
+            pass
         if note and not DESKTOP and self.tabs.opening:
             return note.split(":")[0] + OPENING_NOTE
         if (
@@ -2264,8 +2551,26 @@ class Executor:
         clicked_at: tuple[int, int] | None,
         last_batch: Sequence[tuple[int, int]] = (),
         repetitions: int = 0,
-    ) -> None:
+        *,
+        anchor: Observation | None = None,
+        not_before: float | None = None,
+        ambient: AmbientChanges = AmbientChanges(),
+        completion_evidence: CompletionEvidence | None = None,
+    ) -> WaitOutcome | None:
         """Waits SETTLE_S after a pointer action or browser submission, prefilling an early frame meanwhile."""
+        if (
+            self.observation_window is not None
+            and anchor is not None
+            and not_before is not None
+        ):
+            return await self.observation_window.wait_for_change(
+                anchor,
+                not_before=not_before,
+                deadline=not_before + SETTLE_S,
+                min_delay=MIN_SETTLE_S,
+                ambient=ambient,
+                completion_evidence=completion_evidence,
+            )
         deadline = time.perf_counter() + SETTLE_S
         if self.prefill:
             await asyncio.sleep(PREFILL_AT_S)
@@ -2285,6 +2590,11 @@ class Executor:
     async def run(self, task: str) -> str | None:
         """Runs until done, the step cap, or cancellation. The caller cancels this coroutine to interrupt."""
         dispatched = 0
+        observed_wait_history_index: int | None = None
+        pending_frame: (
+            tuple[VisualSample, int, int, CompletionEvidence | None, float | None]
+            | None
+        ) = None
         pattern: list[tuple[int, int, str | tuple]] = []
         click_context = None
         self.expected_clicks = ()
@@ -2313,8 +2623,16 @@ class Executor:
             client_context = nullcontext(self.http)
         else:
             client_context = httpx.AsyncClient(timeout=60)
-        async with client_context as client, self.prefilling(client), self.reading():
+        async with (
+            client_context as client,
+            self.prefilling(client),
+            self.reading(),
+            self.observing(),
+        ):
             needs_settle = False
+            settle_anchor = dispatch_at = None
+            settle_ambient = AmbientChanges()
+            settle_evidence: CompletionEvidence | None = None
             skipped_step, skips = None, 0
             for step in range(MAX_STEPS):
                 if step and self.may_act.is_set():
@@ -2332,14 +2650,51 @@ class Executor:
                     else []
                 )
                 if needs_settle:
-                    await self.settle(
-                        task,
-                        screen_history,
-                        previous_shot,
-                        clicked_at,
-                        last_batch,
-                        repetitions,
-                    )
+                    if self.observation_window is not None:
+                        anchor, not_before = settle_anchor, dispatch_at
+                        settle_anchor = dispatch_at = None
+                        ambient = settle_ambient
+                        completion_evidence, settle_evidence = settle_evidence, None
+                        settle_ambient = AmbientChanges()
+                        needs_settle = False
+                        stamp = (
+                            (self.may_act.generation, self.action_revision)
+                            if anchor is not None and not_before is not None
+                            else None
+                        )
+                        settled = await self.settle(
+                            task,
+                            screen_history,
+                            previous_shot,
+                            clicked_at,
+                            last_batch,
+                            repetitions,
+                            anchor=anchor,
+                            not_before=not_before,
+                            ambient=ambient,
+                            completion_evidence=completion_evidence,
+                        )
+                        if (
+                            stamp is not None
+                            and settled is not None
+                            and settled.reason == "visual"
+                            and settled.visual
+                        ):
+                            pending_frame = (
+                                settled.visual,
+                                *stamp,
+                                completion_evidence,
+                                not_before + SETTLE_S,
+                            )
+                    else:
+                        await self.settle(
+                            task,
+                            screen_history,
+                            previous_shot,
+                            clicked_at,
+                            last_batch,
+                            repetitions,
+                        )
                 if not DESKTOP:
                     self.tabs.follow()
                 else:
@@ -2355,6 +2710,8 @@ class Executor:
                     raise PlaywrightError(
                         "The front window is on no display; action cancelled"
                     )
+                decision = None
+                action_progress = False
                 if MACOS:
                     await self.page.page_ready(fence)
                 focus = self.page.focus(fence) if MACOS else None
@@ -2413,7 +2770,82 @@ class Executor:
                     else:
                         self.table = controls
                 else:
-                    shot = await self.screenshot()
+                    source = self.observation_source
+                    frame, pending_frame = pending_frame, None
+                    settle_deadline = frame[4] if frame is not None else None
+                    if source is not None:
+                        initial_surface = source.current_surface()
+                        surface = await source.prepare_surface()
+                        if surface is None:
+                            frame = None
+                            if source.current_surface() == initial_surface:
+                                if await self.stop_loading():
+                                    self.load_stopped = True
+                                else:
+                                    pass
+                            surface = await source.prepare_surface()
+                        if surface is None:
+                            source.close()
+                            self.observation_source = None
+                            self.observation_window = None
+                            source = None
+                            settle_anchor = dispatch_at = settle_evidence = None
+                            settle_ambient = AmbientChanges()
+                            frame = pending_frame = None
+                    frame_is_valid = False
+                    if source is not None:
+
+                        def reusable() -> bool:
+                            return (
+                                frame is not None
+                                and frame[0].jpeg is not None
+                                and frame[0].surface == surface
+                                and frame[1:3]
+                                == (self.may_act.generation, self.action_revision)
+                                and self.may_act.is_set()
+                                and 0
+                                <= time.monotonic() - frame[0].started_at
+                                <= FRAME_FRESHNESS_SECONDS
+                                and source.current_surface() == surface
+                            )
+
+                        if reusable():
+                            semantic = await source.sample_semantic()
+                            frame_is_valid = (
+                                reusable()
+                                and await source.verify_surface(surface)
+                                and reusable()
+                                and (
+                                    frame[3] is None
+                                    or frame[3](
+                                        Observation(surface, semantic, frame[0])
+                                    )
+                                )
+                            )
+                        else:
+                            pass
+                    if frame_is_valid:
+                        action_progress = frame[3] is not None
+                        visual = frame[0]
+                        shot = visual.jpeg
+                    else:
+                        if settle_deadline is not None:
+                            await asyncio.sleep(
+                                max(0, settle_deadline - time.monotonic())
+                            )
+                        else:
+                            pass
+                        if source is not None:
+                            shot, visual = await self.capture_screen(True)
+                            semantic = await source.sample_semantic()
+                        else:
+                            shot = await self.screenshot()
+                    if source is not None:
+                        if not await source.verify_surface(surface):
+                            continue
+                        decision = Observation(surface, semantic, visual)
+                        if self.observation_window is not None:
+                            self.observation_window.latest = decision
                 if (
                     self.click_count
                     and dispatched
@@ -2437,6 +2869,11 @@ class Executor:
                 await self.release()
                 focused = self.read_focus()
                 layout = None if DESKTOP else await self.laid_out()
+                if (
+                    decision is not None
+                    and self.observation_source.current_surface() != decision.surface
+                ):
+                    continue
                 if DUMP_DIR:
                     self.dump_index = next(DUMP_COUNTER)
                     Path(DUMP_DIR, f"{self.dump_index:04d}.jpg").write_bytes(shot)
@@ -2449,7 +2886,7 @@ class Executor:
                 if fence != last_fence:
                     repetitions = 0
                 last_fence = fence
-                if note := await self.screen_note(
+                note = await self.screen_note(
                     sample,
                     previous_shot,
                     screen_history,
@@ -2457,7 +2894,12 @@ class Executor:
                     last_batch,
                     # A held proposal adds no action. The last round already has its count.
                     0 if review and review.proposal else repetitions,
-                ):
+                    observed_wait=(
+                        observed_wait_history_index is not None
+                        and observed_wait_history_index == last_screen_history_index
+                    ),
+                )
+                if note:
                     assert last_screen_history_index is not None
                     screen_action = history[last_screen_history_index]
                     history[last_screen_history_index] += "   " + note
@@ -2580,10 +3022,10 @@ class Executor:
                     return None
                 # Read with the screenshot: a click earlier in the reply may have replaced the page the note is about.
                 if NOTES:
-                    left_page, left_label = noted_page, label
-                    title = await self.page.title() or self.page.url
                     # Two pages or windows often share a title, so it only labels the note.
                     if DESKTOP:
+                        left_page, left_label = noted_page, label
+                        title = await self.page.title() or self.page.url
                         window = fence.window if MACOS else fence
                         clicked_since = any(
                             metric.action["action"] in ("click", "double_click")
@@ -2599,18 +3041,44 @@ class Executor:
                         ):
                             noted_page = (window, title)
                         label = title
+
+                        if (
+                            left_page not in (None, noted_page)
+                            and left_page not in self.noted
+                        ):
+                            # A click or a shortcut that switches windows is only seen afterwards, too late to hold it.
+                            self.noted.add(left_page)
+                            self.unnoted[left_page] = left_label
                     else:
                         # A link to a section only changes the fragment.
-                        noted_page = (self.page, self.page.url.partition("#")[0])
-                        label = f"tab {self.tabs.index + 1}: {title}"
-                    if (
-                        DESKTOP
-                        and left_page not in (None, noted_page)
-                        and left_page not in self.noted
-                    ):
-                        # A click or a shortcut that switches windows is only seen afterwards, too late to hold it.
-                        self.noted.add(left_page)
-                        self.unnoted[left_page] = left_label
+                        note_page = self.page
+                        noted_page = (
+                            note_page,
+                            note_page.url.partition("#")[0],
+                        )
+                        tab_index = self.tabs.index
+                        label = (
+                            f"tab {tab_index + 1}: "
+                            f"{await note_page.title() or note_page.url}"
+                        )
+
+                if (
+                    decision is not None
+                    and not await self.observation_source.verify_surface(
+                        decision.surface
+                    )
+                ):
+                    continue
+
+                if decision is not None:
+                    self.observation_window.record_decision(
+                        decision, action_progress=action_progress
+                    )
+                else:
+                    pass
+
+                decision_shot = shot
+                previous_click = None
                 started = time.perf_counter()
                 prefilled = (
                     await self.prefill.claim(
@@ -2860,8 +3328,15 @@ class Executor:
                             )
                             break
                         aim = self.pixel(action) if "x" in action else None
+                        scope_changed = (
+                            decision is not None
+                            and not await self.observation_source.verify_surface(
+                                decision.surface
+                            )
+                        )
                         if (
-                            not DESKTOP
+                            not scope_changed
+                            and not DESKTOP
                             and action["action"] in ("click", "double_click")
                             and "x" in action
                         ):
@@ -2936,46 +3411,86 @@ class Executor:
                             ) or presses_focused(action)
                             recheck = not DESKTOP and (aimed or typed)
                         fresh_look = skipped_step == step - 1
-                        if recheck and aimed and len(results) > communication_results:
+                        if (
+                            not scope_changed
+                            and recheck
+                            and aimed
+                            and len(results) > communication_results
+                        ):
                             # This reply's earlier actions have redrawn the page themselves.
                             shot = await self.screenshot()
-                        try:
-                            if not await self.allowed(action, fence, focus):
-                                return None
-                        except PlaywrightError:
-                            # Nothing was done yet, so look once more before giving the request up.
-                            if skipped_step == step - 1:
-                                raise
-                            skipped_step = step
-                            history.append(
-                                f"SKIPPED: the window or the keyboard focus {changed}"
+                        if (
+                            decision is not None
+                            and not await self.observation_source.verify_surface(
+                                decision.surface
                             )
-                            results.append(history[-1])
-                            await self.emit(
-                                {
-                                    "type": "action_feedback",
-                                    "action_id": action_id,
-                                    "action": action,
-                                    "status": "skipped",
-                                    "message": history[-1],
-                                }
-                            )
-                            break
-                        moved = recheck and await self.moved_on(
-                            shot,
-                            action,
-                            fence,
-                            focused,
-                            layout,
-                            aim,
-                            fresh_look,
-                            len(results) > communication_results,
+                        ):
+                            scope_changed = True
+                        if scope_changed:
+                            check = ActionCheck(True)
+                        else:
+                            try:
+                                if not await self.allowed(action, fence, focus):
+                                    return None
+                            except PlaywrightError:
+                                if skipped_step == step - 1:
+                                    raise
+                                skipped_step = step
+                                history.append(
+                                    f"SKIPPED: the window or the keyboard focus {changed}"
+                                )
+                                results.append(history[-1])
+                                await self.emit(
+                                    {
+                                        "type": "action_feedback",
+                                        "action_id": action_id,
+                                        "action": action,
+                                        "status": "skipped",
+                                        "message": history[-1],
+                                    }
+                                )
+                                break
+                            if recheck or decision is not None:
+                                check = await self.moved_on(
+                                    shot,
+                                    action,
+                                    fence,
+                                    focused,
+                                    layout,
+                                    aim,
+                                    fresh_look,
+                                    len(results) > communication_results,
+                                    decision,
+                                    (
+                                        previous_click
+                                        if action["action"]
+                                        not in ("wait", "goto", "tab", "done", "ignore")
+                                        else None
+                                    ),
+                                    decision_shot,
+                                    recheck,
+                                )
+                            else:
+                                check = ActionCheck(False)
+                        moved = check.moved or hit_changed(
+                            previous_click.hit if previous_click else None,
+                            check.previous_hit,
                         )
                         if MACOS and aimed and not pressed and not recheck:
                             moved = self.listed_place(action, fence) is False
-                        else:
-                            pass
+                        if (
+                            decision is not None
+                            and self.observation_source.current_surface()
+                            != decision.surface
+                        ):
+                            moved = True
                         if self.stopped.is_set():
+                            if (
+                                decision is not None
+                                and self.irreversible
+                                and self.irreversible[-1] is action
+                            ):
+                                self.irreversible.pop()
                             return None
                         if moved:
                             # The step was planned on a screenshot the page no longer matches where it would click.
@@ -3001,11 +3516,24 @@ class Executor:
                                 }
                             )
                             break
+                        action_ambient = (
+                            ambient_changes(decision, check.anchor)
+                            if decision is not None
+                            and check.anchor is not None
+                            and len(results) == communication_results
+                            else AmbientChanges()
+                        )
+                        if self.observation_window is not None:
+                            settle_anchor = dispatch_at = None
+                            settle_ambient = AmbientChanges()
+                            settle_evidence = None
                         started = time.perf_counter()
                         clicked_at = None
                         status = "succeeded"
                         message = ""
                         execution_method = None
+                        wait_outcome = None
+                        wait_stamp = None
                         try:
                             clicked = action["action"] in (
                                 "click",
@@ -3047,7 +3575,27 @@ class Executor:
                                 focus = self.page.focus(fence)
                             else:
                                 async with released_on_cancel(self.page):
-                                    await self.execute(action)
+                                    if (
+                                        action["action"] == "wait"
+                                        and len(results) == communication_results
+                                        and decision is not None
+                                        and self.observation_source.current_surface()
+                                        == decision.surface
+                                        and await self.observation_source.verify_surface(
+                                            decision.surface
+                                        )
+                                    ):
+                                        wait_stamp = (
+                                            self.may_act.generation,
+                                            self.action_revision,
+                                        )
+                                        wait_outcome = await self.execute(
+                                            action,
+                                            wait_anchor=decision,
+                                        )
+                                    else:
+                                        await self.execute(action)
+                            action_completed_at = time.monotonic()
                             if any(done is action for done in self.irreversible):
                                 # Note (Jiaxin Deng): one mail went out five times, as nothing told the model the first send
                                 # had worked. Worded without "done", which made it confirm with a bare done.
@@ -3082,8 +3630,17 @@ class Executor:
                         last_screen_tool_id = (
                             call["id"] if isinstance(call, dict) else None
                         )
+                        observed_wait_history_index = (
+                            last_screen_history_index
+                            if status == "succeeded"
+                            and wait_stamp is not None
+                            and isinstance(wait_outcome, WaitOutcome)
+                            else None
+                        )
                         exec_ms = (time.perf_counter() - started) * 1000
                         focused = self.read_focus()
+                        cut_stream = False
+                        previous_click = None
                         metric = StepMetric(
                             step,
                             model_ms,
@@ -3175,10 +3732,71 @@ class Executor:
                                 pass
                         else:
                             pass
+                        if status == "succeeded" and decision is not None:
+                            if needs_settle and check.anchor is not None:
+                                settle_anchor = check.anchor
+                                dispatch_at = action_completed_at
+                                settle_ambient = action_ambient
+                                settle_evidence = browser_completion_evidence(
+                                    action,
+                                    check.anchor,
+                                    check.hit,
+                                    self.pixel(action) if "x" in action else (0.0, 0.0),
+                                    target_region_changed,
+                                )
+                            if action["action"] in (
+                                "click",
+                                "double_click",
+                            ) and reliable_hit(check.hit):
+                                previous_click = ActionObservation(
+                                    self.pixel(action), check.hit
+                                )
+                            cut_stream = (
+                                self.observation_source.current_surface()
+                                != decision.surface
+                            )
+                        if (
+                            status == "succeeded"
+                            and wait_stamp is not None
+                            and wait_outcome is not None
+                            and wait_outcome.reason == "visual"
+                            and wait_outcome.visual is not None
+                        ):
+                            pending_frame = (
+                                wait_outcome.visual,
+                                *wait_stamp,
+                                None,
+                                None,
+                            )
+                        else:
+                            pass
+                        if previous_click is not None and not cut_stream:
+                            if (
+                                self.observation_source.current_surface()
+                                != decision.surface
+                            ):
+                                cut_stream = True
+                            else:
+                                post = await self.observation_source.read(
+                                    [previous_click.point], timeout=0.1
+                                )
+                                if post is not None:
+                                    self.observation_window.publish(post.semantic)
+                                    cut_stream = hit_changed(
+                                        previous_click.hit,
+                                        post.hits[0] if post.hits else None,
+                                    )
+                                if (
+                                    self.observation_source.current_surface()
+                                    != decision.surface
+                                ):
+                                    cut_stream = True
                         started = time.perf_counter()
                         # A failed call ends the step too: the calls after it were planned on its success.
-                        if action["action"] in ENDS_STEP or any(
-                            word in history[-1] for word in ("FAILED", "UNSURE")
+                        if (
+                            cut_stream
+                            or action["action"] in ENDS_STEP
+                            or any(word in history[-1] for word in ("FAILED", "UNSURE"))
                         ):
                             break
                 if pending_question is not None:

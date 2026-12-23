@@ -36,6 +36,7 @@ def run_script(
     requested_clicks: int | None = None,
     group_width: int = 1,
     on_request=None,
+    settle_seconds: float = 0,
 ) -> None:
     """Runs one request whose model turns are replies, then check(page, runner, answer, texts)."""
     texts: list[str] = []
@@ -48,7 +49,7 @@ def run_script(
         yield replies[len(texts) - 1] if len(texts) <= len(replies) else "done"
 
     monkeypatch.setattr(Executor, "deltas", deltas)
-    monkeypatch.setattr(executor, "SETTLE_S", 0)
+    monkeypatch.setattr(executor, "SETTLE_S", settle_seconds)
 
     async def run() -> None:
         async with async_playwright() as playwright:
@@ -655,13 +656,37 @@ def test_changed_group_drops_the_count(
     )
 
 
-@pytest.mark.parametrize("total", [3, 7])
-@pytest.mark.parametrize("change", ["done", "skipped", "counter", "url"])
-def test_explicit_total_counts_only_dispatched_clicks(monkeypatch, total, change):
+@pytest.mark.parametrize(
+    "event_driven,total,change",
+    [
+        (False, 3, "done"),
+        (False, 3, "skipped"),
+        (False, 3, "counter"),
+        (False, 3, "url"),
+        (False, 7, "done"),
+        (False, 7, "skipped"),
+        (False, 7, "counter"),
+        (False, 7, "url"),
+        (True, 3, "skipped"),
+        (True, 3, "counter"),
+        (True, 7, "url"),
+    ],
+)
+def test_explicit_total_counts_only_dispatched_clicks(
+    monkeypatch, total, change, event_driven
+):
+    monkeypatch.setattr(executor, "EVENT_DRIVEN", event_driven)
+    monkeypatch.setattr(executor, "PREFILL", False)
+    monkeypatch.setattr(executor, "LISTEN_AHEAD", False)
     if change == "skipped":
         # One proposal is stale after the first successful click.
         monkeypatch.setattr(
-            Executor, "moved_on", AsyncMock(side_effect=[False, True] + [False] * 8)
+            Executor,
+            "moved_on",
+            AsyncMock(
+                side_effect=[executor.ActionCheck(False), executor.ActionCheck(True)]
+                + [executor.ActionCheck(False)] * 8
+            ),
         )
     content = """<button style="position:absolute;inset:0">Pad</button>
     <script>window.presses=0;document.querySelector("button").onclick=function(){
@@ -686,7 +711,14 @@ def test_explicit_total_counts_only_dispatched_clicks(monkeypatch, total, change
         if change == "url":
             assert page.url.endswith(f"#step{total}")
 
-    run_script(monkeypatch, [reply] * 9, check, content, requested_clicks=total)
+    run_script(
+        monkeypatch,
+        [reply] * 9,
+        check,
+        content,
+        requested_clicks=total,
+        settle_seconds=0.12 if event_driven else 0,
+    )
 
 
 @pytest.mark.parametrize("error", [executor.Unanswered, PlaywrightError])
@@ -707,7 +739,12 @@ def test_skipped_click_does_not_advance_a_partial_group(monkeypatch):
     monkeypatch.setattr(
         Executor,
         "moved_on",
-        AsyncMock(side_effect=[False, True, False, False, False, False]),
+        AsyncMock(
+            side_effect=[
+                executor.ActionCheck(value)
+                for value in (False, True, False, False, False, False)
+            ]
+        ),
     )
     first, second = "click 250 500 Left\n", "click 750 500 Right\n"
 
@@ -1794,13 +1831,22 @@ def test_click_mark_stays_until_the_next_action(
 
 
 @pytest.mark.parametrize("rounds,changed", [(2, False), (3, False), (3, True)])
+@pytest.mark.parametrize("event_driven", [False, True])
 @pytest.mark.parametrize("repeat", [False, True])
-def test_review_counts_only_dispatched_rounds(monkeypatch, repeat, rounds, changed):
+def test_review_counts_only_dispatched_rounds(
+    monkeypatch, repeat, rounds, changed, event_driven
+):
     """Holding a proposal must not duplicate feedback or reset the dispatched count."""
     monkeypatch.setattr(executor, "CLICK_SEQUENCE_HINT", True)
     monkeypatch.setattr(executor, "REVIEW_REPEAT", True)
+    monkeypatch.setattr(executor, "EVENT_DRIVEN", event_driven)
+    monkeypatch.setattr(executor, "PREFILL", False)
+    monkeypatch.setattr(executor, "LISTEN_AHEAD", False)
     pair = "click 250 500 A\nclick 750 500 B\n"
     html = "<script>window.n = 0; document.onclick = () => document.title = String(++n)</script>"
+    html += """<style>button{position:absolute;top:48%;width:100px;height:40px;background:white}</style>
+    <button style="left:calc(25% - 50px)">A</button>
+    <button style="left:calc(75% - 50px)">B</button>"""
 
     if changed:
         html += "<script>document.addEventListener('click', () => document.body.style.background='blue')</script>"
@@ -1822,7 +1868,11 @@ def test_review_counts_only_dispatched_rounds(monkeypatch, repeat, rounds, chang
 
     replacement = pair if repeat else "done checked"
     run_script(
-        monkeypatch, [pair * rounds, pair, replacement, "done checked"], check, html
+        monkeypatch,
+        [pair * rounds, pair, replacement, "done checked"],
+        check,
+        html,
+        settle_seconds=0.12,
     )
 
 
@@ -2068,7 +2118,7 @@ def test_mac_table_refresh_and_window_change(monkeypatch, switch_window):
     actor = Executor("", "local", Tabs([page]), AsyncMock(), AsyncMock())
     actor.may_act.set()
     actor.allowed = AsyncMock(return_value=True)
-    actor.moved_on = AsyncMock(return_value=False)
+    actor.moved_on = AsyncMock(return_value=executor.ActionCheck(False))
     asyncio.run(actor.run("repeat"))
     assert page.act.await_count == 10
     assert ("BATCH COUNT: 3" in prompts[3]) == (not switch_window)
@@ -2104,7 +2154,7 @@ def test_the_first_look_at_a_browser_lists_its_page(monkeypatch):
     actor = Executor("", "local", Tabs([page]), AsyncMock(), AsyncMock())
     actor.may_act.set()
     actor.allowed = AsyncMock(return_value=True)
-    actor.moved_on = AsyncMock(return_value=False)
+    actor.moved_on = AsyncMock(return_value=executor.ActionCheck(False))
     asyncio.run(actor.run("type hello"))
     assert "Green" in prompts[0]
     assert actor.allowed.await_args_list[0].args[2] == "field"

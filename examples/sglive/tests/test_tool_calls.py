@@ -691,6 +691,7 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
         gateway = server.Gateway()
         pages = [AsyncMock(), AsyncMock()]
         gateway.tabs = Tabs(pages)
+        initial_generation = gateway.tabs.tab_generation
         gateway.task_target = (None, None)
         gateway.executor = MagicMock()
         gateway.executor.allowed = AsyncMock(return_value=True)
@@ -706,12 +707,16 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
                             )
                         self.assertEqual(gateway.tabs.index, 0)
                         self.assertEqual(
+                            gateway.tabs.tab_generation, initial_generation
+                        )
+                        self.assertEqual(
                             gateway.broadcast.await_args.args[0]["status"], "failed"
                         )
                         for page in pages:
                             page.bring_to_front.assert_not_awaited()
                 await gateway.fast({"action": "switch_tab", "index": 2}, 0)
                 self.assertEqual(gateway.tabs.index, 1)
+                self.assertEqual(gateway.tabs.tab_generation, initial_generation + 1)
                 pages[1].bring_to_front.assert_awaited_once()
         finally:
             await gateway.http.aclose()

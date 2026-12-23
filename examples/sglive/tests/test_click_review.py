@@ -84,7 +84,7 @@ def test_hold_only_a_repeated_prefix(
             agent.may_act.set()
             agent.laid_out = AsyncMock(return_value=None)
             agent.read_focus = MagicMock(return_value=None)
-            agent.moved_on = AsyncMock(return_value=False)
+            agent.moved_on = AsyncMock(return_value=executor.ActionCheck(False))
             with (
                 patch.object(agent, "snap", AsyncMock()),
                 patch.object(
@@ -181,7 +181,7 @@ def test_review_replaces_the_old_stream_once(
             agent.may_act.set()
             agent.laid_out = AsyncMock(return_value=None)
             agent.read_focus = MagicMock(return_value=None)
-            agent.moved_on = AsyncMock(return_value=False)
+            agent.moved_on = AsyncMock(return_value=executor.ActionCheck(False))
             with (
                 patch.object(agent, "snap", AsyncMock()),
                 patch.object(
