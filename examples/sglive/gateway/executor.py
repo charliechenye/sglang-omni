@@ -23,8 +23,20 @@ from typing import Awaitable, Callable, Protocol
 
 import anthropic
 import httpx
+from gateway.browser_observation import (
+    BrowserObservationSource,
+    BrowserSurface,
+    PageRegistry,
+    visual_sample,
+)
 from gateway.click_review import ClickReview, HasExpectedClicks, basic_round
 from gateway.config import settings
+from gateway.observation import (
+    Observation,
+    ObservationWindow,
+    SemanticSample,
+    VisualSample,
+)
 from gateway.tool_calls import (
     ToolCall,
     ToolCallDelta,
@@ -202,6 +214,13 @@ SYSTEM_PROMPT = (
     )
     .format(calls=CALLS_PER_STEP)
     .replace("\ndone ANSWER", (NOTE_LINES if NOTES else "") + "\ndone ANSWER", 1)
+)
+EVENT_DRIVEN = os.environ.get("EXECUTOR_EVENT_DRIVEN", "0") == "1"
+LISTEN_AHEAD = os.environ.get("LISTEN_AHEAD", "0") == "1"
+FRAME_FRESHNESS_SECONDS = 0.1
+WAIT_INSTRUCTION = (
+    "wait                 the requested task is active but the page or opponent is not ready; "
+    "wait for a new observation and decide again. Do not use ignore or done just because no action is available."
 )
 # After these the screenshot the remaining calls were planned on no longer shows the screen.
 ENDS_STEP = (
@@ -382,7 +401,9 @@ def parse_tool_call(content: str) -> dict:
 LineImages = str | tuple[str, str, str]
 
 
-def line_body(model: str, image: LineImages, text: str) -> dict:
+def line_body(
+    model: str, image: LineImages, text: str, *, system_prompt: str | None = None
+) -> dict:
     """The request of one line-style step."""
     images = [image] if isinstance(image, str) else image
     return {
@@ -393,7 +414,10 @@ def line_body(model: str, image: LineImages, text: str) -> dict:
         "stop": ["</think>"],
         "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT if system_prompt is None else system_prompt,
+            },
             {
                 "role": "user",
                 "content": [
@@ -1031,6 +1055,8 @@ class Tabs:
 
     pages: list[Page]
     index: int = 0
+    tab_generation: int = field(default=0, init=False)
+    observation_pages: PageRegistry = field(default_factory=PageRegistry, init=False)
     # Windows that pages opened since the last look.
     opened: list[Page] = field(default_factory=list, init=False)
     # Windows that have not loaded yet, so they cannot be shown.
@@ -1041,6 +1067,12 @@ class Tabs:
     @property
     def page(self) -> Page:
         return self.pages[self.index]
+
+    def select(self, index: int) -> None:
+        previous = self.page
+        self.index = index
+        if self.page is not previous:
+            self.tab_generation += 1
 
     def watch(self, context: BrowserContext) -> None:
         context.on("page", self.add)
@@ -1081,7 +1113,7 @@ class Tabs:
 
     def follow(self) -> None:
         """Brings a newly opened window to the front and drops the closed ones. Called before the look that the next action is based on, so an action goes to the page that the model saw."""
-        front = self.page
+        previous = front = self.page
         while self.opened:
             page = self.opened.pop(0)
             # A window with no opener to go back to, as from a link with rel=noopener, goes back to the page in front.
@@ -1104,6 +1136,8 @@ class Tabs:
                 else:
                     pass
         self.index = self.pages.index(front)
+        if front is not previous:
+            self.tab_generation += 1
 
     async def titles(self) -> list[str]:
         return [await page.title() or page.url for page in self.pages]
@@ -1172,6 +1206,32 @@ def control_key(entry: dict) -> tuple:
     return entry["role"], handle, entry["rect"] if handle is None else None
 
 
+class ActionPermission(asyncio.Event):
+    def __init__(self) -> None:
+        super().__init__()
+        self.generation = 0
+
+    def clear(self) -> None:
+        if self.is_set():
+            self.generation += 1
+        super().clear()
+
+
+@dataclass(frozen=True)
+class WaitBaseline:
+    surface: BrowserSurface
+    started_at: float
+    semantic: SemanticSample | None
+    visual: VisualSample | None
+
+    def observation(self, shot: bytes) -> Observation:
+        return Observation(
+            self.surface,
+            self.semantic,
+            self.visual or visual_sample(self.surface, self.started_at, shot),
+        )
+
+
 @dataclass
 class Executor:
     base_url: str
@@ -1183,7 +1243,7 @@ class Executor:
     clarifications: list[tuple[str, str]] = field(default_factory=list, init=False)
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
     # Cleared while the user is speaking: user input has priority, so no action starts until it is routed.
-    may_act: asyncio.Event = field(default_factory=asyncio.Event)
+    may_act: ActionPermission = field(default_factory=ActionPermission)
     metrics: list[StepMetric] = field(default_factory=list)
     # The controls of the window in front at the last screenshot; "click #N" refers to this list.
     table: list[dict] = field(default_factory=list)
@@ -1302,13 +1362,17 @@ class Executor:
         late = True
         return sent
 
-    async def screenshot(self) -> bytes:
+    async def screenshot(
+        self, *, capture_started: Callable[[], None] | None = None
+    ) -> bytes:
         if MACOS:
             return await self.page.screenshot()
         # A capture that lands in the middle of a navigation fails; the page is capturable again shortly after.
         for _ in range(10):
             try:
                 await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+                if capture_started is not None:
+                    capture_started()
                 return await self.page.screenshot(type="jpeg", quality=70, timeout=2000)
             except PlaywrightError:
                 if self.page.is_closed():
@@ -1319,7 +1383,70 @@ class Executor:
             self.load_stopped = True
         else:
             pass
+        if capture_started is not None:
+            capture_started()
         return await self.page.screenshot(type="jpeg", quality=70)
+
+    async def wait_decision(
+        self,
+        source: BrowserObservationSource,
+        pending_frame: tuple[VisualSample, int] | None,
+        latest: Observation | None,
+    ) -> tuple[bytes, WaitBaseline | None]:
+        stamp = None
+        started_at = 0.0
+        visual = None
+
+        def capture_started() -> None:
+            nonlocal stamp, started_at
+            stamp = source.capture_stamp()
+            started_at = time.monotonic()
+
+        def frame_valid(frame: VisualSample, generation: int) -> bool:
+            return (
+                self.may_act.is_set()
+                and not self.stopped.is_set()
+                and self.may_act.generation == generation
+                and source.current_surface() == frame.surface
+                and 0 <= time.monotonic() - frame.started_at <= FRAME_FRESHNESS_SECONDS
+            )
+
+        semantic_task = asyncio.create_task(source.sample_semantic())
+        try:
+            if (
+                pending_frame is not None
+                and frame_valid(*pending_frame)
+                and await source.verify_surface(pending_frame[0].surface)
+                and frame_valid(*pending_frame)
+            ):
+                visual = pending_frame[0]
+                shot = visual.jpeg
+                stamp = source.capture_stamp()
+                started_at = visual.started_at
+            else:
+                shot = await self.screenshot(capture_started=capture_started)
+        finally:
+            if not semantic_task.done():
+                semantic_task.cancel()
+            (semantic,) = await asyncio.gather(semantic_task, return_exceptions=True)
+        if stamp is None or stamp != source.capture_stamp():
+            return shot, None
+        surface, _ = stamp
+        if (
+            not isinstance(semantic, SemanticSample)
+            or semantic.surface != surface
+            or (visual is not None and semantic.started_at > visual.started_at)
+        ):
+            semantic = (
+                latest.semantic
+                if visual is not None
+                and latest is not None
+                and latest.visual is visual
+                and latest.semantic is not None
+                and latest.semantic.started_at <= visual.started_at
+                else None
+            )
+        return shot, WaitBaseline(surface, started_at, semantic, visual)
 
     async def ask_tools_model(
         self, client: httpx.AsyncClient, task: str, outcome: str, image: str
@@ -1604,10 +1731,34 @@ class Executor:
             + ("\n".join(history[-12:]) or "none")
         )
 
+    def event_driven_wait(self) -> bool:
+        return (
+            EVENT_DRIVEN
+            and not DESKTOP
+            and STYLE == "line"
+            and not PREFILL
+            and not LISTEN_AHEAD
+            and self.drafted is None
+        )
+
+    def line_system_prompt(self) -> str:
+        if self.event_driven_wait():
+            return SYSTEM_PROMPT.replace(
+                "\ndone ANSWER", f"\n{WAIT_INSTRUCTION}\ndone ANSWER", 1
+            )
+        return SYSTEM_PROMPT
+
     async def step_request(self, task: str, history: list[str], shot: bytes) -> dict:
         """The body a line-style step sends; prefill and claim use it, so they follow any change of layout."""
         text = await self.step_text(task, history)
-        return self.request(line_body(self.model, data_url(shot), text))
+        return self.request(
+            line_body(
+                self.model,
+                data_url(shot),
+                text,
+                system_prompt=self.line_system_prompt(),
+            )
+        )
 
     async def deltas(
         self,
@@ -1619,7 +1770,7 @@ class Executor:
         if self.model.startswith("claude-"):
             assert isinstance(image, str)
             # Note (Jiaxin Deng): Claude places clicks far better in pixels than on a normalized grid.
-            system = SYSTEM_PROMPT.replace(
+            system = self.line_system_prompt().replace(
                 GRID_COORDS,
                 f"X and Y are pixel coordinates in the {self.image_size[0]}x{self.image_size[1]} screenshot.",
             )
@@ -1665,7 +1816,9 @@ class Executor:
                     if started or attempt == 2:
                         raise
                     await asyncio.sleep(0.5)
-        body = self.request(line_body(self.model, image, text))
+        body = self.request(
+            line_body(self.model, image, text, system_prompt=self.line_system_prompt())
+        )
         if DRAFT and self.prefill:
             draft = self.prefill.take(body)
             self.used_draft = bool(draft)
@@ -2192,7 +2345,7 @@ class Executor:
                 raise PlaywrightError(
                     f"no tab {action['index']}; {await self.tabs.describe()}"
                 )
-            self.tabs.index = action["index"] - 1
+            self.tabs.select(action["index"] - 1)
             await self.page.bring_to_front()
         else:
             raise ValueError(f"unknown action {kind}")
@@ -2230,11 +2383,15 @@ class Executor:
         clicked_at: tuple[int, int] | None,
         last_batch: Sequence[tuple[int, int]],
         repetitions: int,
+        *,
+        observed_wait: bool = False,
     ) -> str:
         """no_effect's note, naming the focused text field when the no-effect click landed on it."""
         if self.load_stopped and history:
             return STOPPED_NOTE
         note = no_effect(sample, previous, history)
+        if observed_wait and note == "NOTHING HAPPENED: it is your move":
+            note = ""
         if note and not DESKTOP and self.tabs.opening:
             return note.split(":")[0] + OPENING_NOTE
         if (
@@ -2284,6 +2441,16 @@ class Executor:
 
     async def run(self, task: str) -> str | None:
         """Runs until done, the step cap, or cancellation. The caller cancels this coroutine to interrupt."""
+        wait_source = (
+            BrowserObservationSource(self.tabs, self.tabs.observation_pages)
+            if self.event_driven_wait()
+            else None
+        )
+        wait_window = (
+            ObservationWindow(wait_source) if wait_source is not None else None
+        )
+        pending_frame: tuple[VisualSample, int] | None = None
+        observed_wait_index: int | None = None
         dispatched = 0
         pattern: list[tuple[int, int, str | tuple]] = []
         click_context = None
@@ -2344,6 +2511,7 @@ class Executor:
                     self.tabs.follow()
                 else:
                     pass
+                wait_baseline = None
                 fence = self.page.foreground() if DESKTOP else None
                 for _ in range(10):
                     if not MACOS or fence.display_id:
@@ -2412,6 +2580,11 @@ class Executor:
                         continue
                     else:
                         self.table = controls
+                elif wait_source is not None:
+                    frame, pending_frame = pending_frame, None
+                    shot, wait_baseline = await self.wait_decision(
+                        wait_source, frame, wait_window.latest
+                    )
                 else:
                     shot = await self.screenshot()
                 if (
@@ -2457,6 +2630,10 @@ class Executor:
                     last_batch,
                     # A held proposal adds no action. The last round already has its count.
                     0 if review and review.proposal else repetitions,
+                    observed_wait=(
+                        observed_wait_index is not None
+                        and observed_wait_index == last_screen_history_index
+                    ),
                 ):
                     assert last_screen_history_index is not None
                     screen_action = history[last_screen_history_index]
@@ -3006,6 +3183,7 @@ class Executor:
                         status = "succeeded"
                         message = ""
                         execution_method = None
+                        observed_wait = False
                         try:
                             clicked = action["action"] in (
                                 "click",
@@ -3047,7 +3225,29 @@ class Executor:
                                 focus = self.page.focus(fence)
                             else:
                                 async with released_on_cancel(self.page):
-                                    await self.execute(action)
+                                    if (
+                                        action["action"] == "wait"
+                                        and len(results) == communication_results
+                                        and wait_baseline is not None
+                                    ):
+                                        anchor = wait_baseline.observation(shot)
+                                        wait_window.record_decision(anchor)
+                                        entered = time.monotonic()
+                                        generation = self.may_act.generation
+                                        with wait_source.observing():
+                                            waited = await wait_window.wait_for_change(
+                                                anchor,
+                                                not_before=entered,
+                                                deadline=entered + 1.5,
+                                            )
+                                        observed_wait = True
+                                        if (
+                                            waited.visual is not None
+                                            and waited.visual.jpeg is not None
+                                        ):
+                                            pending_frame = waited.visual, generation
+                                    else:
+                                        await self.execute(action)
                             if any(done is action for done in self.irreversible):
                                 # Note (Jiaxin Deng): one mail went out five times, as nothing told the model the first send
                                 # had worked. Worded without "done", which made it confirm with a bare done.
@@ -3078,6 +3278,11 @@ class Executor:
                             results.append(history[-1])
                         last_screen_result = results[-1]
                         last_screen_history_index = len(history) - 1
+                        observed_wait_index = (
+                            last_screen_history_index
+                            if observed_wait and status == "succeeded"
+                            else None
+                        )
                         screen_action_history_indices.append(last_screen_history_index)
                         last_screen_tool_id = (
                             call["id"] if isinstance(call, dict) else None
