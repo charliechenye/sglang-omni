@@ -35,6 +35,12 @@ def box_frame(
     return jpeg_frame(image)
 
 
+def with_ticker(frame: ScreenSample, shade: int) -> ScreenSample:
+    image = Image.open(io.BytesIO(frame.data)).convert("RGB")
+    ImageDraw.Draw(image).rectangle((2, 2, 6, 6), fill=(shade,) * 3)
+    return jpeg_frame(image)
+
+
 @pytest.fixture
 def virtual_clock(monkeypatch):
     timestamp = 0.0
@@ -433,11 +439,15 @@ def test_mixed_wait_probes_before_credit_allows_release(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mixed_reply", [False, True], ids=["pure", "mixed"])
+@pytest.mark.parametrize("reply", ["pure", "mixed", "mixed-delayed"])
 def test_ten_turn_interaction_keeps_fast_waits_at_the_same_position(
-    virtual_clock, mixed_reply
+    virtual_clock, reply
 ):
     now, _ = virtual_clock
+    mixed_reply = reply != "pure"
+    delayed = reply == "mixed-delayed"
+    # The delayed case must have enough ordinary credit to admit a weak wake on PR 2.3.
+    mixed_steps = 24 if delayed else 11
     ready = [box_frame(shade, TILE, (0, 128, 0)) for shade in (20, 24)]
     waiting = [box_frame(shade, TILE, (75, 75, 75)) for shade in (20, 24)]
 
@@ -454,11 +464,17 @@ def test_ten_turn_interaction_keeps_fast_waits_at_the_same_position(
         assert pacing.episode_saved_wait_s > 0
 
         for turn in range(10):
-            remaining_steps = 11 - turn if mixed_reply else 20 - 2 * turn
+            remaining_steps = mixed_steps - turn if mixed_reply else 20 - 2 * turn
             pacing.decision("tab", frame, remaining_steps=remaining_steps)
             pacing.action_succeeded(CENTER_REGION)
             anchor = waiting[turn % 2]
             updated = ready[(turn + 1) % 2]
+            if delayed:
+                weak_frames = [with_ticker(anchor, shade) for shade in (110, 150)]
+                assert all(
+                    classify_wait_change(anchor, sample) is VisualChange.WEAK
+                    for sample in weak_frames
+                )
             if mixed_reply:
                 samples = iter((anchor, updated))
                 options = {"post_action_surface": "tab"}
@@ -471,15 +487,33 @@ def test_ten_turn_interaction_keeps_fast_waits_at_the_same_position(
 
             async def capture(deadline):
                 assert now() < deadline
-                capture_times.append(now() - entered)
-                return next(samples)
+                elapsed = now() - entered
+                capture_times.append(elapsed)
+                if not delayed or len(capture_times) == 1:
+                    return next(samples)
+                assert pacing.pressure == 1
+                assert (
+                    pacing.action_effect_sample is anchor and pacing.baseline is anchor
+                )
+                if elapsed < 0.45:
+                    return weak_frames[0 if elapsed < 0.2 else 1]
+                return updated
 
             frame = await pacing.wait(capture, **options)
             assert frame is updated
-            assert now() - entered == pytest.approx(0.12)
-            assert capture_times == pytest.approx([0, 0.12] if mixed_reply else [0.12])
+            if delayed:
+                assert now() - entered == pytest.approx(0.52)
+                assert capture_times == pytest.approx([0, 0.12, 0.32, 0.52])
+            else:
+                assert now() - entered == pytest.approx(0.12)
+                assert capture_times == pytest.approx(
+                    [0, 0.12] if mixed_reply else [0.12]
+                )
+            assert pacing.last_wake_change is VisualChange.STRONG
+            assert pacing.pressure == 1
             assert pacing.episode_saved_wait_s == 0
             assert not pacing.progress_credit
+            assert pacing.action_effect_sample is None
 
         pacing.decision("tab", frame, remaining_steps=0)
         entered = now()
@@ -489,5 +523,63 @@ def test_ten_turn_interaction_keeps_fast_waits_at_the_same_position(
 
         await pacing.wait(ambient_change)
         assert now() - entered >= 1.5
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("reply", "debt_s", "first_probe_cost_s", "expected_probes_s"),
+    [
+        pytest.param("mixed", 0.0, 0.0, [0.12, 0.32, 0.52], id="coalesced"),
+        pytest.param("mixed-no-effect", 0.0, 0.0, [0.12], id="no-effect"),
+        pytest.param("pure", 0.0, 0.0, [0.12], id="pure-with-effect"),
+        pytest.param(
+            "mixed", 2.0, 0.0, [0.12, 0.32, 0.52, 0.72, 0.92, 1.0], id="credit-limited"
+        ),
+        pytest.param(
+            "mixed", 0.0, 0.45, [0.12, 0.57], id="fresh-probe-after-slow-capture"
+        ),
+    ],
+)
+def test_weak_wake_coalesces_only_with_a_provisional_mixed_effect(
+    virtual_clock, reply, debt_s, first_probe_cost_s, expected_probes_s
+):
+    now, advance = virtual_clock
+    before = plain_frame(20)
+    anchor = before if reply == "mixed-no-effect" else box_frame(20, TILE, (75, 75, 75))
+    weak = with_ticker(anchor, 150)
+    assert classify_wait_change(anchor, weak) is VisualChange.WEAK
+
+    async def run():
+        pacing = wait.WaitPace(episode_saved_wait_s=debt_s)
+        pacing.decision("tab", before, remaining_steps=24)
+        pacing.action_succeeded(CENTER_REGION)
+        options = {"post_action_surface": "tab"} if reply != "pure" else {}
+        if reply == "pure":
+            pacing.decision("tab", anchor, remaining_steps=24)
+
+        captures = []
+
+        async def capture(deadline):
+            assert deadline == pytest.approx(1.5)
+            if options and now() == 0:
+                return anchor
+            assert pacing.action_effect_sample is (
+                None if reply == "mixed-no-effect" else anchor
+            )
+            assert pacing.baseline is anchor and pacing.pressure == 0
+            sample = ScreenSample(weak.data)
+            captures.append((now(), sample))
+            if len(captures) == 1:
+                await advance(first_probe_cost_s)
+            return sample
+
+        released = await pacing.wait(capture, **options)
+        assert [started for started, _ in captures] == pytest.approx(expected_probes_s)
+        assert released is captures[-1][1]
+        assert now() == pytest.approx(expected_probes_s[-1])
+        assert pacing.last_wake_change is VisualChange.WEAK
+        assert pacing.pressure == 1
+        assert pacing.episode_saved_wait_s == pytest.approx(debt_s + 1.5 - now())
 
     asyncio.run(run())

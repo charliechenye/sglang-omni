@@ -308,6 +308,7 @@ def test_post_wait_repeated_click_revalidates_changed_context(monkeypatch, scena
         async with browser_page(html) as page:
             runner = runner_for(page)
             captured, frames, capture_counts, releases, feedback = [], [], [], [], []
+            wait_capture_end = None
             real_screenshot = page.screenshot
             adaptive = wait.WaitPace.wait
             stale = scenario == "weak-ready"
@@ -319,7 +320,10 @@ def test_post_wait_repeated_click_revalidates_changed_context(monkeypatch, scena
                 return sample
 
             async def observe(self, capture, **options):
+                nonlocal wait_capture_end
                 assert not releases
+                # Initial observation and first dispatch check.
+                assert len(captured) == 2
                 anchor_seen = False
 
                 async def change_after_anchor(deadline):
@@ -343,6 +347,7 @@ def test_post_wait_repeated_click_revalidates_changed_context(monkeypatch, scena
                 assert self.last_wake_change is (
                     VisualChange.STRONG if strong_wake else VisualChange.WEAK
                 )
+                wait_capture_end = len(captured)
                 releases.append(sample.data)
                 return sample
 
@@ -394,10 +399,18 @@ def test_post_wait_repeated_click_revalidates_changed_context(monkeypatch, scena
                 "wait",
                 "click",
             ]
-            assert capture_counts == ([1, 4, 6, 8] if stale else [1, 4, 6])
+            assert wait_capture_end is not None
+            if strong_wake:
+                assert wait_capture_end == 4  # Anchor and one probe.
+            else:
+                assert wait_capture_end >= 4  # Weak wakes may need follow-up probes.
+            expected_counts = [1, wait_capture_end, wait_capture_end + 2]
+            if stale:
+                expected_counts.append(wait_capture_end + 4)
+            assert capture_counts == expected_counts
             assert len(captured) == capture_counts[-1]
             assert classify_wait_change(
-                ScreenSample(frames[1]), ScreenSample(captured[4])
+                ScreenSample(frames[1]), ScreenSample(captured[wait_capture_end])
             ) is (
                 VisualChange.WEAK if scenario == "weak-ticker" else VisualChange.STRONG
             )

@@ -19,6 +19,7 @@ from gateway.executor.screen import (
 WAIT_TIMEOUT_S = 1.5
 WAIT_FIRST_WAKE_S = 0.12
 WAIT_POLL_S = 0.2
+MIXED_WEAK_COALESCE_S = WAIT_FIRST_WAKE_S + 2 * WAIT_POLL_S
 MAX_WAIT_COMPENSATION_S = 0.5
 MAX_WAIT_PRESSURE = 4
 MAX_SAVED_WAIT_S = 4.0
@@ -117,6 +118,7 @@ class WaitPace:
         self.last_wake_change = None
         entered = monotonic()
         ordinary_deadline = entered + WAIT_TIMEOUT_S
+        weak_not_before = entered + MIXED_WEAK_COALESCE_S
         hard_limit_s = self.episode_credit_limit_s
         weak_limit_s = max(0.0, hard_limit_s - WAIT_TIMEOUT_S)
         deadline = ordinary_deadline + self._compensation_s(hard_limit_s)
@@ -154,6 +156,7 @@ class WaitPace:
             remaining = deadline - monotonic()
             if remaining <= 0 or next_poll >= deadline:
                 break
+            probe_started = monotonic()
             try:
                 async with timeout(remaining):
                     sample = await capture(deadline)
@@ -192,8 +195,24 @@ class WaitPace:
             credit_available_at = ordinary_deadline + (
                 self.episode_saved_wait_s - limit_s
             )
-            # Credit can become available between polls, but the releasing frame must be fresh.
-            if use_progress_credit or now + CREDIT_TOLERANCE_S >= credit_available_at:
+            # Keep probing for strong progress while coalescing early weak changes.
+            coalesce_weak = (
+                change is VisualChange.WEAK
+                and post_action_surface is not None
+                and self.action_effect_sample is not None
+            )
+            release_at = (
+                max(credit_available_at, weak_not_before)
+                if coalesce_weak
+                else credit_available_at
+            )
+            if use_progress_credit or (
+                now + CREDIT_TOLERANCE_S >= release_at
+                and (
+                    not coalesce_weak
+                    or probe_started + CREDIT_TOLERANCE_S >= weak_not_before
+                )
+            ):
                 if now < ordinary_deadline:
                     self.pressure = min(MAX_WAIT_PRESSURE, self.pressure + 1)
                 else:
@@ -203,7 +222,7 @@ class WaitPace:
                 used_progress_credit = use_progress_credit
                 break
             else:
-                next_poll = min(next_poll, credit_available_at)
+                next_poll = min(next_poll, max(now, release_at))
 
         # Only time spent in WAIT repays the time saved by earlier visual releases.
         delta_s = WAIT_TIMEOUT_S - (monotonic() - entered)
