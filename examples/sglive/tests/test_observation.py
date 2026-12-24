@@ -51,14 +51,14 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
 
         for index, minimum in enumerate((0.12, 0.24, 0.48, 0.96)):
             await advance(4)
-            pacing.decision("tab", baseline, after_action=False)
+            pacing.decision("tab", baseline)
             entered = now()
             assert await pacing.wait(capture) is changed
             assert now() - entered == pytest.approx(minimum)
             saved += 1.5 - minimum
             baseline, changed = changed, baseline
             if index < 3:
-                pacing.decision("tab", baseline, after_action=False)
+                pacing.decision("tab", baseline)
                 entered = now()
                 assert await pacing.wait(quiet_capture) is None
                 payment = min(0.5, saved)
@@ -67,7 +67,7 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
 
         assert len(captures) == 4
         while saved > 0.00001:
-            pacing.decision("tab", baseline, after_action=False)
+            pacing.decision("tab", baseline)
             entered = now()
             assert await pacing.wait(capture) is None
             payment = min(0.5, saved)
@@ -75,16 +75,45 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
             saved -= payment
             baseline, changed = changed, baseline
 
-        pacing.decision("tab", baseline, after_action=False)
+        pacing.decision("tab", baseline)
         entered = now()
         assert await pacing.wait(capture) is None
         assert now() - entered == pytest.approx(1.5)
         assert len(captures) == 4
 
-        pacing.decision("other tab", baseline, after_action=False)
+        pacing.decision("other tab", baseline)
         entered = now()
         assert await pacing.wait(capture) is changed
         assert now() - entered == pytest.approx(0.12)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("immediate_progress", [False, True])
+def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
+    virtual_clock, immediate_progress
+):
+    now, advance = virtual_clock
+    before, immediate, delayed = [plain_frame(shade) for shade in (0, 128, 255)]
+
+    async def run():
+        pacing = wait.WaitPace(pressure=1)
+        pacing.surface, pacing.baseline = "tab", before
+        pacing.action_succeeded()
+        starts = []
+
+        async def capture(deadline):
+            starts.append(now())
+            assert now() < deadline
+            if len(starts) == 1:
+                await advance(0.15)
+                return immediate if immediate_progress else before
+            return delayed
+
+        assert await pacing.wait(capture, post_action_surface="tab") is delayed
+        assert starts == pytest.approx([0, 0.15 if immediate_progress else 0.24])
+        pacing.decision("tab", delayed)
+        assert pacing.pressure == int(immediate_progress)
 
     asyncio.run(run())
 
@@ -126,7 +155,7 @@ def test_long_wait_task_finishes_within_25_steps(
                 frame = current_frame()
                 continue
             if adaptive:
-                pacing.decision("tab", frame, after_action=False)
+                pacing.decision("tab", frame)
                 frame = await pacing.wait(capture) or current_frame()
             else:
                 await advance(1.5)

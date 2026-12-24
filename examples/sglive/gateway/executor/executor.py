@@ -224,7 +224,6 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
             )
         pending_frame: tuple[WaitCapture, ScreenSample] | None = None
         observed_wait_index = None
-        after_action = False
         dispatched = 0
         pattern: list[tuple[int, int, str | tuple]] = []
         click_context = None
@@ -650,10 +649,9 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                     else:
                         pass
                 if wait_pace is not None:
-                    wait_pace.decision(
-                        decision_surface, sample, after_action=after_action
-                    )
-                    after_action = False
+                    wait_pace.decision(decision_surface, sample)
+                else:
+                    pass
                 async with aclosing(response) as stream:
                     async for action, call in stream:
                         model_ms = (time.perf_counter() - started) * 1000
@@ -1071,9 +1069,12 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                     if (
                                         wait_pace is not None
                                         and action["action"] == "wait"
-                                        and len(results) == communication_results
-                                        and decision_surface
-                                        == (self.page, self.tabs.generation)
+                                        and (
+                                            wait_pace.action_pending
+                                            if len(results) > communication_results
+                                            else decision_surface
+                                            == (self.page, self.tabs.generation)
+                                        )
                                     ):
                                         capture = WaitCapture(
                                             self.page,
@@ -1081,7 +1082,18 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                             self.may_act.generation,
                                         )
                                         frame_scope.enter_context(capture.track())
-                                        released = await wait_pace.wait(capture.capture)
+                                        if len(results) > communication_results:
+                                            released = await wait_pace.wait(
+                                                capture.capture,
+                                                post_action_surface=(
+                                                    capture.page,
+                                                    capture.tab_generation,
+                                                ),
+                                            )
+                                        else:
+                                            released = await wait_pace.wait(
+                                                capture.capture
+                                            )
                                         observed_wait = True
                                         if released is not None:
                                             pending_frame = capture, released
@@ -1124,8 +1136,14 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             if observed_wait and status == "succeeded"
                             else None
                         )
-                        if status == "succeeded" and action["action"] != "wait":
-                            after_action = True
+                        if (
+                            wait_pace is not None
+                            and status == "succeeded"
+                            and action["action"] != "wait"
+                        ):
+                            wait_pace.action_succeeded()
+                        else:
+                            pass
                         screen_action_history_indices.append(last_screen_history_index)
                         last_screen_tool_id = (
                             call["id"] if isinstance(call, dict) else None

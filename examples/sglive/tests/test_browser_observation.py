@@ -108,7 +108,8 @@ def test_click_batch_only_cuts_for_changed_target(monkeypatch, enabled):
 
 
 @pytest.mark.parametrize(
-    ("enabled", "mixed_reply"), [(False, False), (True, False), (True, True)]
+    ("enabled", "mixed_reply"),
+    [(False, False), (True, False), (False, True), (True, True)],
 )
 def test_ambient_navigation_and_delayed_result(monkeypatch, enabled, mixed_reply):
     monkeypatch.setattr(executor, "EVENT_DRIVEN", enabled)
@@ -116,16 +117,25 @@ def test_ambient_navigation_and_delayed_result(monkeypatch, enabled, mixed_reply
     async def run():
         html = """<body style="margin:0;background:black">
         <input type="checkbox" aria-label="Go" style="position:absolute;left:590px;top:380px;width:100px;height:40px"
-        onclick="setTimeout(()=>{document.body.style.background='white';window.ready=true},250)">
+        onclick="window.clicks=(window.clicks||0)+1;setTimeout(()=>{document.body.style.background='white';window.ready=true},250)">
         </body>"""
         async with browser_page(html) as page:
             runner = runner_for(page)
-            decisions, legacy_waits = [], []
+            decisions, legacy_waits, samples = [], [], []
             legacy_wait = Executor.wait_still
+            capture = browser.WaitCapture.capture
 
             async def wait_still(self):
                 legacy_waits.append(True)
                 await legacy_wait(self)
+
+            async def capture_wait(self, deadline):
+                assert await page.locator("input").is_checked()
+                sample = await capture(self, deadline)
+                assert sample is not None
+                with Image.open(io.BytesIO(sample.data)) as image:
+                    samples.append(image.getpixel((20, 700))[0])
+                return sample
 
             async def deltas(self, client, image, text):
                 decisions.append(image_from_request(image).getpixel((20, 700))[0])
@@ -137,10 +147,16 @@ def test_ambient_navigation_and_delayed_result(monkeypatch, enabled, mixed_reply
 
             monkeypatch.setattr(Executor, "deltas", deltas)
             monkeypatch.setattr(Executor, "wait_still", wait_still)
+            monkeypatch.setattr(browser.WaitCapture, "capture", capture_wait)
             assert await runner.run("Apply the change") == "finished"
             assert await page.locator("input").is_checked()
-            assert len(legacy_waits) == int(mixed_reply)
+            assert await page.evaluate("window.clicks") == 1
+            assert len(legacy_waits) == int(mixed_reply and not enabled)
             assert len(decisions) == 2 and decisions[0] < 30 and decisions[1] > 220
+            if enabled and mixed_reply:
+                assert len(samples) >= 2 and samples[0] < 30 and samples[-1] > 220
+            else:
+                assert samples == []
 
     asyncio.run(run())
 
@@ -279,7 +295,8 @@ def test_observed_wait_feedback_does_not_claim_it_is_your_move(monkeypatch, mode
     asyncio.run(run())
 
 
-def test_wait_navigation_handoff_waits_for_destination_body(monkeypatch):
+@pytest.mark.parametrize("mixed_reply", [False, True], ids=["pure", "mixed"])
+def test_wait_navigation_handoff_waits_for_destination_body(monkeypatch, mixed_reply):
     async def run():
         headers_sent = asyncio.Event()
         body_sent = asyncio.Event()
@@ -311,22 +328,38 @@ def test_wait_navigation_handoff_waits_for_destination_body(monkeypatch):
             runner = runner_for(page)
             frames, releases = [], []
             adaptive = wait.WaitPace.wait
+            await page.set_content(
+                f'<body style="background:black"><button style="position:absolute;'
+                f'left:590px;top:380px;width:100px;height:40px" '
+                f"onclick=\"location.href='{url}'\">Go</button>"
+            )
 
-            async def observe(self, capture):
-                await page.evaluate(
-                    "url => setTimeout(() => location.href = url, 20)", url
-                )
-                result = await adaptive(self, capture)
+            async def observe(self, capture, **options):
+                if mixed_reply:
+                    assert options["post_action_surface"][0] is page
+                    await page.wait_for_url(url, wait_until="commit")
+                else:
+                    await page.evaluate(
+                        "url => setTimeout(() => location.href = url, 20)", url
+                    )
+                result = await adaptive(self, capture, **options)
                 assert headers_sent.is_set() and not body_sent.is_set()
                 releases.append(result)
                 return result
 
+            async def legacy_wait(self):
+                pytest.fail("an adaptive navigation WAIT must not wait again")
+
             async def deltas(self, client, image, text):
                 frames.append(image_from_request(image).getpixel((20, 700)))
-                yield "wait\n" if len(frames) == 1 else "done finished\n"
+                if len(frames) == 1:
+                    yield ("click 500 500 Go\n" if mixed_reply else "") + "wait\n"
+                else:
+                    yield "done finished\n"
 
             monkeypatch.setattr(wait.WaitPace, "wait", observe)
             monkeypatch.setattr(Executor, "deltas", deltas)
+            monkeypatch.setattr(Executor, "wait_still", legacy_wait)
             assert await runner.run("Wait for the destination") == "finished"
             assert releases == [None]
             assert len(frames) == 2 and body_sent.is_set()
@@ -337,15 +370,33 @@ def test_wait_navigation_handoff_waits_for_destination_body(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("invalidation", [None, "age", "surface", "navigation", "hold"])
-def test_releasing_frame_is_handed_to_next_decision_once(monkeypatch, invalidation):
+@pytest.mark.parametrize(
+    ("mixed_reply", "invalidation"),
+    [(False, mode) for mode in (None, "age", "surface", "navigation", "hold")]
+    + [(True, None), (True, "surface"), (True, "quiet")],
+)
+def test_releasing_frame_is_handed_to_next_decision_once(
+    monkeypatch, mixed_reply, invalidation
+):
     async def run():
-        async with browser_page('<body style="background:black">') as page:
+        html = '<body style="background:black">'
+        if mixed_reply:
+            html += """<style>button{width:45vw;height:780px}</style>
+            <script>window.clicks=[]</script>
+            <button onclick="window.clicks.push(1);this.textContent='Added'">First</button>
+            <button onclick="window.clicks.push(2);this.textContent='Added'">Second</button>"""
+        async with browser_page(html) as page:
             form = await page.context.new_page()
             await form.set_content('<body style="background:blue">')
             runner = runner_for(page)
             runner.tabs.pages.append(form)
-            captured, frames, released = [], [], []
+            captured, frames, released, anchors, quiet_capture_counts = (
+                [],
+                [],
+                [],
+                [],
+                [],
+            )
             adaptive = wait.WaitPace.wait
             physical_capture = page.screenshot
 
@@ -354,8 +405,30 @@ def test_releasing_frame_is_handed_to_next_decision_once(monkeypatch, invalidati
                 captured.append(jpeg)
                 return jpeg
 
-            async def observe(self, capture):
-                outcome = await adaptive(self, capture)
+            async def observe(self, capture, **options):
+                async def capture_after_batch(deadline):
+                    sample = await capture(deadline)
+                    if not anchors:
+                        assert sample is not None
+                        assert captured[4:] == [sample.data]
+                        anchors.append(sample.data)
+                        if invalidation != "quiet":
+                            await page.evaluate(
+                                "document.body.style.background='white'"
+                            )
+                    return sample
+
+                if mixed_reply:
+                    assert await page.evaluate("window.clicks") == [1, 2]
+                    # Initial look, first click check, second click refresh and check.
+                    assert len(captured) == 4
+                outcome = await adaptive(
+                    self, capture_after_batch if mixed_reply else capture, **options
+                )
+                if invalidation == "quiet":
+                    assert outcome is None
+                    quiet_capture_counts.append(len(captured))
+                    return outcome
                 assert outcome is not None
                 released.append(outcome.data)
                 if invalidation == "age":
@@ -372,8 +445,11 @@ def test_releasing_frame_is_handed_to_next_decision_once(monkeypatch, invalidati
             async def deltas(self, client, image, text):
                 frames.append(base64.b64decode(image.split(",", 1)[1]))
                 if len(frames) == 1:
-                    await page.evaluate("document.body.style.background='white'")
-                    yield "wait\n"
+                    if mixed_reply:
+                        yield "click 225 500 First\nclick 675 500 Second\nwait\n"
+                    else:
+                        await page.evaluate("document.body.style.background='white'")
+                        yield "wait\n"
                 elif len(frames) == 2:
                     yield "progress Observed the update\n"
                 else:
@@ -383,16 +459,23 @@ def test_releasing_frame_is_handed_to_next_decision_once(monkeypatch, invalidati
             monkeypatch.setattr(wait.WaitPace, "wait", observe)
             monkeypatch.setattr(Executor, "deltas", deltas)
             assert await runner.run("Observe the update") == "finished"
-            assert len(frames) == 3 and len(released) == 1
-            if invalidation is None:
+            assert len(frames) == 3
+            prefix = captured[:4] + anchors if mixed_reply else [frames[0]]
+            if invalidation == "quiet":
+                assert released == []
+                assert len(anchors) == 1 and frames[1] == anchors[0]
+                assert quiet_capture_counts[0] > len(prefix)
+                assert captured[quiet_capture_counts[0] :] == frames[1:]
+            elif invalidation is None:
                 assert frames[1] == released[0]
-                assert captured == [frames[0], released[0], frames[2]]
+                assert captured == prefix + [released[0], frames[2]]
             elif invalidation in ("surface", "navigation"):
+                assert len(released) == 1 and frames[1] != released[0]
                 with Image.open(io.BytesIO(frames[1])) as new_surface:
                     red, _, blue = new_surface.getpixel((20, 700))
                     assert blue > 220 and red < 30
             else:
-                assert captured == [frames[0], released[0], frames[1], frames[2]]
+                assert captured == prefix + [released[0], frames[1], frames[2]]
 
     asyncio.run(run())
 
