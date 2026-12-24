@@ -38,6 +38,7 @@ from gateway.executor.screen import (
     SMALL_CHANGE_REPEATS,
     STOPPED_NOTE,
     ScreenSample,
+    VisualChange,
     history_parts,
     screen_change,
     small_change,
@@ -225,6 +226,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
             )
         pending_frame: tuple[WaitCapture, ScreenSample] | None = None
         observed_wait_index = None
+        last_successful_click: dict[str, str | int | float] | None = None
         dispatched = 0
         pattern: list[tuple[int, int, str | tuple]] = []
         click_context = None
@@ -725,6 +727,15 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                 results.append("Progress update displayed")
                                 communication_results += 1
                                 continue
+                        if wait_pace is not None and action["action"] not in (
+                            "wait",
+                            "note",
+                            "done",
+                            "ignore",
+                        ):
+                            wait_pace.action_attempted()
+                        else:
+                            pass
                         entry = None
                         if "id" in action:
                             if not 1 <= action["id"] <= len(self.table):
@@ -955,6 +966,22 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             ) or presses_focused(action)
                             recheck = not DESKTOP and (aimed or typed)
                         fresh_look = skipped_step == step - 1
+                        click_input = (
+                            {
+                                key: (
+                                    action[key].lower()
+                                    if key == "modifiers"
+                                    else action[key]
+                                )
+                                for key in ("action", "x", "y", "modifiers")
+                                if key in action
+                            }
+                            if wait_pace is not None
+                            and action["action"] in ("click", "double_click")
+                            and "x" in action
+                            and "y" in action
+                            else None
+                        )
                         if recheck and aimed and len(results) > communication_results:
                             # This reply's earlier actions have redrawn the page themselves.
                             shot = await self.screenshot()
@@ -989,6 +1016,19 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             aim,
                             fresh_look,
                             len(results) > communication_results,
+                            check_context=(
+                                wait_pace is not None
+                                and observed_wait_index is not None
+                                and observed_wait_index == last_screen_history_index
+                                and self.metrics[-1].step == step - 1
+                                and wait_pace.last_wake_change
+                                is not VisualChange.STRONG
+                                and len(results) == communication_results
+                                and not fresh_look
+                                and click_input is not None
+                                and last_successful_click is not None
+                                and same_action(last_successful_click, click_input)
+                            ),
                         )
                         if MACOS and aimed and not pressed and not recheck:
                             moved = self.listed_place(action, fence) is False
@@ -1144,6 +1184,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             and status == "succeeded"
                             and action["action"] != "wait"
                         ):
+                            last_successful_click = click_input
                             width, height = self.image_size
                             if (
                                 pixel is not None

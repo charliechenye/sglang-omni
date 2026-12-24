@@ -150,6 +150,21 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
         assert now() - entered == pytest.approx(1.5)
         assert pacing.episode_saved_wait_s == 0 and not pacing.progress_credit
 
+        pacing.decision("weak surface", white, remaining_steps=24)
+
+        async def weak_capture(deadline):
+            return counter
+
+        assert await pacing.wait(weak_capture) is counter
+        assert pacing.last_wake_change is VisualChange.WEAK
+        assert pacing.episode_saved_wait_s == pytest.approx(1.38)
+
+        pacing.decision("last surface", white, remaining_steps=2)
+        entered = now()
+        assert await pacing.wait(weak_capture) is None
+        assert now() - entered == pytest.approx(1.5)
+        assert pacing.last_wake_change is None
+
         fresh_run = wait.WaitPace()
         assert fresh_run.saved_wait_s == fresh_run.episode_saved_wait_s == 0
 
@@ -170,29 +185,54 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
     delayed = box_frame(0, TILE, (255, 255, 255))
 
     async def run():
-        pacing = wait.WaitPace(pressure=wait.MAX_WAIT_PRESSURE, episode_saved_wait_s=4)
+        pacing = wait.WaitPace(
+            pressure=wait.MAX_WAIT_PRESSURE, episode_saved_wait_s=4, saved_wait_s=0.5
+        )
         pacing.decision("tab", before, remaining_steps=2)
         pacing.action_succeeded(CENTER_REGION)
         if not mixed_reply:
             pacing.decision("tab", before, remaining_steps=2)
         starts = []
+        probes = iter(
+            [ScreenSample(immediate.data), delayed]
+            if immediate_progress
+            else [immediate, ScreenSample(immediate.data), delayed]
+        )
 
         async def capture(deadline):
             starts.append(now())
             assert now() < deadline
+            assert pacing.pressure == wait.MAX_WAIT_PRESSURE
+            assert pacing.episode_saved_wait_s == 4
+            assert pacing.saved_wait_s == 0.5
+            assert not pacing.progress_credit
             if mixed_reply and len(starts) == 1:
                 await advance(0.15)
                 return immediate if immediate_progress else before
-            assert pacing.progress_credit is immediate_progress
-            return delayed
+            return next(probes)
 
         options = {"post_action_surface": "tab"} if mixed_reply else {}
         assert await pacing.wait(capture, **options) is delayed
-        assert starts == pytest.approx([0, 0.15] if mixed_reply else [0.12])
-        pacing.decision("tab", delayed, remaining_steps=24)
+        expected = (
+            [0, 0.15, 0.35]
+            if immediate_progress
+            else [0, 0.15, 0.35, 0.55] if mixed_reply else [0.12, 0.32, 0.52]
+        )
+        assert starts == pytest.approx(expected)
         assert pacing.pressure == 1
         assert pacing.episode_saved_wait_s == 0
         assert not pacing.progress_credit
+        assert pacing.action_effect_sample is None
+        assert pacing.last_wake_change is VisualChange.STRONG
+
+        pacing.decision("tab", delayed, remaining_steps=2)
+        entered = now()
+
+        async def unrelated_change(deadline):
+            return before
+
+        await pacing.wait(unrelated_change)
+        assert now() - entered == pytest.approx(1.5)
 
     asyncio.run(run())
 
@@ -206,6 +246,8 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
         (1, 0.3, 19, "separate"),
         (1, 0.3, 26.5, "separate"),
         (1, 0.3, 26.5, "alternating"),
+        (1, 0.3, 26.5, "local-mixed"),
+        (1, 0.3, 26.5, "local-separate"),
     ],
     ids=[
         "continuous-68s",
@@ -214,6 +256,8 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
         "separate-refresh-19s",
         "separate-refresh-26.5s",
         "alternating-refresh",
+        "local-feedback-mixed",
+        "local-feedback-separate",
     ],
 )
 @pytest.mark.parametrize("adaptive", [False, True], ids=["fixed", "adaptive"])
@@ -226,10 +270,24 @@ def test_long_wait_task_finishes_within_25_steps(
     actionable = plain_frame(255)
     refreshes = 0
     probe_times = []
+    local_feedback = refresh_reply in ("local-mixed", "local-separate")
+    local_frames = []
+    for tile in (50, 180):
+        frames = []
+        for ticker in (20, 150):
+            image = Image.new("RGB", (128, 80), (20,) * 3)
+            draw = ImageDraw.Draw(image)
+            draw.rectangle(TILE, fill=(tile,) * 3)
+            draw.rectangle((2, 2, 6, 6), fill=(ticker,) * 3)
+            frames.append(jpeg_frame(image))
+        assert classify_wait_change(*frames) is VisualChange.WEAK
+        local_frames.append(frames)
 
     def current_frame():
         if now() >= ready_s:
             return actionable
+        if local_feedback:
+            return local_frames[refreshes % 2][int(now() / update_s) % 2]
         frames = refreshed_progress if refreshes % 2 else progress
         return frames[int(now() / update_s) % len(frames)]
 
@@ -262,7 +320,7 @@ def test_long_wait_task_finishes_within_25_steps(
                 frame = current_frame()
                 continue
             mixed_reply = not awaiting_wait_reply and (
-                refresh_reply == "mixed"
+                refresh_reply in ("mixed", "local-mixed")
                 or (refresh_reply == "alternating" and refreshes % 2 == 0)
             )
             if refresh_reply and not awaiting_wait_reply:
@@ -285,18 +343,36 @@ def test_long_wait_task_finishes_within_25_steps(
                 assert (
                     pacing.episode_saved_wait_s <= max(previous_debt_s, limit_s) + 1e-9
                 )
-                assert pacing.episode_saved_wait_s == pytest.approx(
-                    max(0, previous_debt_s + 1.5 - elapsed)
-                )
-                if released is not None:
-                    assert pacing.episode_saved_wait_s <= limit_s + 1e-9
-                if released is not None and elapsed < 1.5:
+                if local_feedback and released is actionable:
+                    assert pacing.episode_saved_wait_s == 0
+                else:
+                    assert pacing.episode_saved_wait_s == pytest.approx(
+                        max(0, previous_debt_s + 1.5 - elapsed)
+                    )
+                if released is None:
+                    assert pacing.action_effect_sample is None
+                else:
+                    release_limit_s = (
+                        max(0, limit_s - 1.5)
+                        if pacing.last_wake_change is VisualChange.WEAK
+                        else limit_s
+                    )
+                    assert pacing.episode_saved_wait_s <= release_limit_s + 1e-9
+                if (
+                    released is not None
+                    and elapsed < 1.5
+                    and not (local_feedback and released is actionable)
+                ):
                     fast_waits += 1
+                    if local_feedback:
+                        assert pacing.last_wake_change is VisualChange.WEAK
+                        assert pacing.action_effect_sample is not None
                 change_probes = probe_times[int(mixed_reply) :]
                 if (
                     change_probes
+                    and not (local_feedback and released is actionable)
                     and previous_debt_s + 1.5 - (change_probes[0] - entered)
-                    > limit_s + 1e-9
+                    > (max(0, limit_s - 1.5) if local_feedback else limit_s) + 1e-9
                 ):
                     assert released is None or elapsed > change_probes[0] - entered
                     credit_delayed_waits += 1

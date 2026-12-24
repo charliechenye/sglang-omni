@@ -40,9 +40,15 @@ class WaitPace:
     remaining_steps: int = 0
     action_origin: ScreenSample | None = None
     action_region: NormalizedRegion | None = None
+    action_effect_sample: ScreenSample | None = None
     progress_credit: bool = False
+    last_wake_change: VisualChange | None = None
+
+    def action_attempted(self) -> None:
+        self._clear_action()
 
     def action_succeeded(self, region: NormalizedRegion | None = None) -> None:
+        self._clear_action()
         self.action_pending = True
         self.action_origin = self.baseline
         self.action_region = region
@@ -64,6 +70,7 @@ class WaitPace:
         self.action_pending = False
         self.action_origin = None
         self.action_region = None
+        self.action_effect_sample = None
 
     def _start_episode(self) -> None:
         self.episode_saved_wait_s = 0.0
@@ -73,10 +80,12 @@ class WaitPace:
         self._clear_action()
 
     def _observe_action_effect(self, sample: ScreenSample) -> None:
-        if self.action_origin is not None and action_visual_effect(
-            self.action_origin, sample, self.action_region
+        if (
+            self.action_effect_sample is None
+            and self.action_origin is not None
+            and action_visual_effect(self.action_origin, sample, self.action_region)
         ):
-            self._start_episode()
+            self.action_effect_sample = sample
         else:
             pass
 
@@ -87,8 +96,8 @@ class WaitPace:
             self._observe_action_effect(sample)
         else:
             pass
-        if final and self.action_pending:
-            # A Pure WAIT in this reply can still observe delayed feedback.
+        if final and (self.action_pending or self.action_effect_sample is not None):
+            # A Pure WAIT or a follow-up to a weak wake can still confirm this effect.
             self.action_pending = False
         elif final:
             self._clear_action()
@@ -105,6 +114,7 @@ class WaitPace:
     ) -> ScreenSample | None:
         baseline = self.baseline
         assert baseline is not None
+        self.last_wake_change = None
         entered = monotonic()
         ordinary_deadline = entered + WAIT_TIMEOUT_S
         hard_limit_s = self.episode_credit_limit_s
@@ -138,6 +148,7 @@ class WaitPace:
             else deadline
         )
         released = None
+        used_progress_credit = False
         while True:
             await sleep(max(0, min(next_poll, deadline) - monotonic()))
             remaining = deadline - monotonic()
@@ -154,28 +165,42 @@ class WaitPace:
                 next_poll = monotonic() + WAIT_POLL_S
                 continue
             else:
+                evidence = self.action_effect_sample
                 self._observe_action_effect(sample)
                 change = classify_wait_change(baseline, sample)
+                confirms_progress = (
+                    change is VisualChange.STRONG
+                    and evidence is not None
+                    and (
+                        evidence is baseline
+                        or classify_wait_change(evidence, sample) is VisualChange.STRONG
+                    )
+                )
             now = monotonic()
             next_poll = now + WAIT_POLL_S
             if now >= deadline:
                 break
             elif change is VisualChange.UNCHANGED:
                 continue
+            elif confirms_progress:
+                self._start_episode()
             else:
                 pass
 
+            use_progress_credit = self.progress_credit and change is VisualChange.STRONG
             limit_s = hard_limit_s if change is VisualChange.STRONG else weak_limit_s
             credit_available_at = ordinary_deadline + (
                 self.episode_saved_wait_s - limit_s
             )
             # Credit can become available between polls, but the releasing frame must be fresh.
-            if self.progress_credit or now + CREDIT_TOLERANCE_S >= credit_available_at:
+            if use_progress_credit or now + CREDIT_TOLERANCE_S >= credit_available_at:
                 if now < ordinary_deadline:
                     self.pressure = min(MAX_WAIT_PRESSURE, self.pressure + 1)
                 else:
                     pass
                 released = sample
+                self.last_wake_change = change
+                used_progress_credit = use_progress_credit
                 break
             else:
                 next_poll = min(next_poll, credit_available_at)
@@ -183,14 +208,13 @@ class WaitPace:
         # Only time spent in WAIT repays the time saved by earlier visual releases.
         delta_s = WAIT_TIMEOUT_S - (monotonic() - entered)
         self.saved_wait_s = max(0.0, self.saved_wait_s + delta_s)
-        episode_delta_s = (
-            min(0.0, delta_s)
-            if self.progress_credit and released is not None
-            else delta_s
-        )
+        episode_delta_s = min(0.0, delta_s) if used_progress_credit else delta_s
         self.episode_saved_wait_s = max(
             0.0, self.episode_saved_wait_s + episode_delta_s
         )
         self.progress_credit = False
-        self.action_pending = False
+        if self.last_wake_change is VisualChange.WEAK:
+            self.action_pending = False
+        else:
+            self._clear_action()
         return released

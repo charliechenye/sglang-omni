@@ -10,6 +10,7 @@ import httpx
 import pytest
 from gateway.executor import browser, executor, model, wait
 from gateway.executor.executor import Executor, Tabs
+from gateway.executor.screen import ScreenSample, VisualChange, classify_wait_change
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -228,7 +229,7 @@ def test_wait_pressure_survives_no_effect_click_and_resets_on_progress(monkeypat
         onclick="window.clicks=(window.clicks||0)+1;if(window.clicks===2){this.style.background='white';this.style.color='black'}">Go</button>"""
         async with browser_page(html) as page:
             runner = runner_for(page)
-            pressures, frames = [], []
+            observations, frames = [], []
             adaptive = wait.WaitPace.wait
             replies = [
                 "wait",
@@ -237,17 +238,34 @@ def test_wait_pressure_survives_no_effect_click_and_resets_on_progress(monkeypat
                 "wait",
                 "click 500 500 Go",
                 "wait",
+                "wait",
+                "wait",
                 "done finished",
             ]
 
             async def observe(self, capture):
-                pressures.append(self.pressure)
-                return await adaptive(self, capture)
+                pressure = self.pressure
+                had_evidence = self.action_effect_sample is not None
+                started = time.monotonic()
+                result = await adaptive(self, capture)
+                observations.append(
+                    (
+                        pressure,
+                        had_evidence,
+                        self.pressure,
+                        self.last_wake_change,
+                        self.episode_saved_wait_s,
+                        time.monotonic() - started,
+                    )
+                )
+                return result
 
             async def deltas(self, client, image, text):
                 turn = len(frames)
                 frames.append(image_from_request(image).getpixel((600, 388))[0])
-                if replies[turn] == "wait":
+                if turn == 6:
+                    await page.evaluate("document.body.style.background='navy'")
+                elif replies[turn] == "wait":
                     await page.locator("#ticker").evaluate(
                         "(e,n)=>e.textContent=n", turn + 1
                     )
@@ -257,9 +275,132 @@ def test_wait_pressure_survives_no_effect_click_and_resets_on_progress(monkeypat
             monkeypatch.setattr(Executor, "deltas", deltas)
             assert await runner.run("Wait and click Go twice") == "finished"
             assert await page.evaluate("window.clicks") == 2
-            assert pressures == [0, 1, 2, 0]
+            assert [item[0] for item in observations[:3]] == [0, 1, 2]
+            assert not observations[2][1]
+            assert observations[3][0] == observations[2][2] >= 2
+            assert observations[3][1] and observations[3][3] is VisualChange.WEAK
+            assert observations[3][4] > 0
+            assert observations[4][1] and observations[4][3] is VisualChange.STRONG
+            assert observations[4][2:5] == (1, VisualChange.STRONG, 0)
+            assert observations[5][0] == 1 and observations[5][5] < 1.0
             assert all(value < 30 for value in frames[:5])
             assert all(value > 220 for value in frames[5:])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", ["weak-ready", "weak-ticker", "strong-animation"])
+def test_post_wait_repeated_click_revalidates_changed_context(monkeypatch, scenario):
+    monkeypatch.setattr(executor, "MAX_STEPS", 25)
+
+    async def run():
+        html = """<style>
+        body{background:#222;color:white;margin:0}
+        #ticker{font:32px Arial;position:absolute;left:10px;top:10px}
+        #refresh{position:absolute;left:150px;top:380px;width:100px;height:40px;outline:none}
+        #panel{position:absolute;left:760px;right:0;top:0;bottom:0}
+        #panel.ready{background:white;color:black}
+        #finish{position:absolute;left:190px;top:380px;width:100px;height:40px}
+        </style>
+        <script>window.refreshes=window.finishes=0</script>
+        <span id="ticker">0</span><button id="refresh" onclick="window.refreshes++">Refresh</button>
+        <section id="panel"><button id="finish" hidden onclick="window.finishes++">Finish</button></section>"""
+        async with browser_page(html) as page:
+            runner = runner_for(page)
+            captured, frames, capture_counts, releases, feedback = [], [], [], [], []
+            real_screenshot = page.screenshot
+            adaptive = wait.WaitPace.wait
+            stale = scenario == "weak-ready"
+            strong_wake = scenario == "strong-animation"
+
+            async def screenshot(**options):
+                sample = await real_screenshot(**options)
+                captured.append(sample)
+                return sample
+
+            async def observe(self, capture, **options):
+                assert not releases
+                anchor_seen = False
+
+                async def change_after_anchor(deadline):
+                    nonlocal anchor_seen
+                    sample = await capture(deadline)
+                    if not anchor_seen:
+                        assert sample is not None
+                        anchor_seen = True
+                        if strong_wake:
+                            await page.evaluate(
+                                "document.querySelector('#panel').style.background='navy'"
+                            )
+                        else:
+                            await page.locator("#ticker").evaluate(
+                                "e => e.textContent='1'"
+                            )
+                    return sample
+
+                sample = await adaptive(self, change_after_anchor, **options)
+                assert sample is not None
+                assert self.last_wake_change is (
+                    VisualChange.STRONG if strong_wake else VisualChange.WEAK
+                )
+                releases.append(sample.data)
+                return sample
+
+            async def emit(event):
+                if event["type"] == "action_feedback" and event["status"] == "skipped":
+                    feedback.append(event)
+
+            async def deltas(self, client, image, text):
+                frames.append(base64.b64decode(image.split(",", 1)[1]))
+                capture_counts.append(len(captured))
+                if len(frames) == 1:
+                    yield "click 156 500 Refresh\nwait\n"
+                elif len(frames) == 2:
+                    assert frames[-1] == releases[0]
+                    assert image_from_request(image).getpixel((1200, 600))[0] < 100
+                    if stale:
+                        await page.evaluate(
+                            """() => {
+                            document.querySelector('#panel').classList.add('ready');
+                            document.querySelector('#finish').hidden = false;
+                        }"""
+                        )
+                    elif strong_wake:
+                        await page.evaluate(
+                            "document.querySelector('#panel').style.background='purple'"
+                        )
+                    else:
+                        await page.locator("#ticker").evaluate("e => e.textContent='2'")
+                    yield "click 156 500 Refresh\n" + ("wait\n" if stale else "")
+                elif len(frames) == 3 and stale:
+                    assert "SKIPPED" in text
+                    assert image_from_request(image).getpixel((1200, 600))[0] > 220
+                    assert await page.evaluate("window.refreshes") == 1
+                    yield "click 781 500 Finish\n"
+                else:
+                    yield "done finished\n"
+
+            monkeypatch.setattr(page, "screenshot", screenshot)
+            monkeypatch.setattr(runner, "emit", emit)
+            monkeypatch.setattr(wait.WaitPace, "wait", observe)
+            monkeypatch.setattr(Executor, "deltas", deltas)
+            assert await runner.run("Use the available control") == "finished"
+            assert await page.evaluate("[window.refreshes,window.finishes]") == (
+                [1, 1] if stale else [2, 0]
+            )
+            assert len(feedback) == int(stale)
+            assert [metric.action["action"] for metric in runner.metrics] == [
+                "click",
+                "wait",
+                "click",
+            ]
+            assert capture_counts == ([1, 4, 6, 8] if stale else [1, 4, 6])
+            assert len(captured) == capture_counts[-1]
+            assert classify_wait_change(
+                ScreenSample(frames[1]), ScreenSample(captured[4])
+            ) is (
+                VisualChange.WEAK if scenario == "weak-ticker" else VisualChange.STRONG
+            )
 
     asyncio.run(run())
 
