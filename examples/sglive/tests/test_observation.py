@@ -57,6 +57,102 @@ def virtual_clock(monkeypatch):
     return now, advance
 
 
+@pytest.mark.parametrize(
+    ("case", "initial_capture_s", "remaining_steps", "expected_probes_s"),
+    [
+        ("strong", 0.0, 24, [0.12]),
+        ("weak-only", 0.20, 24, [0.12, 0.24]),
+        ("unchanged", 0.0, 24, [0.12, 0.24]),
+        ("unavailable", 0.0, 24, [0.12, 0.24]),
+        ("credit-limited", 0.0, 13, [0.12, 0.24]),
+        ("slow-weak", 0.20, 24, [0.12, 0.32]),
+        ("late-start", 0.20, 24, [0.27]),
+    ],
+)
+def test_first_weak_backoff_allows_one_strong_only_probe(
+    monkeypatch,
+    virtual_clock,
+    case,
+    initial_capture_s,
+    remaining_steps,
+    expected_probes_s,
+):
+    now, advance = virtual_clock
+    before = plain_frame(20)
+    weak = with_ticker(before, 150)
+    other_weak = with_ticker(before, 110)
+    strong = plain_frame(255)
+    assert classify_wait_change(before, weak) is VisualChange.WEAK
+    assert classify_wait_change(weak, other_weak) is VisualChange.WEAK
+    assert classify_wait_change(weak, strong) is VisualChange.STRONG
+
+    async def run():
+        pacing = wait.WaitPace()
+        pacing.decision("tab", before, remaining_steps=24)
+
+        async def first_capture(deadline):
+            assert now() == pytest.approx(0.12)
+            await advance(initial_capture_s)
+            return weak
+
+        assert await pacing.wait(first_capture) is weak
+        assert pacing.last_wake_change is VisualChange.WEAK and pacing.pressure == 1
+        previous_debt_s = pacing.episode_saved_wait_s
+        assert previous_debt_s == pytest.approx(1.5 - now())
+        pacing.decision("tab", weak, remaining_steps=remaining_steps)
+        entered = now()
+        probe_times = []
+        release_frame = (
+            other_weak if case in ("weak-only", "slow-weak", "late-start") else strong
+        )
+        first_sample = {
+            "weak-only": ScreenSample(other_weak.data),
+            "slow-weak": ScreenSample(other_weak.data),
+            "unchanged": weak,
+            "unavailable": None,
+            "credit-limited": ScreenSample(strong.data),
+        }.get(case, release_frame)
+
+        async def second_capture(deadline):
+            probe_times.append(now() - entered)
+            assert pacing.pressure == 1 and pacing.baseline is weak
+            assert pacing.episode_saved_wait_s == previous_debt_s
+            assert pacing.last_wake_change is None and not pacing.progress_credit
+            if len(probe_times) == 1:
+                if case == "slow-weak":
+                    await advance(0.20)
+                return first_sample
+            return release_frame
+
+        async def delayed_sleep(seconds):
+            await advance(seconds + (0.15 if not probe_times else 0.0))
+
+        if case == "late-start":
+            monkeypatch.setattr(wait, "sleep", delayed_sleep)
+        assert await pacing.wait(second_capture) is release_frame
+        assert probe_times == pytest.approx(expected_probes_s)
+        assert pacing.last_wake_change is classify_wait_change(weak, release_frame)
+        assert pacing.pressure == 2 and not pacing.progress_credit
+        elapsed_s = now() - entered
+        assert elapsed_s == pytest.approx(expected_probes_s[-1])
+        assert pacing.episode_saved_wait_s == pytest.approx(
+            previous_debt_s + 1.5 - elapsed_s
+        )
+        assert pacing.saved_wait_s == pacing.episode_saved_wait_s
+
+        if case == "weak-only":
+            pacing.decision("tab", other_weak, remaining_steps=24)
+            entered = now()
+
+            async def higher_pressure_capture(deadline):
+                assert now() - entered == pytest.approx(0.48)
+                return strong
+
+            assert await pacing.wait(higher_pressure_capture) is strong
+
+    asyncio.run(run())
+
+
 def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
     now, advance = virtual_clock
     captures = []

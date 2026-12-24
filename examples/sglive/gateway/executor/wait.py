@@ -115,6 +115,7 @@ class WaitPace:
     ) -> ScreenSample | None:
         baseline = self.baseline
         assert baseline is not None
+        previous_wake_change = self.last_wake_change
         self.last_wake_change = None
         entered = monotonic()
         ordinary_deadline = entered + WAIT_TIMEOUT_S
@@ -144,11 +145,24 @@ class WaitPace:
         first_delay_s = WAIT_FIRST_WAKE_S * 2 ** (
             0 if pending_effect else self.pressure
         )
+        regular_first_poll = entered + first_delay_s
         next_poll = (
-            entered + first_delay_s
+            regular_first_poll
             if can_probe and (pending_effect or self.pressure < MAX_WAIT_PRESSURE)
             else deadline
         )
+        # A weak wake does not establish that strong progress is slow.
+        fast_probe_pending = (
+            can_probe
+            and post_action_surface is None
+            and not pending_effect
+            and self.pressure == 1
+            and previous_wake_change is VisualChange.WEAK
+        )
+        if fast_probe_pending:
+            next_poll = entered + WAIT_FIRST_WAKE_S
+        else:
+            pass
         released = None
         used_progress_credit = False
         while True:
@@ -157,6 +171,11 @@ class WaitPace:
             if remaining <= 0 or next_poll >= deadline:
                 break
             probe_started = monotonic()
+            strong_only = (
+                fast_probe_pending
+                and probe_started + CREDIT_TOLERANCE_S < regular_first_poll
+            )
+            fast_probe_pending = False
             try:
                 async with timeout(remaining):
                     sample = await capture(deadline)
@@ -165,7 +184,9 @@ class WaitPace:
             if monotonic() >= deadline:
                 break
             elif sample is None:
-                next_poll = monotonic() + WAIT_POLL_S
+                next_poll = (
+                    regular_first_poll if strong_only else monotonic() + WAIT_POLL_S
+                )
                 continue
             else:
                 evidence = self.action_effect_sample
@@ -180,10 +201,12 @@ class WaitPace:
                     )
                 )
             now = monotonic()
-            next_poll = now + WAIT_POLL_S
+            next_poll = regular_first_poll if strong_only else now + WAIT_POLL_S
             if now >= deadline:
                 break
-            elif change is VisualChange.UNCHANGED:
+            elif change is VisualChange.UNCHANGED or (
+                strong_only and change is VisualChange.WEAK
+            ):
                 continue
             elif confirms_progress:
                 self._start_episode()
@@ -221,8 +244,10 @@ class WaitPace:
                 self.last_wake_change = change
                 used_progress_credit = use_progress_credit
                 break
-            else:
+            elif not strong_only:
                 next_poll = min(next_poll, max(now, release_at))
+            else:
+                pass
 
         # Only time spent in WAIT repays the time saved by earlier visual releases.
         delta_s = WAIT_TIMEOUT_S - (monotonic() - entered)
