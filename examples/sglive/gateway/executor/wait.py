@@ -36,12 +36,23 @@ class WaitPace:
     saved_wait_s: float = 0.0
     action_pending: bool = False
     run_saved_wait_s: float = 0.0
+    remaining_steps: int = 0
 
     def action_succeeded(self) -> None:
         self.action_pending = True
 
-    def decision(self, surface: Hashable, sample: ScreenSample) -> None:
+    def decision(
+        self, surface: Hashable, sample: ScreenSample, *, remaining_steps: int
+    ) -> None:
+        self.remaining_steps = remaining_steps
         self._observe(surface, sample, final=True)
+
+    @property
+    def run_debt_limit_s(self) -> float:
+        repayment_capacity_s = (
+            max(0, self.remaining_steps - 2) * MAX_WAIT_COMPENSATION_S / 2
+        )
+        return MAX_SAVED_WAIT_S + min(MAX_SAVED_WAIT_S, repayment_capacity_s)
 
     def _observe(self, surface: Hashable, sample: ScreenSample, *, final: bool) -> None:
         progressed = surface != self.surface or (
@@ -64,7 +75,7 @@ class WaitPace:
         assert baseline is not None
         entered = monotonic()
         ordinary_deadline = entered + WAIT_TIMEOUT_S
-        run_limit_s = MAX_SAVED_WAIT_S
+        run_limit_s = self.run_debt_limit_s
         repayment_due_s = max(0.0, self.run_saved_wait_s - run_limit_s)
         deadline = ordinary_deadline + min(
             max(self.saved_wait_s, repayment_due_s), MAX_WAIT_COMPENSATION_S

@@ -649,7 +649,9 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                     else:
                         pass
                 if wait_pace is not None:
-                    wait_pace.decision(decision_surface, sample)
+                    wait_pace.decision(
+                        decision_surface, sample, remaining_steps=MAX_STEPS - step - 1
+                    )
                 else:
                     pass
                 async with aclosing(response) as stream:

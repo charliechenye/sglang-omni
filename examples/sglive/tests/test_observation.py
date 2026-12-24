@@ -51,7 +51,7 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
 
         for index, minimum in enumerate((0.12, 0.24, 0.48, 0.96)):
             await advance(4)
-            pacing.decision("tab", baseline)
+            pacing.decision("tab", baseline, remaining_steps=24)
             entered = now()
             assert await pacing.wait(capture) is changed
             assert now() - entered == pytest.approx(minimum)
@@ -61,7 +61,7 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
             )
             baseline, changed = changed, baseline
             if index < 3:
-                pacing.decision("tab", baseline)
+                pacing.decision("tab", baseline, remaining_steps=24)
                 entered = now()
                 assert await pacing.wait(quiet_capture) is None
                 payment = min(0.5, saved)
@@ -75,7 +75,7 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
 
         assert len(captures) == 4
         while saved > 0.00001:
-            pacing.decision("tab", baseline)
+            pacing.decision("tab", baseline, remaining_steps=24)
             entered = now()
             assert await pacing.wait(capture) is None
             payment = min(0.5, saved)
@@ -86,28 +86,28 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
             )
             baseline, changed = changed, baseline
 
-        pacing.decision("tab", baseline)
+        pacing.decision("tab", baseline, remaining_steps=24)
         entered = now()
         assert await pacing.wait(capture) is None
         assert now() - entered == pytest.approx(1.5)
         assert len(captures) == 4
 
-        pacing.decision("other tab", baseline)
+        pacing.decision("other tab", baseline, remaining_steps=24)
         entered = now()
         assert await pacing.wait(capture) is changed
         assert now() - entered == pytest.approx(0.12)
 
-        pacing.decision("other tab", changed)
+        pacing.decision("other tab", changed, remaining_steps=24)
         saved = pacing.saved_wait_s
         pacing.action_succeeded()
         await advance(4)
-        pacing.decision("other tab", changed)
+        pacing.decision("other tab", changed, remaining_steps=24)
         assert pacing.pressure == 1
         assert pacing.saved_wait_s == saved
         assert pacing.run_saved_wait_s == saved
 
         pacing.action_succeeded()
-        pacing.decision("other tab", baseline)
+        pacing.decision("other tab", baseline, remaining_steps=24)
         assert pacing.pressure == 0
         assert pacing.saved_wait_s == 0
         assert pacing.run_saved_wait_s == saved
@@ -121,7 +121,7 @@ def test_wait_pacing_continuous_motion_then_quiet(virtual_clock):
         assert pacing.run_saved_wait_s == pytest.approx(run_saved - 0.5)
 
         run_saved = pacing.run_saved_wait_s
-        pacing.decision("original tab", baseline)
+        pacing.decision("original tab", baseline, remaining_steps=24)
         assert pacing.pressure == 0
         assert pacing.saved_wait_s == 0
         assert pacing.run_saved_wait_s == run_saved
@@ -159,7 +159,7 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
 
         assert await pacing.wait(capture, post_action_surface="tab") is delayed
         assert starts == pytest.approx([0, 0.15 if immediate_progress else 0.24])
-        pacing.decision("tab", delayed)
+        pacing.decision("tab", delayed, remaining_steps=24)
         assert pacing.pressure == int(immediate_progress)
 
     asyncio.run(run())
@@ -172,8 +172,15 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
         (2.5, 0.3, 40, None),
         (1, 0.3, 26.5, "mixed"),
         (1, 0.3, 19, "separate"),
+        (1, 0.3, 26.5, "alternating"),
     ],
-    ids=["continuous-68s", "upload-40s", "mixed-refresh", "separate-refresh"],
+    ids=[
+        "continuous-68s",
+        "upload-40s",
+        "mixed-refresh",
+        "separate-refresh",
+        "alternating-refresh",
+    ],
 )
 @pytest.mark.parametrize("adaptive", [False, True], ids=["fixed", "adaptive"])
 def test_long_wait_task_finishes_within_25_steps(
@@ -208,7 +215,7 @@ def test_long_wait_task_finishes_within_25_steps(
             ready = frame is actionable
             if adaptive:
                 saved_before_decision = pacing.run_saved_wait_s
-                pacing.decision("tab", frame)
+                pacing.decision("tab", frame, remaining_steps=25 - step)
                 assert pacing.run_saved_wait_s == saved_before_decision
             await advance(reply_s)
             if clicked:
@@ -220,11 +227,15 @@ def test_long_wait_task_finishes_within_25_steps(
                 await advance(0.4)  # Normal post-click settle.
                 frame = current_frame()
                 continue
+            mixed_reply = not awaiting_wait_reply and (
+                refresh_reply == "mixed"
+                or (refresh_reply == "alternating" and refreshes % 2 == 0)
+            )
             if refresh_reply and not awaiting_wait_reply:
                 refreshes += 1
                 if adaptive:
                     pacing.action_succeeded()
-                if refresh_reply == "separate":
+                if not mixed_reply:
                     await advance(0.4)
                     frame = current_frame()
                     awaiting_wait_reply = True
@@ -232,11 +243,9 @@ def test_long_wait_task_finishes_within_25_steps(
             awaiting_wait_reply = False
             if adaptive:
                 previous_run_debt, entered = pacing.run_saved_wait_s, now()
-                run_limit_s = wait.MAX_SAVED_WAIT_S
+                run_limit_s = pacing.run_debt_limit_s
                 probe_times.clear()
-                options = (
-                    {"post_action_surface": "tab"} if refresh_reply == "mixed" else {}
-                )
+                options = {"post_action_surface": "tab"} if mixed_reply else {}
                 released = await pacing.wait(capture, **options)
                 elapsed = now() - entered
                 assert (
@@ -248,11 +257,11 @@ def test_long_wait_task_finishes_within_25_steps(
                 )
                 if released is not None and elapsed < 1.5:
                     fast_waits += 1
-                change_probes = probe_times[int(refresh_reply == "mixed") :]
+                change_probes = probe_times[int(mixed_reply) :]
                 first_probe_s = change_probes[0] - entered if change_probes else elapsed
                 if (
-                    previous_run_debt + 1.5 - 0.12 > run_limit_s
-                    and first_probe_s > 0.12
+                    previous_run_debt + 1.5 - 0.12 > run_limit_s + 1e-9
+                    and first_probe_s > 0.12 + 1e-9
                 ):
                     credit_delayed_waits += 1
                 frame = released or current_frame()
@@ -281,10 +290,11 @@ def test_mixed_wait_schedules_probes_using_remaining_credit(
 
     async def run():
         pacing = wait.WaitPace()
-        pacing.decision("tab", before)
-        pacing.action_succeeded()
-        pacing.saved_wait_s = 0.5
+        pacing.decision("tab", before, remaining_steps=24)
         pacing.run_saved_wait_s = run_debt_s
+        pacing.decision("tab", before, remaining_steps=2)
+        pacing.saved_wait_s = 0.5
+        pacing.action_succeeded()
         captures = []
 
         async def capture(deadline):
@@ -297,5 +307,42 @@ def test_mixed_wait_schedules_probes_using_remaining_credit(
         assert now() == pytest.approx(elapsed_s)
         assert captures == pytest.approx([0.0, elapsed_s] if releases else [0.0])
         assert pacing.run_saved_wait_s == pytest.approx(remaining_debt_s)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mixed_reply", [False, True], ids=["pure", "mixed"])
+def test_short_interaction_keeps_five_fast_waits(virtual_clock, mixed_reply):
+    now, _ = virtual_clock
+    black, gray, white = [plain_frame(shade) for shade in (0, 128, 255)]
+
+    async def run():
+        pacing = wait.WaitPace()
+        frame = black
+        for transition in range(5):
+            remaining_steps = 24 - transition * (1 if mixed_reply else 2)
+            pacing.decision("tab", frame, remaining_steps=remaining_steps)
+            pacing.action_succeeded()
+            updated = white if frame is black else black
+            if mixed_reply:
+                samples = iter((gray, updated))
+                options = {"post_action_surface": "tab"}
+            else:
+                pacing.decision("tab", gray, remaining_steps=remaining_steps - 1)
+                samples = iter((updated,))
+                options = {}
+            entered = now()
+
+            async def capture(deadline):
+                assert now() < deadline
+                return next(samples)
+
+            frame = await pacing.wait(capture, **options)
+            assert frame is updated
+            assert now() - entered == pytest.approx(0.12)
+            assert pacing.run_saved_wait_s <= pacing.run_debt_limit_s
+
+        assert pacing.run_saved_wait_s == pytest.approx(5 * (1.5 - 0.12))
+        assert pacing.run_saved_wait_s > 4.0
 
     asyncio.run(run())
