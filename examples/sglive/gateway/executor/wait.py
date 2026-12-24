@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Protocol
 
-from gateway.executor.screen import ScreenSample, looks_same, small_change
+from gateway.executor.screen import (
+    NormalizedRegion,
+    ScreenSample,
+    VisualChange,
+    action_visual_effect,
+    classify_wait_change,
+)
 
 WAIT_TIMEOUT_S = 1.5
 WAIT_FIRST_WAKE_S = 0.12
@@ -16,12 +22,7 @@ WAIT_POLL_S = 0.2
 MAX_WAIT_COMPENSATION_S = 0.5
 MAX_WAIT_PRESSURE = 4
 MAX_SAVED_WAIT_S = 4.0
-
-
-def changed(before: ScreenSample, after: ScreenSample) -> bool:
-    return before.data != after.data and (
-        not looks_same(before, after) or bool(small_change(before, after))
-    )
+CREDIT_TOLERANCE_S = 1e-9
 
 
 class CaptureSample(Protocol):
@@ -35,11 +36,16 @@ class WaitPace:
     pressure: int = 0
     saved_wait_s: float = 0.0
     action_pending: bool = False
-    run_saved_wait_s: float = 0.0
+    episode_saved_wait_s: float = 0.0
     remaining_steps: int = 0
+    action_origin: ScreenSample | None = None
+    action_region: NormalizedRegion | None = None
+    progress_credit: bool = False
 
-    def action_succeeded(self) -> None:
+    def action_succeeded(self, region: NormalizedRegion | None = None) -> None:
         self.action_pending = True
+        self.action_origin = self.baseline
+        self.action_region = region
 
     def decision(
         self, surface: Hashable, sample: ScreenSample, *, remaining_steps: int
@@ -48,25 +54,51 @@ class WaitPace:
         self._observe(surface, sample, final=True)
 
     @property
-    def run_debt_limit_s(self) -> float:
+    def episode_credit_limit_s(self) -> float:
         repayment_capacity_s = (
             max(0, self.remaining_steps - 2) * MAX_WAIT_COMPENSATION_S / 2
         )
-        return MAX_SAVED_WAIT_S + min(MAX_SAVED_WAIT_S, repayment_capacity_s)
+        return min(MAX_SAVED_WAIT_S, repayment_capacity_s)
+
+    def _clear_action(self) -> None:
+        self.action_pending = False
+        self.action_origin = None
+        self.action_region = None
+
+    def _start_episode(self) -> None:
+        self.episode_saved_wait_s = 0.0
+        self.saved_wait_s = 0.0
+        self.pressure = 0
+        self.progress_credit = True
+        self._clear_action()
+
+    def _observe_action_effect(self, sample: ScreenSample) -> None:
+        if self.action_origin is not None and action_visual_effect(
+            self.action_origin, sample, self.action_region
+        ):
+            self._start_episode()
+        else:
+            pass
 
     def _observe(self, surface: Hashable, sample: ScreenSample, *, final: bool) -> None:
-        progressed = surface != self.surface or (
-            self.action_pending
-            and self.baseline is not None
-            and (not final or self.pressure or self.saved_wait_s)
-            and changed(self.baseline, sample)
-        )
-        if progressed:
-            self.pressure = 0
-            self.saved_wait_s = 0.0
-        if progressed or final:
+        if self.surface is not None and surface != self.surface:
+            self._start_episode()
+        elif surface == self.surface:
+            self._observe_action_effect(sample)
+        else:
+            pass
+        if final and self.action_pending:
+            # A Pure WAIT in this reply can still observe delayed feedback.
             self.action_pending = False
+        elif final:
+            self._clear_action()
+        else:
+            pass
         self.surface, self.baseline = surface, sample
+
+    def _compensation_s(self, episode_limit_s: float) -> float:
+        repayment_due_s = max(0.0, self.episode_saved_wait_s - episode_limit_s)
+        return min(max(self.saved_wait_s, repayment_due_s), MAX_WAIT_COMPENSATION_S)
 
     async def wait(
         self, capture: CaptureSample, *, post_action_surface: Hashable | None = None
@@ -75,11 +107,9 @@ class WaitPace:
         assert baseline is not None
         entered = monotonic()
         ordinary_deadline = entered + WAIT_TIMEOUT_S
-        run_limit_s = self.run_debt_limit_s
-        repayment_due_s = max(0.0, self.run_saved_wait_s - run_limit_s)
-        deadline = ordinary_deadline + min(
-            max(self.saved_wait_s, repayment_due_s), MAX_WAIT_COMPENSATION_S
-        )
+        hard_limit_s = self.episode_credit_limit_s
+        weak_limit_s = max(0.0, hard_limit_s - WAIT_TIMEOUT_S)
+        deadline = ordinary_deadline + self._compensation_s(hard_limit_s)
         can_probe = True
         if post_action_surface is not None:
             try:
@@ -93,16 +123,18 @@ class WaitPace:
                 # The anchor absorbs immediate action effects before probing for changes.
                 self._observe(post_action_surface, anchor, final=False)
                 baseline = anchor
-                deadline = ordinary_deadline + min(
-                    max(self.saved_wait_s, repayment_due_s), MAX_WAIT_COMPENSATION_S
-                )
+                deadline = ordinary_deadline + self._compensation_s(hard_limit_s)
         else:
             pass
-        budget_delay_s = max(0.0, WAIT_TIMEOUT_S + self.run_saved_wait_s - run_limit_s)
-        first_delay_s = max(WAIT_FIRST_WAKE_S * 2**self.pressure, budget_delay_s)
+        pending_effect = (
+            self.action_origin is not None and self.action_region is not None
+        )
+        first_delay_s = WAIT_FIRST_WAKE_S * 2 ** (
+            0 if pending_effect else self.pressure
+        )
         next_poll = (
             entered + first_delay_s
-            if can_probe and self.pressure < MAX_WAIT_PRESSURE
+            if can_probe and (pending_effect or self.pressure < MAX_WAIT_PRESSURE)
             else deadline
         )
         released = None
@@ -116,17 +148,49 @@ class WaitPace:
                     sample = await capture(deadline)
             except TimeoutError:
                 break
-            if sample is not None and changed(baseline, sample):
-                now = monotonic()
-                if now < deadline:
-                    if now < ordinary_deadline:
-                        self.pressure += 1
-                    released = sample
+            if monotonic() >= deadline:
                 break
-            next_poll = monotonic() + WAIT_POLL_S
+            elif sample is None:
+                next_poll = monotonic() + WAIT_POLL_S
+                continue
+            else:
+                self._observe_action_effect(sample)
+                change = classify_wait_change(baseline, sample)
+            now = monotonic()
+            next_poll = now + WAIT_POLL_S
+            if now >= deadline:
+                break
+            elif change is VisualChange.UNCHANGED:
+                continue
+            else:
+                pass
+
+            limit_s = hard_limit_s if change is VisualChange.STRONG else weak_limit_s
+            credit_available_at = ordinary_deadline + (
+                self.episode_saved_wait_s - limit_s
+            )
+            # Credit can become available between polls, but the releasing frame must be fresh.
+            if self.progress_credit or now + CREDIT_TOLERANCE_S >= credit_available_at:
+                if now < ordinary_deadline:
+                    self.pressure = min(MAX_WAIT_PRESSURE, self.pressure + 1)
+                else:
+                    pass
+                released = sample
+                break
+            else:
+                next_poll = min(next_poll, credit_available_at)
 
         # Only time spent in WAIT repays the time saved by earlier visual releases.
         delta_s = WAIT_TIMEOUT_S - (monotonic() - entered)
         self.saved_wait_s = max(0.0, self.saved_wait_s + delta_s)
-        self.run_saved_wait_s = max(0.0, self.run_saved_wait_s + delta_s)
+        episode_delta_s = (
+            min(0.0, delta_s)
+            if self.progress_credit and released is not None
+            else delta_s
+        )
+        self.episode_saved_wait_s = max(
+            0.0, self.episode_saved_wait_s + episode_delta_s
+        )
+        self.progress_credit = False
+        self.action_pending = False
         return released

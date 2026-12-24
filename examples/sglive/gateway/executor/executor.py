@@ -49,6 +49,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import JSHandle, Page, async_playwright
 
 MAX_STEPS = settings.max_steps
+WAIT_ACTION_RADIUS_PX = 48
 # How many steps in a row may be skipped because the screen changed under them, before the request is given up.
 SKIPS_IN_A_ROW = 3
 DUMP_COUNTER = itertools.count(1)
@@ -1143,7 +1144,22 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             and status == "succeeded"
                             and action["action"] != "wait"
                         ):
-                            wait_pace.action_succeeded()
+                            width, height = self.image_size
+                            if (
+                                pixel is not None
+                                and 0 <= pixel[0] < width
+                                and 0 <= pixel[1] < height
+                            ):
+                                x, y = pixel
+                                region = (
+                                    max(0, x - WAIT_ACTION_RADIUS_PX) / width,
+                                    max(0, y - WAIT_ACTION_RADIUS_PX) / height,
+                                    min(width, x + WAIT_ACTION_RADIUS_PX) / width,
+                                    min(height, y + WAIT_ACTION_RADIUS_PX) / height,
+                                )
+                            else:
+                                region = None
+                            wait_pace.action_succeeded(region)
                         else:
                             pass
                         screen_action_history_indices.append(last_screen_history_index)

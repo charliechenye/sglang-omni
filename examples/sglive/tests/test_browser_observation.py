@@ -222,10 +222,10 @@ def test_delayed_change_wakes_and_model_gets_fresh_jpeg(monkeypatch, mode):
 def test_wait_pressure_survives_no_effect_click_and_resets_on_progress(monkeypatch):
     async def run():
         html = """<body style="background:black">
-        <style>button {appearance:none;outline:none;background:#eee;color:black;border:0}</style>
+        <style>button {appearance:none;outline:none;background:#151515;color:white;border:0}</style>
         <span id="ticker" style="color:white">0</span>
         <button style="position:absolute;left:590px;top:380px;width:100px;height:40px"
-        onclick="window.clicks=(window.clicks||0)+1;if(window.clicks===2)document.body.style.background='white'">Go</button>"""
+        onclick="window.clicks=(window.clicks||0)+1;if(window.clicks===2){this.style.background='white';this.style.color='black'}">Go</button>"""
         async with browser_page(html) as page:
             runner = runner_for(page)
             pressures, frames = [], []
@@ -246,7 +246,7 @@ def test_wait_pressure_survives_no_effect_click_and_resets_on_progress(monkeypat
 
             async def deltas(self, client, image, text):
                 turn = len(frames)
-                frames.append(image_from_request(image).getpixel((20, 700))[0])
+                frames.append(image_from_request(image).getpixel((600, 388))[0])
                 if replies[turn] == "wait":
                     await page.locator("#ticker").evaluate(
                         "(e,n)=>e.textContent=n", turn + 1
