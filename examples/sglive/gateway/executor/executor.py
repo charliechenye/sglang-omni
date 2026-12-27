@@ -160,15 +160,17 @@ class ScreenPrefill(FramePrefill):
         self.camera.draw_help, self.camera.hold_help = await self.camera.offers(
             task or self.head
         )
+        image = data_url(shot)
+        system = self.camera.line_system_prompt()
         # Note (Jiaxin Deng): sglang may keep its state just past the shared text, where no other text can reuse it;
         # a second request with a different ending makes it keep one before that.
         return [
             self.camera.request(
                 line_body(
                     self.camera.model,
-                    data_url(shot),
+                    image,
                     REQUEST + self.head + ending,
-                    self.camera.line_system_prompt(),
+                    system,
                 )
             )
             for ending in ("", "-")
@@ -283,7 +285,6 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
     prefill: FramePrefill | None = None
     native_draft_target: str | None = None
     native_draft_permission: int | None = None
-    native_observation: tuple | None = None
     # What the model wrote down, each with its page's label; the history shows only its newest lines, every step all of these.
     notes: list[tuple[str, str]] = field(default_factory=list)
     remind_before_leaving: bool = field(default=False, init=False)
@@ -640,11 +641,6 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                 pending = None
                 if MACOS:
                     self.image_size = fence.image_size
-                    if pending_frame is None and self.native_observation is not None:
-                        pending_frame, self.native_observation = (
-                            self.native_observation,
-                            None,
-                        )
                     if (
                         pending_frame is not None
                         and self.may_act.is_set()
@@ -1146,6 +1142,14 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                     self.native_draft_permission = None
                 else:
                     pass
+                if (
+                    MACOS
+                    and step == 0
+                    and self.screen
+                    and not task.startswith(self.screen.head)
+                ):
+                    self.screen.close()
+                    self.screen = None
                 prefilled = (
                     await self.screen.claim((await self.screen.bodies(shot, task))[1])
                     if step == 0 and self.screen
