@@ -1295,6 +1295,9 @@ class BrowserActions:
         try:
             yield
         finally:
+            if self.first_prefill:
+                self.first_prefill.close()
+                self.first_prefill = None
             if self.prefill:
                 self.prefill.close()
             else:
