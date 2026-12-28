@@ -4444,6 +4444,7 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
         monkeypatch.setattr(subprocess, "Popen", start_bar)
 
         async with server.lifespan(server.app):
+            bar_process = gateway.bar
             client = Mock(
                 client=Mock(host="127.0.0.1"),
                 headers={},
@@ -4511,6 +4512,8 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
                 cwd=session_options.ROOT,
             )
             bar.wait.assert_called_once()
+            bar_process.writer.join(timeout=1)
+            assert not bar_process.writer.is_alive()
             lines = bar.stdin.__enter__.return_value.write.call_args_list
             events = [json.loads(call.args[0]) for call in lines]
             assert [event for event in events if event["type"] == "language"] == [
