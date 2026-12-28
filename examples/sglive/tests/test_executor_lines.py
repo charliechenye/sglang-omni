@@ -4775,14 +4775,13 @@ def test_no_command_logs_claude_stop_reason(
 
         @property
         async def text_stream(self) -> AsyncIterator[str]:
-            if False:
-                yield ""
-            else:
-                pass
+            yield ""
 
         async def get_final_message(self) -> Mock:
             return Mock(stop_reason=self.reason)
 
+    timing = Mock()
+    monkeypatch.setattr(model, "MODEL_TIMING", Mock(get=Mock(return_value=timing)))
     reasons = iter(["max_tokens", "refusal"])
 
     async def read() -> list[tuple[dict[str, str | int], str]]:
@@ -4800,6 +4799,7 @@ def test_no_command_logs_claude_stop_reason(
         actions = asyncio.run(read())
 
     assert actions == []
+    timing.text_received.assert_not_called()
     warnings = [
         record.getMessage()
         for record in caplog.records
