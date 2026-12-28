@@ -177,7 +177,7 @@ func TestGatewayGetsSecretsOnlyOnItsInput(t *testing.T) {
 				t.Errorf("%s in %s", secret, seen)
 			}
 		}
-		want := []string{"-I", "-B", "-m", "gateway", "--supervised", "--desktop", "--native-client", "--executor-notes",
+		want := []string{"-I", "-B", "-m", "gateway", "--supervised", "--desktop", "--native-client", "--executor-notes", "--listen-prefill", "auto",
 			"--executor-base-url", testModel.BaseURL, "--executor-model", testModel.Name, "--session-log-dir", "/tmp/logs"}
 		if !slices.Equal(run.Args[1:], want) {
 			t.Errorf("arguments %q", run.Args)

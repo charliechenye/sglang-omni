@@ -87,6 +87,9 @@ class Settings(BaseModel):
     vision_model: str = option(
         "", "models", "screenshot executor model (default: --executor-model)"
     )
+    listen_prefill: Literal["off", "auto", "on"] = option(
+        "off", "models", "prefill the screen during speech when the backend supports it"
+    )
     vision_reasoning: str | None = option(
         None, "models", "reasoning_effort of the screenshot executor, for example low"
     )

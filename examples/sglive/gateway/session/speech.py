@@ -59,6 +59,7 @@ MAX_CARRIED_BYTES = 60 * 16000 * 2
 LISTEN_PREFILL = os.environ.get("LISTEN_PREFILL") == "1"
 # Note (Jiaxin Deng): per utterance, so an animated page or a failing server cannot keep the GPU busy.
 LISTEN_PREFILL_SENDS = 12
+NATIVE_LISTEN_PREFILL_SENDS = 4
 LISTEN_PREFILL_PERIOD_S = 0.125
 
 
@@ -286,12 +287,12 @@ class Speech:
 
     def open_screen(self) -> None:
         if (
-            LISTEN_PREFILL
+            (MACOS or LISTEN_PREFILL)
             and self.listen_prefill
             and STYLE == "line"
             and (not DESKTOP or MACOS)
             and not model_profile(VISION_MODEL).anthropic_api
-            and is_own_server(VISION_URL)
+            and (MACOS or is_own_server(VISION_URL))
             and not self.dictating
             and not self.pending_confirm
             and not self.pending_question
@@ -304,6 +305,7 @@ class Speech:
                 camera.emit,
                 camera.key_variable,
                 camera=camera,
+                native_listen=MACOS,
                 warmed=deque(maxlen=LISTEN_PREFILL_SENDS),
             )
             if MACOS:
@@ -316,6 +318,8 @@ class Speech:
         if self.screen_task:
             self.screen_task.cancel()
             self.screen_task = None
+        if MACOS and self.screen:
+            self.screen.close()
 
     def close_screen(self) -> None:
         self.pause_screen()
@@ -331,7 +335,12 @@ class Speech:
     async def prefill_screen(self, screen: ScreenPrefill) -> None:
         """Keeps the current screen prefilled until the utterance ends, one request at a time."""
         previous_sample = None
-        while self.speech and self.clients and screen.sent < LISTEN_PREFILL_SENDS:
+        while (
+            self.speech
+            and self.clients
+            and screen.sent
+            < (NATIVE_LISTEN_PREFILL_SENDS if MACOS else LISTEN_PREFILL_SENDS)
+        ):
             if not screen.inflight:
                 try:
                     if MACOS:

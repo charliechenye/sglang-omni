@@ -6,6 +6,7 @@ import json
 import os
 import unittest
 from collections.abc import AsyncIterator, Iterator, Sequence
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -14,10 +15,16 @@ from gateway.executor import prefill as executor_prefill
 from gateway.executor import requests as executor_requests
 from gateway.executor import tabs as tabs_module
 from gateway.executor.executor import Executor
-from gateway.executor.prefill import FramePrefill
+from gateway.executor.prefill import (
+    FramePrefill,
+    prefix_request,
+    supports_listen_prefill,
+)
 from gateway.executor.requests import line_body
 from gateway.executor.screen import ScreenSample
 from gateway.executor.tabs import Tabs
+from gateway.session import speech
+from gateway.session.gateway import ModelClient
 from PIL import Image
 
 
@@ -531,3 +538,120 @@ class SettleTest(unittest.IsolatedAsyncioTestCase):
             ],
             executor_requests.data_url(jpeg(50)),
         )
+
+
+def test_listen_capability_requires_cache_and_load_reporting() -> None:
+    async def run(cache: bool | None, loads: list) -> tuple[bool, list[str]]:
+        paths = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            if request.url.path.endswith("/server_info"):
+                return httpx.Response(200, json={"disable_radix_cache": cache})
+            return httpx.Response(200, json={"loads": loads})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            supported = await supports_listen_prefill(
+                client, "https://example.org/proxy/v1", "EXECUTOR_API_KEY"
+            )
+        return supported, paths
+
+    idle = [{"num_running_reqs": 0, "num_waiting_reqs": 0, "num_total_tokens": 0}]
+    assert asyncio.run(run(False, idle)) == (
+        True,
+        ["/proxy/server_info", "/proxy/v1/loads"],
+    )
+    assert not asyncio.run(run(True, idle))[0]
+    assert not asyncio.run(run(None, idle))[0]
+    assert not asyncio.run(run(False, []))[0]
+    assert prefix_request({"max_completion_tokens": 50}) == {"max_completion_tokens": 1}
+    assert prefix_request({"max_tokens": 50}) == {"max_tokens": 1}
+
+
+def test_native_listen_does_not_retry_failed_posts() -> None:
+    async def run() -> None:
+        posts = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "loads": [
+                            {
+                                "num_running_reqs": 0,
+                                "num_waiting_reqs": 0,
+                                "num_total_tokens": 0,
+                            }
+                        ]
+                    },
+                )
+            posts.append(request)
+            return httpx.Response(500)
+
+        async with ModelClient(transport=httpx.MockTransport(respond)) as client:
+            owner = FramePrefill(
+                "http://localhost/v1", client, AsyncMock(), native_listen=True
+            )
+            owner.warm(body(10), origin="listen_prefill")
+            await asyncio.gather(*owner.inflight.values())
+            assert owner.sent == len(posts) == 1
+            owner.close()
+
+    asyncio.run(run())
+
+
+def test_native_listen_pause_and_admission_deduplicate(monkeypatch) -> None:
+    monkeypatch.setattr(speech, "MACOS", True)
+
+    async def run() -> None:
+        checking = asyncio.Event()
+        release = asyncio.Event()
+        loads, posts = [], []
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                loads.append(request)
+                if len(loads) == 1:
+                    checking.set()
+                    await release.wait()
+                if len(loads) == 2:
+                    return httpx.Response(200, json={"loads": []})
+                return httpx.Response(
+                    200,
+                    json={
+                        "loads": [
+                            {
+                                "num_running_reqs": 0,
+                                "num_waiting_reqs": 0,
+                                "num_total_tokens": 0,
+                            }
+                        ]
+                    },
+                )
+            posts.append(request)
+            return reply("x")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            owner = executor.ScreenPrefill(
+                "http://localhost/v1", client, AsyncMock(), native_listen=True
+            )
+            owner.warm(body(1), origin="listen_prefill")
+            pending = list(owner.inflight.values())
+            await checking.wait()
+            session = SimpleNamespace(screen_task=None, screen=owner)
+            speech.Speech.pause_screen(session)
+            release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            owner.warm(body(1), origin="listen_prefill")
+            owner.warm(body(2), origin="listen_prefill")
+            await asyncio.gather(*owner.inflight.values())
+            owner.warm(body(2), origin="listen_prefill")
+            for shade in range(3, 8):
+                owner.warm(body(shade), origin="listen_prefill")
+                await asyncio.gather(*owner.inflight.values())
+            assert len(loads) == 6
+            assert len(posts) == owner.sent == 4
+            owner.close()
+
+    asyncio.run(run())

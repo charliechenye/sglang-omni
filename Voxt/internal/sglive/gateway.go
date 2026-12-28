@@ -19,7 +19,7 @@ import (
 
 // gatewayMode is how the gateway in the app works: the original SGLive on the
 // desktop, with its own bar and microphone.
-var gatewayMode = []string{"--supervised", "--desktop", "--native-client", "--executor-notes"}
+var gatewayMode = []string{"--supervised", "--desktop", "--native-client", "--executor-notes", "--listen-prefill", "auto"}
 
 const (
 	// gatewayReadyWait bounds a start. The first one after an update reads

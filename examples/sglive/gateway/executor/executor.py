@@ -1285,11 +1285,19 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                 ):
                     self.screen.close()
                     self.screen = None
+                if MACOS and step == 0 and self.screen:
+                    self.screen.close()
                 if self.first_prefill and step != 0:
                     self.first_prefill.close()
                     self.first_prefill = None
                 prefilled = (
-                    await self.screen.claim((await self.screen.bodies(shot, task))[1])
+                    (
+                        False
+                        if MACOS
+                        else await self.screen.claim(
+                            (await self.screen.bodies(shot, task))[1]
+                        )
+                    )
                     if step == 0 and self.screen
                     else (
                         await self.first_prefill.claim(

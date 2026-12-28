@@ -8,6 +8,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from gateway.config import settings
@@ -134,6 +135,46 @@ class DraftReply:
                 await asyncio.wait([self.writing])
 
 
+def prefix_request(body: dict) -> dict:
+    """Preserve the executor's token field while limiting speculative generation."""
+    field_name = (
+        "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+    )
+    return {
+        key: value
+        for key, value in body.items()
+        if key not in ("max_tokens", "max_completion_tokens")
+    } | {field_name: 1}
+
+
+async def supports_listen_prefill(
+    client: httpx.AsyncClient, base_url: str, key_variable: str
+) -> bool:
+    """Require explicit SGLang cache and load reporting before speculative requests."""
+    root = urlsplit(base_url)
+    path = root.path.rstrip("/").removesuffix("/v1")
+    server_info = urlunsplit((root.scheme, root.netloc, f"{path}/server_info", "", ""))
+    try:
+        async with asyncio.timeout(2):
+            response = await client.get(
+                server_info, headers=executor_headers(key_variable)
+            )
+            info = response.json() if response.is_success else None
+            if (
+                not isinstance(info, dict)
+                or info.get("disable_radix_cache") is not False
+            ):
+                return False
+            probe = FramePrefill(base_url, client, unused_event, key_variable)
+            return await probe.load_busy(2) is not None
+    except (TimeoutError, httpx.HTTPError, ValueError):
+        return False
+
+
+async def unused_event(event: dict) -> None:
+    pass
+
+
 @dataclass
 class FramePrefill:
     """Sends a screenshot ahead of the step that will read it, when the server has nothing else to do."""
@@ -142,6 +183,8 @@ class FramePrefill:
     client: httpx.AsyncClient
     emit: Callable[[dict], Awaitable[None]]
     key_variable: str = "EXECUTOR_API_KEY"
+    native_listen: bool = False
+    considered: set[bytes] = field(default_factory=set)
     inflight: dict[bytes, asyncio.Task] = field(default_factory=dict)
     warmed: collections.deque = field(
         default_factory=lambda: collections.deque(maxlen=4)
@@ -163,6 +206,10 @@ class FramePrefill:
     ) -> None:
         """Sends a request early, in place of the one before it, whose screen has changed since."""
         key = request_key(body)
+        if origin == "listen_prefill" and self.native_listen:
+            if key in self.considered or self.inflight or self.sent >= 4:
+                return
+            self.considered.add(key)
         if key in self.inflight or key in self.replies or key in self.warmed:
             return
         else:
@@ -198,12 +245,15 @@ class FramePrefill:
         """Whether an SGLang server has other requests; a server that does not report its load counts as idle."""
         return await self.load_busy(LOADS_TIMEOUT_S) is True
 
-    async def load_busy(self, timeout_s: float) -> bool | None:
+    async def load_busy(
+        self, timeout_s: float, *, no_retry: bool = False
+    ) -> bool | None:
         """Return the reported load, or None when idle cannot be confirmed."""
         reply = await self.client.get(
             f"{self.base_url}/loads",
             headers=executor_headers(self.key_variable),
             timeout=timeout_s,
+            extensions={"no_retry": True} if no_retry else None,
         )
         try:
             loads = reply.json()["loads"] if reply.is_success else []
@@ -238,7 +288,10 @@ class FramePrefill:
     ) -> None:
         try:
             # Note (Jiaxin Deng): on a shared server a prefill delays the steps of every session more than it saves.
-            if not is_replacing and await self.busy():
+            if origin == "listen_prefill" and self.native_listen:
+                if await self.load_busy(LOADS_TIMEOUT_S, no_retry=True) is not False:
+                    return
+            elif not is_replacing and await self.busy():
                 loop = asyncio.get_running_loop()
                 if (
                     retry_until is None
@@ -285,14 +338,19 @@ class FramePrefill:
                     f"{self.base_url}/chat/completions",
                     json=(
                         with_call_id(
-                            body if self.drafts else {**body, "max_tokens": 1},
+                            body if self.drafts else prefix_request(body),
                             call_id,
                             self.base_url,
                         )
                         if call_id is not None
-                        else {**body, "max_tokens": 1}
+                        else prefix_request(body)
                     ),
                     headers=executor_headers(self.key_variable),
+                    extensions=(
+                        {"no_retry": True}
+                        if origin == "listen_prefill" and self.native_listen
+                        else None
+                    ),
                 ) as reply:
                     reply.raise_for_status()
                     async for raw in sse_lines(reply):
