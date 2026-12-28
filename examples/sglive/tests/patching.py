@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -85,6 +86,12 @@ class FakeObservation:
         self.started_at = 0
         self.published_at = 0
         self.last_outcome = "invalidated"
+
+    dispatch_completed_at = 0
+
+    async def visual_probe(self, after, deadline):
+        await asyncio.sleep(max(0, deadline - time.monotonic()))
+        return None
 
     async def capture(self, deadline, *, required=False):
         async def sample(target, deadline, *, not_before=0):

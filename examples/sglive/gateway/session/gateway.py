@@ -94,13 +94,6 @@ MEMORY_RECENT_EVENTS = 16
 WAITING_REQUESTS = 5
 
 
-def native_listen_policy(prefill: bool, ahead: bool, url: str) -> tuple[bool, bool]:
-    """Choose one native Listen optimization for the endpoint."""
-    prefill = prefill and is_own_server(url)
-    return prefill, ahead and not prefill
-
-
-# The order in which models_ready names the local models.
 MODEL_ORDER = ("router", "executor", "asr")
 MEMORY_BUDGET_CHARACTERS = 2000
 # The conversations of a client whose memory is kept; the one used longest ago is forgotten first.

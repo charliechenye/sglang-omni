@@ -55,6 +55,8 @@ from gateway.executor.screen import (
     no_effect,
     ordinary_settle_ready,
     sequence_feedback,
+    spatial_visual_change,
+    strong_rgb_change,
 )
 from gateway.executor.tabs import Tabs
 from playwright.async_api import ElementHandle
@@ -644,14 +646,10 @@ class BrowserActions:
         observed_wait=False,
         held_proposal=False,
     ) -> ScreenSample | None:
-        """Share each native observation between release detection and draft admission."""
+        """Share full observations between visual release and scheduled Draft admission."""
         probe = started + ANSWERED_AT_S
-        if deadline <= probe + 0.05:
-            await self.emit({"type": "observation_timing", "outcome": "no_release"})
-            await asyncio.sleep(max(0, deadline - time.monotonic()))
-            return None
-        times = {probe} if origin is not None else set()
-        if self.prefill:
+        times = {probe} if origin is not None and deadline > probe + 0.05 else set()
+        if self.prefill and deadline > probe + 0.05:
             offsets = self.prefill.frames_at_s
             if not self.prefill.waits_for_still_page:
                 offsets = () if origin is not None else offsets[:1]
@@ -660,48 +658,158 @@ class BrowserActions:
                 for offset in offsets
                 if started + offset < deadline - 0.05
             )
-        previous_preview = None
-        hosted_sent = False
-        stop_preview_captures = False
-        for at in sorted(times):
-            if (hosted_sent or stop_preview_captures) and (
-                origin is None or at != probe
-            ):
-                continue
-            await asyncio.sleep(max(0, at - time.monotonic()))
-            if time.monotonic() >= deadline - 0.05:
-                break
-            sample = await capture.capture(deadline)
-            if sample is None:
-                await self.emit(
-                    {"type": "observation_timing", "outcome": capture.last_outcome}
+        times = sorted(times)
+        sequence = -1
+        visual = stable_visual = None
+        stable_since = None
+        was_ready = False
+        observation = previous_preview = None
+        visual_available = origin is not None
+        hosted_sent = stop_preview_captures = False
+        visual_task = None
+        visual_task_deadline = 0.0
+        try:
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                wake = min(times[0] if times else deadline, deadline)
+                if now < wake:
+                    if visual_available:
+                        if visual_task is None:
+                            visual_task_deadline = wake
+                            visual_task = asyncio.create_task(
+                                capture.visual_probe(sequence, wake)
+                            )
+                        done, _ = await asyncio.wait(
+                            [visual_task], timeout=max(0, wake - time.monotonic())
+                        )
+                        if done:
+                            update = visual_task.result()
+                            visual_task = None
+                            if update is not None:
+                                sequence = update.sequence
+                                if visual is None or update.frame_id != visual.frame_id:
+                                    ready = ordinary_settle_ready(
+                                        origin, update, region
+                                    )
+                                    if (
+                                        stable_visual is None
+                                        or update.frame_id[:2]
+                                        != stable_visual.frame_id[:2]
+                                        or (ready and not was_ready)
+                                        or (
+                                            update.frame_id != stable_visual.frame_id
+                                            and (
+                                                strong_rgb_change(stable_visual, update)
+                                                or spatial_visual_change(
+                                                    stable_visual, update
+                                                )
+                                                or ordinary_settle_ready(
+                                                    stable_visual, update, region
+                                                )
+                                            )
+                                        )
+                                    ):
+                                        stable_visual = update
+                                        stable_since = update.acquired_at
+                                    was_ready = ready
+                                visual = update
+                            elif (
+                                time.monotonic() < wake and visual_task_deadline >= wake
+                            ):
+                                visual_available = False
+                    else:
+                        await asyncio.sleep(wake - now)
+                if (
+                    time.monotonic() < wake
+                    and visual is not None
+                    and origin is not None
+                    and stable_since is not None
+                    and visual.event_at >= stable_since + 2 / 30
+                    and was_ready
+                ):
+
+                    def matches_visual(sample):
+                        if (
+                            sample.timestamp_kind != "screen_frame"
+                            or sample.acquired_at < capture.dispatch_completed_at
+                            or sample.acquired_at < visual.acquired_at
+                        ):
+                            return False
+                        if sample.acquired_at == visual.acquired_at:
+                            return True
+                        return (
+                            ordinary_settle_ready(origin, sample, region)
+                            and not strong_rgb_change(sample, visual)
+                            and not spatial_visual_change(sample, visual)
+                        )
+
+                    if (
+                        observation is None
+                        or not capture.reusable(capture.target, capture.permission)
+                        or not matches_visual(observation)
+                    ):
+                        observation = await capture.capture(deadline)
+                    if (
+                        observation is not None
+                        and matches_visual(observation)
+                        and capture.reusable(capture.target, capture.permission)
+                    ):
+                        await self.emit(
+                            {
+                                "type": "observation_timing",
+                                "outcome": "released",
+                                "acquired_ns": int(capture.started_at * 1e9),
+                                "published_ns": int(capture.published_at * 1e9),
+                                "dispatch_to_visual_release_ms": (
+                                    time.monotonic() - capture.dispatch_completed_at
+                                )
+                                * 1000,
+                            }
+                        )
+                        return observation
+                    visual_available = False
+                    visual = None
+                if not times or time.monotonic() < times[0]:
+                    continue
+                at = times.pop(0)
+                release_due = origin is not None and at == probe
+                draft_due = (
+                    self.prefill is not None
+                    and not hosted_sent
+                    and (not stop_preview_captures or at == probe)
                 )
-                break
-            sample.inherit_features_from(previous_preview)
-            if getattr(sample, "timestamp_kind", None) == "capture_started":
-                stop_preview_captures = True
-            if (
-                origin is not None
-                and at >= probe
-                and ordinary_settle_ready(origin, sample, region)
-            ):
-                await self.emit(
-                    {
-                        "type": "observation_timing",
-                        "outcome": "released",
-                        "acquired_ns": int(capture.started_at * 1e9),
-                        "published_ns": int(capture.published_at * 1e9),
-                    }
-                )
-                return sample
-            if self.prefill and not hosted_sent and deadline - time.monotonic() >= 0.05:
+                if time.monotonic() >= deadline - 0.05 or not (
+                    release_due or draft_due
+                ):
+                    continue
+                sample = await capture.capture(deadline)
+                if sample is None:
+                    stop_preview_captures = True
+                    continue
+                sample.inherit_features_from(previous_preview)
+                if sample.timestamp_kind == "capture_started":
+                    stop_preview_captures = True
                 stable = (
                     previous_shot is not None
                     and previous_shot.data != sample.data
                     and previous_preview is not None
                     and previous_preview.data == sample.data
                 )
-                if not self.prefill.waits_for_still_page or stable:
+                if release_due and ordinary_settle_ready(origin, sample, region):
+                    await self.emit(
+                        {
+                            "type": "observation_timing",
+                            "outcome": "released",
+                            "acquired_ns": int(capture.started_at * 1e9),
+                            "published_ns": int(capture.published_at * 1e9),
+                        }
+                    )
+                    return sample
+                if (
+                    draft_due
+                    and deadline - time.monotonic() >= 0.05
+                    and (not self.prefill.waits_for_still_page or stable)
+                ):
                     comparison, _ = comparable_previous(
                         previous_shot,
                         ScreenSample(sample.data),
@@ -727,9 +835,14 @@ class BrowserActions:
                     )
                     if capture.reusable(capture.target, capture.permission):
                         self.prefill.warm(body)
-                        hosted_sent = self.prefill.waits_for_still_page
-            previous_preview = sample
-        await asyncio.sleep(max(0, deadline - time.monotonic()))
+                        hosted_sent = True
+                observation = previous_preview = sample
+        finally:
+            if visual_task is not None:
+                visual_task.cancel()
+                visual_task.add_done_callback(
+                    lambda done: done.cancelled() or done.exception()
+                )
         await self.emit({"type": "observation_timing", "outcome": "no_release"})
         return None
 

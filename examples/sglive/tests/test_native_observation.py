@@ -13,7 +13,7 @@ import pytest
 from gateway.desktop.observation import NativeCapture
 from gateway.executor.executor import Executor
 from gateway.executor.prefill import FramePrefill
-from gateway.executor.screen import ScreenSample, comparable_previous
+from gateway.executor.screen import ScreenSample, VisualSample, comparable_previous
 from gateway.executor.tabs import Tabs
 from PIL import Image
 
@@ -78,13 +78,26 @@ def test_stream_reuses_configuration_and_rejects_an_ended_lease(monkeypatch):
     generation = capture.generation
     deadline = time.monotonic() + 1
     timings = {}
-    frame = capture.frame((1,), discover, 0, deadline, generation, timings)[0]
+    frame = capture.frame((1, 2, 3), discover, 0, deadline, generation, timings)[0]
     assert frame is owned and buffers[0]() is None
     assert timings["materialization_count"] == 1
     assert timings["stream_frame_hit"] == 1
     assert timings["stream_initializations"] == 1
-    assert capture.frame((1,), discover, 0, deadline, generation)[0] is owned
+    assert capture.frame((1, 2, 3), discover, 0, deadline, generation)[0] is owned
     assert len(materializations) == 1
+    features = Mock(return_value=Image.new("RGB", (128, 80), "black"))
+    capture.visual_features = features
+    output.raw_callbacks = 1
+    first = capture.wait_visual(generation, (1, 2, 3), -1, 0, deadline)
+    output.raw_callbacks = 2
+    output.latest_idle_at = first.acquired_at + 0.1
+    idle = capture.wait_visual(generation, (1, 2, 3), first.sequence, 0, deadline)
+    assert idle.acquired_at == first.acquired_at
+    assert idle.event_at == output.latest_idle_at
+    assert idle.pacing_thumbnail is first.pacing_thumbnail
+    features.assert_called_once()
+    assert len(materializations) == 1
+    assert capture.wait_visual(generation, (9, 2, 3), -1, 0, deadline) is None
     waits = []
     real_wait = capture.condition.wait
 
@@ -96,30 +109,40 @@ def test_stream_reuses_configuration_and_rejects_an_ended_lease(monkeypatch):
     fence = time.monotonic() + 1
     with pytest.raises(TimeoutError):
         capture.frame(
-            (1,), discover, fence, time.monotonic() + 0.005, generation, timings
+            (1, 2, 3), discover, fence, time.monotonic() + 0.005, generation, timings
         )
     assert waits and timings["stream_outcome"] == "miss_waited"
     count = len(waits)
     with pytest.raises(TimeoutError):
-        capture.frame((1,), discover, fence, deadline, generation, timings)
+        capture.frame((1, 2, 3), discover, fence, deadline, generation, timings)
     assert len(waits) == count and timings["stream_outcome"] == "miss_skipped"
     output.latest = native.StreamFrame(fence, Buffer())
     assert (
-        capture.frame((1,), discover, fence, deadline, generation, timings)[0] is owned
+        capture.frame((1, 2, 3), discover, fence, deadline, generation, timings)[0]
+        is owned
     )
     assert timings["stream_outcome"] == "hit_immediate"
     with pytest.raises(TimeoutError):
         capture.frame(
-            (1,), discover, fence + 1, time.monotonic() + 0.005, generation, timings
+            (1, 2, 3),
+            discover,
+            fence + 1,
+            time.monotonic() + 0.005,
+            generation,
+            timings,
         )
     assert len(waits) > count and timings["stream_outcome"] == "miss_waited"
     expired = capture.invalidate()
-    assert capture.frame((1,), discover, 0, deadline, capture.generation)[0] is owned
+    assert (
+        capture.frame((1, 2, 3), discover, 0, deadline, capture.generation)[0] is owned
+    )
     capture.close(expired)
-    assert capture.frame((1,), discover, 0, deadline, capture.generation)[0] is owned
+    assert (
+        capture.frame((1, 2, 3), discover, 0, deadline, capture.generation)[0] is owned
+    )
     capture.close()
     with pytest.raises(TimeoutError):
-        capture.frame((1,), discover, 0, deadline, generation)
+        capture.frame((1, 2, 3), discover, 0, deadline, generation)
     assert len(discoveries) == 2
 
 
@@ -185,20 +208,84 @@ def test_focus_recapture_uses_a_new_frame_fence():
     asyncio.run(run())
 
 
-def test_short_native_settle_does_not_probe():
+def test_native_settle_reuses_fresh_stable_visual_evidence():
     async def run():
+        from PIL import ImageDraw
+
+        before = Image.new("RGB", (128, 80), "black")
+        after = before.copy()
+        draw = ImageDraw.Draw(after)
+        for x in range(20, 70, 4):
+            draw.rectangle((x, 20, x + 1, 55), fill="white")
+
+        def sample(image, acquired):
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG")
+            result = ScreenSample(buffer.getvalue())
+            result.acquired_at = acquired
+            result.timestamp_kind = "screen_frame"
+            return result
+
+        now = time.monotonic()
+        origin = sample(before, now - 0.4)
+        full = sample(after, now - 0.2)
+        first = VisualSample(b"", now - 0.2, now - 0.2, 1, (0, 0, 1), after)
+        idle = VisualSample(b"", now - 0.2, now - 0.1, 2, (0, 0, 1), after)
+        capture = SimpleNamespace(
+            visual_probe=AsyncMock(side_effect=[first, idle]),
+            capture=AsyncMock(return_value=full),
+            reusable=lambda *args: True,
+            dispatch_completed_at=now - 0.3,
+            target=object(),
+            permission=1,
+            started_at=full.acquired_at,
+            published_at=now,
+        )
         agent = Executor(
             "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
         )
-        capture = SimpleNamespace(capture=AsyncMock())
-        started = time.monotonic()
+        result = await agent.native_settle(
+            capture,
+            origin,
+            None,
+            now - 0.25,
+            now + 0.12,
+            "task",
+            [],
+            None,
+            None,
+            [],
+            0,
+            [],
+        )
+        assert result is full
+        capture.capture.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_idle_without_fresh_stable_change_does_not_release():
+    async def run():
+        image = Image.new("RGB", (128, 80), "black")
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        origin = ScreenSample(buffer.getvalue())
+        now = time.monotonic()
+        idle = VisualSample(b"", now - 0.1, now, 1, (0, 0, 1), image)
+        capture = SimpleNamespace(
+            visual_probe=AsyncMock(side_effect=[idle, None]),
+            capture=AsyncMock(),
+        )
+        agent = Executor(
+            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
+        )
         assert (
             await agent.native_settle(
                 capture,
-                object(),
+                origin,
                 None,
-                started,
-                started + 0.12,
+                now - 0.2,
+                now + 0.01,
                 "task",
                 [],
                 None,
@@ -210,74 +297,6 @@ def test_short_native_settle_does_not_probe():
             is None
         )
         capture.capture.assert_not_awaited()
-
-    asyncio.run(run())
-
-
-def test_one_shot_preview_keeps_only_the_release_probe(monkeypatch):
-    from gateway.executor import browser
-
-    async def run():
-        monkeypatch.setattr(browser, "ANSWERED_AT_S", 0.03)
-        monkeypatch.setattr(browser, "ordinary_settle_ready", lambda *args: True)
-        agent = Executor(
-            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
-        )
-        agent.prefill = SimpleNamespace(
-            frames_at_s=(0, 0.01, 0.02, 0.04), waits_for_still_page=True
-        )
-        sample = ScreenSample(b"one shot")
-        sample.timestamp_kind = "capture_started"
-        capture = SimpleNamespace(
-            capture=AsyncMock(return_value=sample), started_at=0, published_at=0
-        )
-        started = time.monotonic()
-        result = await agent.native_settle(
-            capture,
-            object(),
-            None,
-            started,
-            started + 0.3,
-            "task",
-            [],
-            None,
-            None,
-            [],
-            0,
-            [],
-        )
-        assert result is sample
-        assert capture.capture.await_count == 2
-
-        agent.prefill = SimpleNamespace(
-            frames_at_s=(0, 0.01), waits_for_still_page=False, warm=Mock()
-        )
-        capture = SimpleNamespace(
-            capture=AsyncMock(return_value=sample),
-            reusable=lambda *args: True,
-            target=object(),
-            permission=1,
-            controls=[],
-        )
-        monkeypatch.setattr(agent, "screen_note", AsyncMock(return_value=""))
-        monkeypatch.setattr(agent, "step_request", AsyncMock(return_value={"step": 1}))
-        started = time.monotonic()
-        await agent.native_settle(
-            capture,
-            None,
-            None,
-            started,
-            started + 0.12,
-            "task",
-            [],
-            None,
-            None,
-            [],
-            0,
-            [],
-        )
-        capture.capture.assert_awaited_once()
-        agent.prefill.warm.assert_called_once_with({"step": 1})
 
     asyncio.run(run())
 
@@ -349,18 +368,21 @@ def test_native_preview_sends_and_only_exact_request_can_adopt(monkeypatch):
             agent.table = old_controls
             agent.tabs.describe_for_executor = AsyncMock(return_value="Browser")
             agent.offers = AsyncMock(return_value=("", "", ""))
+            full = ScreenSample(shot)
+            full.timestamp_kind = "screen_frame"
             capture = SimpleNamespace(
                 target=object(),
                 permission=1,
                 controls=controls,
-                capture=AsyncMock(return_value=ScreenSample(shot)),
+                capture=AsyncMock(return_value=full),
+                visual_probe=AsyncMock(return_value=None),
                 reusable=lambda *args: True,
             )
             history = ["click 10 10"]
             now = time.monotonic()
             await agent.native_settle(
                 capture,
-                None,
+                previous,
                 None,
                 now,
                 now + 1,
@@ -444,18 +466,23 @@ def test_duplicate_partial_keeps_speculation():
 
 def test_native_listen_policy_and_hosted_budget(monkeypatch):
     from gateway.executor.prefill import HostedDraft
-    from gateway.session import listen_ahead
-    from gateway.session.gateway import native_listen_policy
+    from gateway.session import gateway, listen_ahead
 
-    assert native_listen_policy(True, True, "http://localhost:8000/v1") == (True, False)
-    assert native_listen_policy(True, False, "https://api.example.com/v1") == (
-        False,
-        False,
-    )
-    assert native_listen_policy(True, True, "https://api.example.com/v1") == (
-        False,
-        True,
-    )
+    policy = gateway.Gateway.__new__(gateway.Gateway)
+    monkeypatch.setattr(gateway, "LISTEN_PREFILL", True)
+    for mode, url, expected in (
+        ("off", "http://localhost:8000/v1", False),
+        ("auto", "http://localhost:8000/v1", True),
+        ("auto", "https://api.example.com/v1", False),
+        ("on", "https://api.example.com/v1", True),
+    ):
+        monkeypatch.setattr(
+            gateway,
+            "settings",
+            gateway.settings.model_copy(update={"listen_prefill": mode}),
+        )
+        monkeypatch.setattr(gateway, "VISION_URL", url)
+        assert policy.listen_prefill_requested() is expected
     monkeypatch.setattr(listen_ahead, "MACOS", True)
 
     async def run():
@@ -603,5 +630,243 @@ def test_first_reply_is_independent_of_post_action(monkeypatch, post_action, mat
                     ]
                 )
                 assert reply == "reply " + str(before if post else before + 1)
+
+    asyncio.run(run())
+
+
+def test_older_local_change_cannot_release_but_same_frame_can():
+    async def run():
+        from PIL import ImageDraw
+
+        before = Image.new("RGB", (128, 80), "black")
+        after = before.copy()
+        draw = ImageDraw.Draw(after)
+        for x in range(20, 48, 4):
+            draw.rectangle((x, 20, x + 1, 35), fill="white")
+
+        def sample(image, acquired):
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG")
+            result = ScreenSample(buffer.getvalue())
+            result.acquired_at = acquired
+            result.timestamp_kind = "screen_frame"
+            return result
+
+        now = time.monotonic()
+        origin = sample(before, now - 0.5)
+        old = sample(before, now - 0.3)
+        full = sample(after, now - 0.2)
+        first = VisualSample(b"", now - 0.2, now - 0.2, 1, (0, 0, 1), after)
+        idle = VisualSample(b"", now - 0.2, now - 0.1, 2, (0, 0, 1), after)
+        capture = SimpleNamespace(
+            visual_probe=AsyncMock(side_effect=[first, idle]),
+            capture=AsyncMock(side_effect=[old, full]),
+            reusable=lambda *args: True,
+            dispatch_completed_at=now - 0.4,
+            target=object(),
+            permission=1,
+            started_at=now - 0.2,
+            published_at=now,
+        )
+        agent = Executor(
+            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
+        )
+        result = await agent.native_settle(
+            capture,
+            origin,
+            None,
+            now - 0.1,
+            now + 0.12,
+            "task",
+            [],
+            None,
+            None,
+            [],
+            0,
+            [],
+        )
+        assert result is None
+        assert capture.capture.await_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_timed_release_survives_without_visual_stability(monkeypatch, hosted):
+    import gateway.executor.browser as browser
+
+    monkeypatch.setattr(browser, "ANSWERED_AT_S", 0.04)
+
+    async def run():
+        from PIL import ImageDraw
+
+        before = Image.new("RGB", (128, 80), "black")
+        after = before.copy()
+        draw = ImageDraw.Draw(after)
+        for x in range(20, 70, 4):
+            draw.rectangle((x, 20, x + 1, 55), fill="white")
+
+        def sample(image):
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG")
+            result = ScreenSample(buffer.getvalue())
+            result.timestamp_kind = "screen_frame"
+            return result
+
+        origin, preview, released = sample(before), sample(before), sample(after)
+        capture = SimpleNamespace(
+            visual_probe=AsyncMock(return_value=None),
+            capture=AsyncMock(
+                side_effect=[preview, preview, released] if hosted else [released]
+            ),
+            reusable=lambda *args: True,
+            controls=[],
+            target=object(),
+            permission=1,
+            started_at=0,
+            published_at=0,
+        )
+        agent = Executor(
+            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
+        )
+        agent.prefill = (
+            SimpleNamespace(
+                frames_at_s=(0.001, 0.01), waits_for_still_page=True, warm=Mock()
+            )
+            if hosted
+            else None
+        )
+        agent.screen_note = AsyncMock(return_value="")
+        agent.step_request = AsyncMock(return_value={})
+        now = time.monotonic()
+        result = await agent.native_settle(
+            capture,
+            origin,
+            None,
+            now,
+            now + 0.15,
+            "task",
+            [],
+            released,
+            None,
+            [],
+            0,
+            [],
+        )
+        assert result is released
+        if hosted:
+            agent.prefill.warm.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_slow_visual_probe_does_not_block_draft_timer(monkeypatch):
+    import gateway.executor.browser as browser
+
+    monkeypatch.setattr(browser, "ANSWERED_AT_S", 0.04)
+
+    async def run():
+        entered, finish = asyncio.Event(), asyncio.Event()
+        active = peak = 0
+
+        async def visual_probe(*args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            entered.set()
+            try:
+                await finish.wait()
+            finally:
+                active -= 1
+
+        image = Image.new("RGB", (128, 80), "black")
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        sample = ScreenSample(buffer.getvalue())
+        sample.timestamp_kind = "screen_frame"
+        capture = SimpleNamespace(
+            visual_probe=visual_probe,
+            capture=AsyncMock(return_value=sample),
+            reusable=lambda *args: True,
+            controls=[],
+            target=object(),
+            permission=1,
+        )
+        agent = Executor(
+            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
+        )
+        agent.prefill = SimpleNamespace(
+            frames_at_s=(0.01,), waits_for_still_page=False, warm=Mock()
+        )
+        agent.screen_note = AsyncMock(return_value="")
+        agent.step_request = AsyncMock(return_value={})
+        now = time.monotonic()
+        result = await agent.native_settle(
+            capture,
+            sample,
+            None,
+            now,
+            now + 0.15,
+            "task",
+            [],
+            None,
+            None,
+            [],
+            0,
+            [],
+        )
+        assert entered.is_set() and peak == 1
+        agent.prefill.warm.assert_called_once()
+        assert result is None
+
+    asyncio.run(run())
+
+
+def test_timed_probe_still_admits_draft_when_release_is_not_ready(monkeypatch):
+    import gateway.executor.browser as browser
+
+    monkeypatch.setattr(browser, "ANSWERED_AT_S", 0.01)
+
+    async def run():
+        buffer = io.BytesIO()
+        Image.new("RGB", (128, 80), "black").save(buffer, "PNG")
+        sample = ScreenSample(buffer.getvalue())
+        sample.timestamp_kind = "screen_frame"
+        capture = SimpleNamespace(
+            visual_probe=AsyncMock(return_value=None),
+            capture=AsyncMock(return_value=sample),
+            reusable=lambda *args: True,
+            controls=[],
+            target=object(),
+            permission=1,
+        )
+        agent = Executor(
+            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
+        )
+        agent.prefill = SimpleNamespace(
+            frames_at_s=(), waits_for_still_page=False, warm=Mock()
+        )
+        agent.screen_note = AsyncMock(return_value="")
+        agent.step_request = AsyncMock(return_value={})
+        now = time.monotonic()
+        assert (
+            await agent.native_settle(
+                capture,
+                sample,
+                None,
+                now,
+                now + 0.09,
+                "task",
+                [],
+                None,
+                None,
+                [],
+                0,
+                [],
+            )
+            is None
+        )
+        agent.prefill.warm.assert_called_once()
+        capture.capture.assert_awaited_once()
 
     asyncio.run(run())
