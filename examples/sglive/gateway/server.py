@@ -121,7 +121,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     native_page = None
     started = False
     try:
-        discovery = asyncio.create_task(gateway.discover_listen_prefill())
+        if gateway.listen_prefill_eligible():
+            discovery = asyncio.create_task(gateway.discover_listen_prefill())
         warming = asyncio.create_task(warm_up(gateway, ASR_URL, VOCABULARY))
         if CLIENT:
             gateway.tabs = Tabs([ClientScreen(gateway.broadcast)])

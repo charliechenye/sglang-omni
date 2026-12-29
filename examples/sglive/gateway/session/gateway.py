@@ -349,13 +349,16 @@ class Gateway(Speech, Routing, Questions, BarControl, Front):
             )
         return LISTEN_PREFILL and is_own_server(VISION_URL)
 
-    async def discover_listen_prefill(self) -> None:
-        if (
+    def listen_prefill_eligible(self) -> bool:
+        return (
             MACOS
             and STYLE == "line"
             and not model_profile(VISION_MODEL).anthropic_api
             and self.listen_prefill_requested()
-        ):
+        )
+
+    async def discover_listen_prefill(self) -> None:
+        if self.listen_prefill_eligible():
             key = (
                 "VISION_API_KEY"
                 if VISION_URL != settings.executor_base_url
