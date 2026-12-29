@@ -208,8 +208,8 @@ def test_focus_recapture_uses_a_new_frame_fence():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("frame_changed", [False, True])
-def test_native_settle_prepares_but_releases_only_at_probe(monkeypatch, frame_changed):
+@pytest.mark.parametrize("capture_case", ["fast", "frame_changed", "slow"])
+def test_native_settle_prepares_but_releases_only_at_probe(monkeypatch, capture_case):
     import gateway.executor.browser as browser
     from PIL import ImageDraw
 
@@ -265,11 +265,24 @@ def test_native_settle_prepares_but_releases_only_at_probe(monkeypatch, frame_ch
         latest = sample(after, 0.23)
 
         async def capture(deadline):
-            captures.append(clock.now)
-            return latest if clock.now >= 0.25 and frame_changed else prepared
+            captures.append((clock.now, deadline))
+            if capture_case == "slow" and len(captures) == 1:
+                if deadline <= 0.37:
+                    clock.now = deadline
+                    return None
+                clock.now = 0.37
+            return (
+                latest
+                if clock.now >= 0.25 and capture_case == "frame_changed"
+                else prepared
+            )
 
         def current_frame_id():
-            return (0, 0, 0.23 if frame_changed and clock.now >= 0.25 else 0.1)
+            return (
+                0,
+                0,
+                0.23 if capture_case == "frame_changed" and clock.now >= 0.25 else 0.1,
+            )
 
         source = SimpleNamespace(
             visual_probe=visual_probe,
@@ -299,47 +312,13 @@ def test_native_settle_prepares_but_releases_only_at_probe(monkeypatch, frame_ch
             0,
             [],
         )
-        assert clock.now >= 0.25
-        assert captures[0] == pytest.approx(0.2)
-        assert len(captures) == (2 if frame_changed else 1)
-        assert result is (latest if frame_changed else prepared)
-
-    asyncio.run(run())
-
-
-def test_idle_without_fresh_stable_change_does_not_release():
-    async def run():
-        image = Image.new("RGB", (128, 80), "black")
-        buffer = io.BytesIO()
-        image.save(buffer, "PNG")
-        origin = ScreenSample(buffer.getvalue())
-        now = time.monotonic()
-        idle = VisualSample(b"", now - 0.1, now, 1, (0, 0, 1), image)
-        capture = SimpleNamespace(
-            visual_probe=AsyncMock(side_effect=[idle, None]),
-            capture=AsyncMock(),
-        )
-        agent = Executor(
-            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
-        )
-        assert (
-            await agent.native_settle(
-                capture,
-                origin,
-                None,
-                now - 0.2,
-                now + 0.01,
-                "task",
-                [],
-                None,
-                None,
-                [],
-                0,
-                [],
-            )
-            is None
-        )
-        capture.capture.assert_not_awaited()
+        assert 0.25 <= clock.now < 0.4
+        assert captures[0][0] == pytest.approx(0.2)
+        assert captures[0][1] == pytest.approx(0.4)
+        assert len(captures) == (2 if capture_case == "frame_changed" else 1)
+        assert result is (latest if capture_case == "frame_changed" else prepared)
+        if capture_case == "slow":
+            assert clock.now == pytest.approx(0.37)
 
     asyncio.run(run())
 

@@ -744,7 +744,7 @@ class BrowserActions:
                     and was_ready
                 ):
                     preparation_attempted = True
-                    prepared = await capture.capture(probe)
+                    prepared = await capture.capture(deadline)
                     if (
                         prepared is not None
                         and prepared.timestamp_kind == "screen_frame"
@@ -767,26 +767,23 @@ class BrowserActions:
                     and not hosted_sent
                     and (not stop_preview_captures or at == probe)
                 )
-                if time.monotonic() >= deadline - 0.05 or not (
-                    release_due or draft_due
-                ):
+                if not (release_due or draft_due):
                     continue
                 sample = None
-                frame_changed = (
-                    release_due
-                    and prepared_frame_id is not None
-                    and capture.current_frame_id() != prepared_frame_id
-                )
-                reused_preparation = (
+                reused_preparation = frame_changed = False
+                if (
                     release_due
                     and prepared is not None
                     and prepared_frame_id is not None
                     and capture.reusable(capture.target, capture.permission)
-                    and not frame_changed
-                )
-                if reused_preparation:
-                    sample = prepared
-                else:
+                ):
+                    frame_changed = capture.current_frame_id() != prepared_frame_id
+                    if not frame_changed:
+                        sample = prepared
+                        reused_preparation = True
+                if sample is None:
+                    if time.monotonic() >= deadline - 0.05:
+                        continue
                     sample = await capture.capture(deadline)
                 if sample is None:
                     stop_preview_captures = True
