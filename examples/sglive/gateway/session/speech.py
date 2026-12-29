@@ -477,7 +477,16 @@ class Speech:
         self.carried = self.pending_audio = b""
         self.carried_bytes = 0
         self.silence_s = 0.0
-        if MACOS and had_speech:
+        if (
+            MACOS
+            and self.screen_capture_lease is not None
+            and (
+                is_recognizing_discarded
+                or self.pending is None
+                or self.utterance_final is None
+                or not self.utterance_final.is_set()
+            )
+        ):
             self.close_screen()
         if had_speech and self.listen_ahead:
             self.listen_ahead.reset()
@@ -739,7 +748,17 @@ class Speech:
                 if self.pending:
                     self.utterance_final.set()
                     if self.pending.done():
+                        if self.screen_capture_lease is not None:
+                            self.close_screen()
                         self.pending = None
+                elif (
+                    self.screen_capture_lease is not None
+                    and not self.hooks.hears_user
+                    and (
+                        self.deferred_delegate is None or self.deferred_delegate.done()
+                    )
+                ):
+                    self.close_screen()
                 self.hooks.on_speech_end()
                 self.release()
                 await self.broadcast(

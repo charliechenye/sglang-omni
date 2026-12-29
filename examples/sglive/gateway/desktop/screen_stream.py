@@ -328,7 +328,8 @@ class ScreenStream:
             pixels, image = frame.pixel_buffer, frame.owned_image
             if image is None and pixels is None:
                 return None
-            frame.features = self.visual_features(pixels, image)
+            with objc.autorelease_pool():
+                frame.features = self.visual_features(pixels, image)
         with self.condition:
             if (
                 time.monotonic() >= deadline

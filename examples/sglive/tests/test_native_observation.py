@@ -495,6 +495,8 @@ def test_native_listen_policy_and_hosted_budget(monkeypatch):
     for mode, url, expected in (
         ("off", "http://localhost:8000/v1", False),
         ("auto", "http://localhost:8000/v1", True),
+        ("auto", "http://192.168.1.10:8000/v1", False),
+        ("on", "http://192.168.1.10:8000/v1", True),
         ("auto", "https://api.example.com/v1", False),
         ("on", "https://api.example.com/v1", True),
     ):
@@ -558,6 +560,36 @@ def test_native_listen_policy_and_hosted_budget(monkeypatch):
             await asyncio.sleep(0)
             assert sent.empty()
             seam.reset()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_listen_prefill_requires_backend_capability(monkeypatch, supported):
+    from gateway.session import gateway
+
+    monkeypatch.setattr(gateway, "MACOS", True)
+    monkeypatch.setattr(gateway, "STYLE", "line")
+    monkeypatch.setattr(gateway, "VISION_URL", "http://192.168.1.10:8000/v1")
+    monkeypatch.setattr(
+        gateway,
+        "settings",
+        gateway.settings.model_copy(update={"listen_prefill": "on"}),
+    )
+    monkeypatch.setattr(
+        gateway, "model_profile", lambda model: SimpleNamespace(anthropic_api=False)
+    )
+    discover = AsyncMock(return_value=supported)
+    monkeypatch.setattr(gateway, "supports_listen_prefill", discover)
+
+    async def run():
+        session = gateway.Gateway()
+        try:
+            await session.discover_listen_prefill()
+            assert session.listen_prefill is supported
+            discover.assert_awaited_once()
+        finally:
+            await session.http.aclose()
 
     asyncio.run(run())
 
@@ -834,5 +866,68 @@ def test_timed_probe_still_admits_draft_when_release_is_not_ready(monkeypatch):
         )
         agent.prefill.warm.assert_called_once()
         capture.capture.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["empty", "superseded", "task"])
+def test_listen_capture_follows_utterance_ownership(monkeypatch, outcome):
+    from gateway.session import speech
+    from gateway.session.gateway import Gateway
+
+    monkeypatch.setattr(speech, "MACOS", True)
+
+    async def run():
+        session = Gateway()
+        session.broadcast = AsyncMock()
+        session.front_inject = AsyncMock()
+        page = Mock(stop_capture=AsyncMock())
+        screen = session.screen = Mock()
+        session.screen_capture_lease = (page, 1)
+        final = asyncio.Event()
+        final.set()
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def transcribe(audio):
+            entered.set()
+            await gate.wait()
+            return "task" if outcome == "task" else ""
+
+        session.transcribe = transcribe
+        if outcome == "task":
+            executor = Mock(may_act=asyncio.Event())
+
+            async def route(*args, **kwargs):
+                await session.begin_task("task", 0, vision=True, executor=executor)
+
+            session.route_utterance = route
+        session.pending = asyncio.create_task(
+            session.handle_utterance(b"audio", 0, final)
+        )
+        original = session.pending
+        await entered.wait()
+        if outcome == "superseded":
+            session.screen_capture_lease = (page, 2)
+            session.pending = asyncio.create_task(asyncio.Event().wait())
+            original.cancel()
+            await asyncio.gather(original, return_exceptions=True)
+            page.stop_capture.assert_not_awaited()
+            assert session.screen_capture_lease == (page, 2)
+            session.pending.cancel()
+            await asyncio.gather(session.pending, return_exceptions=True)
+        else:
+            gate.set()
+            await original
+            await asyncio.sleep(0)
+            if outcome == "empty":
+                page.stop_capture.assert_awaited_once_with(1)
+                assert session.screen_capture_lease is None
+            else:
+                assert session.task is original
+                assert session.screen_capture_lease is None
+                page.stop_capture.assert_not_awaited()
+                screen.close.assert_not_called()
+        await session.http.aclose()
 
     asyncio.run(run())

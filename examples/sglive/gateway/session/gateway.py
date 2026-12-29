@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import WebSocket
@@ -20,7 +21,12 @@ from gateway.config import settings
 from gateway.executor.executor import Executor, ScreenPrefill
 from gateway.executor.options import DESKTOP, DUMP_DIR, MACOS, STYLE
 from gateway.executor.prefill import supports_listen_prefill
-from gateway.executor.requests import DIRECT_LOOPBACK, LOG_PREFIX, is_own_server
+from gateway.executor.requests import (
+    DIRECT_LOOPBACK,
+    LOG_PREFIX,
+    LOOPBACK_HOSTS,
+    is_own_server,
+)
 from gateway.model_profiles import model_profile
 from gateway.session.bar_control import BarControl
 from gateway.session.failures import ending_sentence, stopped_at
@@ -338,7 +344,8 @@ class Gateway(Speech, Routing, Questions, BarControl, Front):
     def listen_prefill_requested(self) -> bool:
         if "listen_prefill" in settings.model_fields_set:
             return settings.listen_prefill == "on" or (
-                settings.listen_prefill == "auto" and is_own_server(VISION_URL)
+                settings.listen_prefill == "auto"
+                and urlsplit(VISION_URL).hostname in LOOPBACK_HOSTS
             )
         return LISTEN_PREFILL and is_own_server(VISION_URL)
 

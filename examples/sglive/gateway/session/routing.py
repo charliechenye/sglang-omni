@@ -627,6 +627,9 @@ class Routing:
         self.delegate_received_at = None
         previous_executor = self.executor
         self.executor = executor or self.make_executor(vision, self.on_executor_event)
+        if vision:
+            # The executor now owns the stream used by the listening screen.
+            self.screen_capture_lease = None
         if previous_executor is not None and previous_executor is not self.executor:
             previous_executor.is_superseded = True
         else:
@@ -673,6 +676,7 @@ class Routing:
             start_turn(self.broadcast, request_id)
         else:
             pass
+        listen_lease = self.screen_capture_lease
         is_recognizing = isinstance(utterance, bytes)
         heard_text = self.first_words.heard_text
         try:
@@ -861,6 +865,15 @@ class Routing:
                 else:
                     pass
                 if self.pending is asyncio.current_task():
+                    if (
+                        listen_lease is not None
+                        and self.screen_capture_lease is listen_lease
+                        and (
+                            self.deferred_delegate is None
+                            or self.deferred_delegate.done()
+                        )
+                    ):
+                        self.close_screen()
                     self.pending = None
                     self.pending_text = None
                     self.release()
