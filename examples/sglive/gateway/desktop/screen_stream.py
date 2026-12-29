@@ -15,8 +15,6 @@ import libdispatch
 import objc
 import Quartz as Q
 import ScreenCaptureKit as SC
-from gateway.executor.screen import PACING_THUMBNAIL_SIZE, VisualSample
-from PIL import Image
 
 FRAME_WAIT_S = 0.05
 STREAM_FPS = 30
@@ -35,7 +33,6 @@ class StreamFrame:
     acquired_at: float
     pixel_buffer: object | None
     owned_image: object | None = None
-    features: Image.Image | None = None
 
 
 class ScreenOutput(AppKit.NSObject, protocols=[objc.protocolNamed("SCStreamOutput")]):
@@ -82,7 +79,6 @@ class ScreenOutput(AppKit.NSObject, protocols=[objc.protocolNamed("SCStreamOutpu
                     if image is not None:
                         self.valid_complete_callbacks += 1
                         self.latest = StreamFrame(acquired_at, image)
-                        self.latest_idle_at = None
             self.condition.notify_all()
 
 
@@ -271,113 +267,6 @@ class ScreenStream:
             return frame.owned_image, frame.acquired_at
         finally:
             self.lock.release()
-
-    def current_frame_id(self, generation: int, display_key: tuple):
-        """Return the cached complete frame identity without reading image data."""
-        with self.condition:
-            if (
-                generation != self.generation
-                or generation != self.stream_generation
-                or self.key is None
-                or self.key[:3] != display_key
-                or self.output is None
-                or self.output.latest is None
-            ):
-                return None
-            return (
-                generation,
-                self.output.discontinuities,
-                self.output.latest.acquired_at,
-            )
-
-    def wait_visual(
-        self,
-        generation: int,
-        display_key: tuple,
-        after: int,
-        not_before: float,
-        deadline: float,
-    ) -> VisualSample | None:
-        """Read cached comparison pixels from the existing stream without changing capture state."""
-        with self.condition:
-            while (
-                generation == self.generation and self.stream_generation == generation
-            ):
-                output = self.output
-                if output is None or self.key is None or self.key[:3] != display_key:
-                    return None
-                frame = output.latest
-                if (
-                    output.raw_callbacks != after
-                    and frame is not None
-                    and frame.acquired_at >= not_before
-                ):
-                    sequence = output.raw_callbacks
-                    discontinuities = output.discontinuities
-                    event_at = max(frame.acquired_at, output.latest_idle_at or 0)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self.condition.wait(remaining)
-            else:
-                return None
-        if time.monotonic() >= deadline:
-            return None
-        if frame.features is None:
-            pixels, image = frame.pixel_buffer, frame.owned_image
-            if image is None and pixels is None:
-                return None
-            with objc.autorelease_pool():
-                frame.features = self.visual_features(pixels, image)
-        with self.condition:
-            if (
-                time.monotonic() >= deadline
-                or generation != self.generation
-                or generation != self.stream_generation
-                or output is not self.output
-                or discontinuities != output.discontinuities
-            ):
-                return None
-        return VisualSample(
-            data=b"",
-            acquired_at=frame.acquired_at,
-            event_at=event_at,
-            sequence=sequence,
-            frame_id=(generation, discontinuities, frame.acquired_at),
-            pacing_thumbnail=frame.features,
-        )
-
-    def visual_features(self, pixels, owned_image) -> Image.Image:
-        width, height = PACING_THUMBNAIL_SIZE
-        if owned_image is None:
-            image = Q.CIImage.imageWithCVPixelBuffer_(pixels)
-            extent = image.extent()
-            scale = Q.CGAffineTransformMakeScale(
-                width / extent.size.width, height / extent.size.height
-            )
-            image = image.imageByApplyingTransform_(scale)
-            if self.context is None:
-                self.context = Q.CIContext.contextWithOptions_(None)
-            owned_image = self.context.createCGImage_fromRect_(
-                image, ((0, 0), (width, height))
-            )
-            if owned_image is None:
-                raise RuntimeError("Cannot create screen comparison image")
-        context = Q.CGBitmapContextCreate(
-            None,
-            width,
-            height,
-            8,
-            width * 4,
-            Q.CGColorSpaceCreateDeviceRGB(),
-            Q.kCGImageAlphaPremultipliedLast | Q.kCGBitmapByteOrder32Big,
-        )
-        if context is None:
-            raise RuntimeError("Cannot allocate screen comparison bitmap")
-        Q.CGContextDrawImage(context, ((0, 0), (width, height)), owned_image)
-        raw = Q.CGBitmapContextGetData(context).as_buffer(width * height * 4)
-        return Image.frombytes("RGBA", (width, height), bytes(raw)).convert("RGB")
 
     def cgimage(self, pixel_buffer):
         image = Q.CIImage.imageWithCVPixelBuffer_(pixel_buffer)

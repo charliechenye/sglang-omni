@@ -70,24 +70,6 @@ class ScreenSample:
         )
 
 
-@dataclass
-class VisualSample(ScreenSample):
-    """Comparison features from one complete stream frame and its latest event."""
-
-    acquired_at: float = 0
-    event_at: float = 0
-    sequence: int = 0
-    frame_id: tuple[int, int, float] = (0, 0, 0)
-    pacing_thumbnail: Image.Image | None = None
-
-    @cached_property
-    def thumbnail(self) -> Image.Image:
-        return self.pacing_thumbnail.convert("L")
-
-    def same_image(self, other: ScreenSample) -> bool:
-        return self.pacing_thumbnail.tobytes() == other.pacing_thumbnail.tobytes()
-
-
 # On real 1280 px screenshots a counter's digit changed 22 pixels or more by this much, a fading menu bar dot at most 18.
 CHANGED_LEVELS = 20
 CHANGED_PIXELS = 20
