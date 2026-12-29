@@ -208,48 +208,89 @@ def test_focus_recapture_uses_a_new_frame_fence():
     asyncio.run(run())
 
 
-def test_native_settle_reuses_fresh_stable_visual_evidence():
+@pytest.mark.parametrize("frame_changed", [False, True])
+def test_native_settle_prepares_but_releases_only_at_probe(monkeypatch, frame_changed):
+    import gateway.executor.browser as browser
+    from PIL import ImageDraw
+
+    clock = SimpleNamespace(now=0.0)
+    before = Image.new("RGB", (128, 80), "black")
+    after = before.copy()
+    draw = ImageDraw.Draw(after)
+    for x in range(20, 70, 4):
+        draw.rectangle((x, 20, x + 1, 55), fill="white")
+
+    def sample(image, acquired):
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        result = ScreenSample(buffer.getvalue())
+        result.acquired_at = acquired
+        result.timestamp_kind = "screen_frame"
+        return result
+
+    async def wait(tasks, timeout):
+        await asyncio.sleep(0)
+        done = {task for task in tasks if task.done()}
+        if not done:
+            clock.now += timeout
+        return done, set(tasks) - done
+
+    async def sleep(delay):
+        clock.now += delay
+
+    monkeypatch.setattr(browser, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(
+        browser,
+        "asyncio",
+        SimpleNamespace(create_task=asyncio.create_task, wait=wait, sleep=sleep),
+    )
+
     async def run():
-        from PIL import ImageDraw
+        events = iter(
+            [
+                VisualSample(b"", 0.1, 0.1, 1, (0, 0, 0.1), after),
+                VisualSample(b"", 0.1, 0.17, 2, (0, 0, 0.1), after),
+            ]
+        )
 
-        before = Image.new("RGB", (128, 80), "black")
-        after = before.copy()
-        draw = ImageDraw.Draw(after)
-        for x in range(20, 70, 4):
-            draw.rectangle((x, 20, x + 1, 55), fill="white")
+        async def visual_probe(*args):
+            update = next(events, None)
+            if update is None:
+                await asyncio.Event().wait()
+            clock.now = update.event_at
+            return update
 
-        def sample(image, acquired):
-            buffer = io.BytesIO()
-            image.save(buffer, "PNG")
-            result = ScreenSample(buffer.getvalue())
-            result.acquired_at = acquired
-            result.timestamp_kind = "screen_frame"
-            return result
+        captures = []
+        prepared = sample(after, 0.1)
+        latest = sample(after, 0.23)
 
-        now = time.monotonic()
-        origin = sample(before, now - 0.4)
-        full = sample(after, now - 0.2)
-        first = VisualSample(b"", now - 0.2, now - 0.2, 1, (0, 0, 1), after)
-        idle = VisualSample(b"", now - 0.2, now - 0.1, 2, (0, 0, 1), after)
-        capture = SimpleNamespace(
-            visual_probe=AsyncMock(side_effect=[first, idle]),
-            capture=AsyncMock(return_value=full),
+        async def capture(deadline):
+            captures.append(clock.now)
+            return latest if clock.now >= 0.25 and frame_changed else prepared
+
+        def current_frame_id():
+            return (0, 0, 0.23 if frame_changed and clock.now >= 0.25 else 0.1)
+
+        source = SimpleNamespace(
+            visual_probe=visual_probe,
+            capture=capture,
+            current_frame_id=current_frame_id,
             reusable=lambda *args: True,
-            dispatch_completed_at=now - 0.3,
+            dispatch_completed_at=0,
             target=object(),
             permission=1,
-            started_at=full.acquired_at,
-            published_at=now,
+            started_at=0.1,
+            published_at=0.2,
         )
         agent = Executor(
             "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
         )
         result = await agent.native_settle(
-            capture,
-            origin,
+            source,
+            sample(before, 0),
             None,
-            now - 0.25,
-            now + 0.12,
+            0,
+            0.4,
             "task",
             [],
             None,
@@ -258,8 +299,10 @@ def test_native_settle_reuses_fresh_stable_visual_evidence():
             0,
             [],
         )
-        assert result is full
-        capture.capture.assert_awaited_once()
+        assert clock.now >= 0.25
+        assert captures[0] == pytest.approx(0.2)
+        assert len(captures) == (2 if frame_changed else 1)
+        assert result is (latest if frame_changed else prepared)
 
     asyncio.run(run())
 
@@ -634,63 +677,6 @@ def test_first_reply_is_independent_of_post_action(monkeypatch, post_action, mat
     asyncio.run(run())
 
 
-def test_older_local_change_cannot_release_but_same_frame_can():
-    async def run():
-        from PIL import ImageDraw
-
-        before = Image.new("RGB", (128, 80), "black")
-        after = before.copy()
-        draw = ImageDraw.Draw(after)
-        for x in range(20, 48, 4):
-            draw.rectangle((x, 20, x + 1, 35), fill="white")
-
-        def sample(image, acquired):
-            buffer = io.BytesIO()
-            image.save(buffer, "PNG")
-            result = ScreenSample(buffer.getvalue())
-            result.acquired_at = acquired
-            result.timestamp_kind = "screen_frame"
-            return result
-
-        now = time.monotonic()
-        origin = sample(before, now - 0.5)
-        old = sample(before, now - 0.3)
-        full = sample(after, now - 0.2)
-        first = VisualSample(b"", now - 0.2, now - 0.2, 1, (0, 0, 1), after)
-        idle = VisualSample(b"", now - 0.2, now - 0.1, 2, (0, 0, 1), after)
-        capture = SimpleNamespace(
-            visual_probe=AsyncMock(side_effect=[first, idle]),
-            capture=AsyncMock(side_effect=[old, full]),
-            reusable=lambda *args: True,
-            dispatch_completed_at=now - 0.4,
-            target=object(),
-            permission=1,
-            started_at=now - 0.2,
-            published_at=now,
-        )
-        agent = Executor(
-            "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()
-        )
-        result = await agent.native_settle(
-            capture,
-            origin,
-            None,
-            now - 0.1,
-            now + 0.12,
-            "task",
-            [],
-            None,
-            None,
-            [],
-            0,
-            [],
-        )
-        assert result is None
-        assert capture.capture.await_count == 1
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("hosted", [False, True])
 def test_timed_release_survives_without_visual_stability(monkeypatch, hosted):
     import gateway.executor.browser as browser
@@ -725,6 +711,7 @@ def test_timed_release_survives_without_visual_stability(monkeypatch, hosted):
             permission=1,
             started_at=0,
             published_at=0,
+            dispatch_completed_at=0,
         )
         agent = Executor(
             "http://localhost/v1", "test", Tabs([Mock()]), AsyncMock(), AsyncMock()

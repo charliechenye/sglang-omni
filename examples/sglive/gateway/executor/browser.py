@@ -646,7 +646,7 @@ class BrowserActions:
         observed_wait=False,
         held_proposal=False,
     ) -> ScreenSample | None:
-        """Share full observations between visual release and scheduled Draft admission."""
+        """Prepare observations from visual events and release them on the original timer."""
         probe = started + ANSWERED_AT_S
         times = {probe} if origin is not None and deadline > probe + 0.05 else set()
         if self.prefill and deadline > probe + 0.05:
@@ -663,11 +663,13 @@ class BrowserActions:
         visual = stable_visual = None
         stable_since = None
         was_ready = False
-        observation = previous_preview = None
-        visual_available = origin is not None
+        previous_preview = None
+        visual_available = origin is not None and probe in times
         hosted_sent = stop_preview_captures = False
         visual_task = None
         visual_task_deadline = 0.0
+        preparation_attempted = False
+        prepared = prepared_frame_id = None
         try:
             while time.monotonic() < deadline:
                 now = time.monotonic()
@@ -679,8 +681,20 @@ class BrowserActions:
                             visual_task = asyncio.create_task(
                                 capture.visual_probe(sequence, wake)
                             )
+                        visual_wake = wake
+                        if (
+                            times
+                            and times[0] == probe
+                            and not preparation_attempted
+                            and visual is not None
+                            and stable_since is not None
+                            and visual.event_at >= stable_since + 2 / 30
+                            and was_ready
+                        ):
+                            visual_wake = probe - 0.05
                         done, _ = await asyncio.wait(
-                            [visual_task], timeout=max(0, wake - time.monotonic())
+                            [visual_task],
+                            timeout=max(0, visual_wake - time.monotonic()),
                         )
                         if done:
                             update = visual_task.result()
@@ -720,59 +734,34 @@ class BrowserActions:
                     else:
                         await asyncio.sleep(wake - now)
                 if (
-                    time.monotonic() < wake
+                    times
+                    and times[0] == probe
+                    and not preparation_attempted
+                    and 0 < probe - time.monotonic() <= 0.05
                     and visual is not None
-                    and origin is not None
                     and stable_since is not None
                     and visual.event_at >= stable_since + 2 / 30
                     and was_ready
                 ):
-
-                    def matches_visual(sample):
+                    preparation_attempted = True
+                    prepared = await capture.capture(probe)
+                    if (
+                        prepared is not None
+                        and prepared.timestamp_kind == "screen_frame"
+                    ):
+                        frame_id = capture.current_frame_id()
                         if (
-                            sample.timestamp_kind != "screen_frame"
-                            or sample.acquired_at < capture.dispatch_completed_at
-                            or sample.acquired_at < visual.acquired_at
+                            frame_id == visual.frame_id
+                            and frame_id[2] == prepared.acquired_at
                         ):
-                            return False
-                        if sample.acquired_at == visual.acquired_at:
-                            return True
-                        return (
-                            ordinary_settle_ready(origin, sample, region)
-                            and not strong_rgb_change(sample, visual)
-                            and not spatial_visual_change(sample, visual)
-                        )
-
-                    if (
-                        observation is None
-                        or not capture.reusable(capture.target, capture.permission)
-                        or not matches_visual(observation)
-                    ):
-                        observation = await capture.capture(deadline)
-                    if (
-                        observation is not None
-                        and matches_visual(observation)
-                        and capture.reusable(capture.target, capture.permission)
-                    ):
-                        await self.emit(
-                            {
-                                "type": "observation_timing",
-                                "outcome": "released",
-                                "acquired_ns": int(capture.started_at * 1e9),
-                                "published_ns": int(capture.published_at * 1e9),
-                                "dispatch_to_visual_release_ms": (
-                                    time.monotonic() - capture.dispatch_completed_at
-                                )
-                                * 1000,
-                            }
-                        )
-                        return observation
+                            prepared_frame_id = frame_id
                     visual_available = False
-                    visual = None
                 if not times or time.monotonic() < times[0]:
                     continue
                 at = times.pop(0)
                 release_due = origin is not None and at == probe
+                if release_due:
+                    visual_available = False
                 draft_due = (
                     self.prefill is not None
                     and not hosted_sent
@@ -782,7 +771,23 @@ class BrowserActions:
                     release_due or draft_due
                 ):
                     continue
-                sample = await capture.capture(deadline)
+                sample = None
+                frame_changed = (
+                    release_due
+                    and prepared_frame_id is not None
+                    and capture.current_frame_id() != prepared_frame_id
+                )
+                reused_preparation = (
+                    release_due
+                    and prepared is not None
+                    and prepared_frame_id is not None
+                    and capture.reusable(capture.target, capture.permission)
+                    and not frame_changed
+                )
+                if reused_preparation:
+                    sample = prepared
+                else:
+                    sample = await capture.capture(deadline)
                 if sample is None:
                     stop_preview_captures = True
                     continue
@@ -802,6 +807,13 @@ class BrowserActions:
                             "outcome": "released",
                             "acquired_ns": int(capture.started_at * 1e9),
                             "published_ns": int(capture.published_at * 1e9),
+                            "prepared": preparation_attempted,
+                            "prepared_reused": reused_preparation,
+                            "prepared_frame_changed": frame_changed,
+                            "dispatch_to_release_ms": (
+                                time.monotonic() - capture.dispatch_completed_at
+                            )
+                            * 1000,
                         }
                     )
                     return sample
@@ -836,7 +848,7 @@ class BrowserActions:
                     if capture.reusable(capture.target, capture.permission):
                         self.prefill.warm(body)
                         hosted_sent = True
-                observation = previous_preview = sample
+                previous_preview = sample
         finally:
             if visual_task is not None:
                 visual_task.cancel()

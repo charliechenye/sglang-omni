@@ -272,6 +272,24 @@ class ScreenStream:
         finally:
             self.lock.release()
 
+    def current_frame_id(self, generation: int, display_key: tuple):
+        """Return the cached complete frame identity without reading image data."""
+        with self.condition:
+            if (
+                generation != self.generation
+                or generation != self.stream_generation
+                or self.key is None
+                or self.key[:3] != display_key
+                or self.output is None
+                or self.output.latest is None
+            ):
+                return None
+            return (
+                generation,
+                self.output.discontinuities,
+                self.output.latest.acquired_at,
+            )
+
     def wait_visual(
         self,
         generation: int,

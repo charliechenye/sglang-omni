@@ -43,6 +43,13 @@ class NativeCapture:
     def dispatch_completed_at(self) -> float:
         return self.page.last_dispatch
 
+    def current_frame_id(self):
+        target = self.target
+        return self.page.screen_stream.current_frame_id(
+            self.session_generation,
+            (target.display_id, target.display, target.image_size),
+        )
+
     async def visual_probe(self, after: int, deadline: float):
         """Read comparison features from the current display's existing stream."""
         if not self.is_current() or self.page.dispatching:
