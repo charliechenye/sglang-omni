@@ -326,11 +326,27 @@ class Speech:
         if self.screen:
             self.screen.close()
             self.screen = None
-        if self.screen_capture_lease is not None:
-            page, generation = self.screen_capture_lease
-            self.screen_capture_lease = None
-            if self.task is None or self.task.done():
-                asyncio.create_task(page.stop_capture(generation))
+        self.release_listen_capture()
+
+    def release_listen_capture(self) -> None:
+        lease, self.screen_capture_lease = self.screen_capture_lease, None
+        if lease is None:
+            return
+        page, generation = lease
+
+        def release_when_idle(_completed=None):
+            if page.screen_stream.generation != generation:
+                return
+            current = self.screen_capture_lease
+            if current is not None and current[0] is page and current[1] == generation:
+                return
+            task = self.task
+            if task is not None and not task.done():
+                task.add_done_callback(release_when_idle)
+                return
+            asyncio.create_task(page.stop_capture(generation))
+
+        release_when_idle()
 
     async def prefill_screen(self, screen: ScreenPrefill) -> None:
         """Keeps the current screen prefilled until the utterance ends, one request at a time."""
@@ -745,19 +761,15 @@ class Speech:
                 self.last_speech_end = time.perf_counter() - self.silence_s
                 self.speech = []
                 self.preroll.clear()
+                if self.screen_task:
+                    self.pause_screen()
                 if self.pending:
                     self.utterance_final.set()
                     if self.pending.done():
                         if self.screen_capture_lease is not None:
                             self.close_screen()
                         self.pending = None
-                elif (
-                    self.screen_capture_lease is not None
-                    and not self.hooks.hears_user
-                    and (
-                        self.deferred_delegate is None or self.deferred_delegate.done()
-                    )
-                ):
+                elif self.screen_capture_lease is not None:
                     self.close_screen()
                 self.hooks.on_speech_end()
                 self.release()

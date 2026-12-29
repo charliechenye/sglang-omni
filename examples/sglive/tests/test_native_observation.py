@@ -870,7 +870,19 @@ def test_timed_probe_still_admits_draft_when_release_is_not_ready(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("outcome", ["empty", "superseded", "task"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "empty",
+        "superseded",
+        "task",
+        "cancel",
+        "new_owner",
+        "new_generation",
+        "front",
+        "deferred",
+    ],
+)
 def test_listen_capture_follows_utterance_ownership(monkeypatch, outcome):
     from gateway.session import speech
     from gateway.session.gateway import Gateway
@@ -881,53 +893,128 @@ def test_listen_capture_follows_utterance_ownership(monkeypatch, outcome):
         session = Gateway()
         session.broadcast = AsyncMock()
         session.front_inject = AsyncMock()
-        page = Mock(stop_capture=AsyncMock())
-        screen = session.screen = Mock()
-        session.screen_capture_lease = (page, 1)
+        stream = SimpleNamespace(generation=1)
+        stopped = []
+        finished = asyncio.Event()
+
+        async def finish_stop(generation):
+            stopped.append(generation)
+            finished.set()
+
+        def stop_capture(generation):
+            assert stream.generation == generation
+            stream.generation += 1
+            return finish_stop(generation)
+
+        page = Mock(screen_stream=stream, stop_capture=stop_capture)
+        screen = Mock()
+        if outcome != "front":
+            session.screen = screen
+            session.screen_capture_lease = (page, 1)
         final = asyncio.Event()
         final.set()
-        entered = asyncio.Event()
-        gate = asyncio.Event()
+        entered, gate, handed_off, finish = (asyncio.Event() for _ in range(4))
+
+        if outcome == "front":
+            session.hooks = Mock(hears_user=True)
+            session.start_connecting = Mock()
+
+            def open_screen():
+                session.screen = screen
+                session.screen_capture_lease = (page, 1)
+
+            async def prefill(_screen):
+                await asyncio.Event().wait()
+
+            session.open_screen = open_screen
+            session.prefill_screen = prefill
+            await session.on_mic(bytes([208, 7]) * 2048)
+            prefill_task = session.screen_task
+            assert session.screen_capture_lease is not None
+            for _ in range(20):
+                await session.on_mic(bytes(4096))
+                if not session.speech:
+                    break
+            assert not session.speech
+            await finished.wait()
+            await asyncio.gather(prefill_task, return_exceptions=True)
+            assert stopped == [1] and stream.generation == 2
+            await session.http.aclose()
+            return
 
         async def transcribe(audio):
             entered.set()
             await gate.wait()
-            return "task" if outcome == "task" else ""
+            return (
+                "task"
+                if outcome in ("task", "cancel", "new_owner", "new_generation")
+                else ""
+            )
 
         session.transcribe = transcribe
-        if outcome == "task":
+        if outcome in ("task", "cancel", "new_owner", "new_generation"):
             executor = Mock(may_act=asyncio.Event())
 
             async def route(*args, **kwargs):
                 await session.begin_task("task", 0, vision=True, executor=executor)
+                handed_off.set()
+                await finish.wait()
+                if outcome == "task":
+                    await page.stop_capture(1)
 
             session.route_utterance = route
+        if outcome == "deferred":
+            session.deferred_delegate = asyncio.create_task(asyncio.Event().wait())
         session.pending = asyncio.create_task(
             session.handle_utterance(b"audio", 0, final)
         )
         original = session.pending
         await entered.wait()
         if outcome == "superseded":
-            session.screen_capture_lease = (page, 2)
+            session.screen_capture_lease = (page, 1)
             session.pending = asyncio.create_task(asyncio.Event().wait())
             original.cancel()
             await asyncio.gather(original, return_exceptions=True)
-            page.stop_capture.assert_not_awaited()
-            assert session.screen_capture_lease == (page, 2)
+            assert not stopped and stream.generation == 1
             session.pending.cancel()
             await asyncio.gather(session.pending, return_exceptions=True)
-        else:
+        elif outcome in ("empty", "deferred"):
             gate.set()
             await original
-            await asyncio.sleep(0)
-            if outcome == "empty":
-                page.stop_capture.assert_awaited_once_with(1)
-                assert session.screen_capture_lease is None
+            await finished.wait()
+            assert stopped == [1] and stream.generation == 2
+            if outcome == "deferred":
+                session.deferred_delegate.cancel()
+                await asyncio.gather(session.deferred_delegate, return_exceptions=True)
+        else:
+            gate.set()
+            await handed_off.wait()
+            assert not stopped and stream.generation == 1
+            screen.close.assert_not_called()
+            if outcome == "task":
+                finish.set()
+                await original
+                await asyncio.sleep(0)
+                assert stopped == [1] and stream.generation == 2
             else:
-                assert session.task is original
-                assert session.screen_capture_lease is None
-                page.stop_capture.assert_not_awaited()
-                screen.close.assert_not_called()
+                if outcome == "new_owner":
+                    session.screen_capture_lease = (page, 1)
+                elif outcome == "new_generation":
+                    await page.stop_capture(1)
+                    stream.generation = 3
+                original.cancel()
+                await asyncio.gather(original, return_exceptions=True)
+                await asyncio.sleep(0)
+                if outcome == "cancel":
+                    await finished.wait()
+                    assert stopped == [1] and stream.generation == 2
+                elif outcome == "new_owner":
+                    assert not stopped and stream.generation == 1
+                    session.release_listen_capture()
+                    await finished.wait()
+                    assert stopped == [1]
+                else:
+                    assert stopped == [1] and stream.generation == 3
         await session.http.aclose()
 
     asyncio.run(run())
