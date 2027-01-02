@@ -257,6 +257,7 @@ def test_post_prefill_reuses_host_tokens_for_reporting(
             codec=Mock(decode=Mock(return_value=torch.zeros(1, 4))),
             detokenizer=Mock(),
             dry_state=DryState(set()),
+            previous_token=None,
             frame_index=0,
         )
         for i in range(2)
@@ -314,7 +315,7 @@ def test_audio_head_replay_preserves_each_conversations_feedback() -> None:
         noise = torch.randn(
             batch, config.latent_dim, device=device, dtype=torch.bfloat16
         )
-        guidance = torch.linspace(1.0, 2.0, batch, device=device) + step * 0.1
+        guidance = torch.linspace(1.0, 1.7, batch, device=device) + step * 0.1
         expected = runner.model.unscale_latents(
             runner.model.head.sample(hidden, noise, guidance)
         )
@@ -336,7 +337,6 @@ def test_text_draws_preserve_each_conversations_generator(
         pytest.skip("needs CUDA")
     else:
         pass
-    from sglang_omni.models.haru.config import HaruSampling
     from sglang_omni.models.haru.sampling import sample_token
 
     samplings = [
