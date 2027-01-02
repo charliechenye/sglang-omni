@@ -2017,6 +2017,13 @@ def test_a_scroll_on_a_page_that_hangs_still_succeeds():
         "deadline-resumed",
         "deadline-stop",
         "changed_twice",
+        "content-transition",
+        "continuous-motion",
+        "retry-exhausted",
+        "future-revocation",
+        "honest-early",
+        "horizon-stop",
+        "honest-expired",
         "new-wait",
         "expired-changed",
     ],
@@ -2034,6 +2041,7 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
             fallback_confirmations = []
             confirm_preview = executor.confirm_preview
             screenshots, steps, paused_at = [], [], []
+            deadlines = []
             waiting_for_permission = asyncio.Event()
             page_screenshot = page.screenshot
             permission_wait = runner.may_act.wait
@@ -2127,6 +2135,7 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
 
                 result = await adaptive(self, capture_transition)
                 releases.append(result)
+                deadlines.append(self.last_pure_wait_deadline)
                 if scenario in (
                     "deadline-unchanged",
                     "deadline-changed",
@@ -2154,6 +2163,13 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
 
             async def probe(self, deadline):
                 nonlocal proposing
+                if scenario == "continuous-motion" and len(frames) == 3:
+                    color = next(motion_colors, "red")
+                    await page.evaluate(
+                        "(color) => document.body.style.background = color", color
+                    )
+                    proposing = False
+                    return await capture(self, deadline)
                 if proposing or (scenario == "changed" and len(frames) == 2):
                     proposing = False
                     if scenario == "unavailable":
@@ -2181,6 +2197,33 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                 if len(frames) == 1:
                     yield "wait\n"
                 elif len(frames) == 2:
+                    if scenario == "horizon-stop":
+
+                        async def stop():
+                            await asyncio.sleep(0.05)
+                            runner.stopped.set()
+
+                        asyncio.create_task(stop())
+                        yield "done old answer\n"
+                        return
+                    if scenario == "honest-expired":
+                        await asyncio.sleep(max(0, deadlines[0] - time.monotonic()))
+                        yield "done old answer\n"
+                        return
+                    if scenario == "future-revocation":
+
+                        async def revoke():
+                            await asyncio.sleep(0.05)
+                            await page.evaluate(
+                                "document.body.style.background = 'lime'"
+                            )
+
+                        asyncio.create_task(revoke())
+                        yield "done old answer\n"
+                        return
+                    if scenario == "honest-early":
+                        yield "done old answer\n"
+                        return
                     if scenario in ("deadline-pause", "deadline-resumed"):
                         assert len(fallback_confirmations) == 1
                         initial, confirmed = fallback_confirmations[0]
@@ -2215,6 +2258,9 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                     if scenario in (
                         "changed",
                         "changed_twice",
+                        "content-transition",
+                        "continuous-motion",
+                        "retry-exhausted",
                         "new-wait",
                         "slow-changed",
                         "deadline-changed",
@@ -2240,6 +2286,9 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                         in (
                             "changed",
                             "changed_twice",
+                            "content-transition",
+                            "continuous-motion",
+                            "retry-exhausted",
                             "new-wait",
                             "slow-changed",
                             "deadline-changed",
@@ -2254,10 +2303,35 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                 ):
                     assert not any(e.get("status") == "completed" for e in events)
                     yield "click 500 500 Finish\n"
+                elif scenario == "future-revocation" and len(frames) == 3:
+                    assert not any(e.get("status") == "completed" for e in events)
+                    yield "click 500 500 Finish\n"
+                elif scenario == "continuous-motion" and len(frames) == 3:
+                    proposing = True
+                    yield "done new answer\n"
+                elif scenario == "content-transition" and len(frames) == 3:
+                    await page.evaluate("window.contentVersion = 1")
+                    proposing = True
+                    yield "done new answer\n"
+                elif scenario == "content-transition" and len(frames) == 4:
+                    assert not any(e.get("status") == "completed" for e in events)
+                    yield "click 500 500 Finish\n"
+                elif scenario == "retry-exhausted" and len(frames) in (3, 4):
+                    color = "purple" if len(frames) == 3 else "orange"
+                    await page.evaluate(
+                        "(color) => document.body.style.background = color", color
+                    )
+                    proposing = True
+                    yield "done new answer\n"
                 elif scenario == "changed_twice" and len(frames) == 3:
                     assert frames[-1] == refreshes[0].data
                     await page.evaluate("document.body.style.background = 'purple'")
+                    proposing = True
                     yield "done new answer\n"
+                elif scenario == "changed_twice" and len(frames) == 4:
+                    assert len(refreshes) == 2 and frames[-1] == refreshes[-1].data
+                    assert not any(e.get("status") == "completed" for e in events)
+                    yield "click 500 500 Finish\n"
                 elif scenario == "new-wait" and len(frames) == 3:
                     assert frames[-1] == refreshes[0].data
                     yield "wait\n"
@@ -2276,6 +2350,8 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                     in (
                         "changed",
                         "changed_twice",
+                        "content-transition",
+                        "retry-exhausted",
                         "new-wait",
                         "slow-changed",
                         "deadline-changed",
@@ -2303,6 +2379,8 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                     if scenario in (
                         "changed",
                         "changed_twice",
+                        "content-transition",
+                        "retry-exhausted",
                         "new-wait",
                         "slow-changed",
                         "deadline-changed",
@@ -2320,6 +2398,13 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                 await page.evaluate("document.body.style.background = 'purple'")
                 runner.may_act.set()
 
+            motion_colors = iter(("blue", "red", "purple"))
+            if scenario == "content-transition":
+
+                async def content_lines():
+                    return [str(await page.evaluate("window.contentVersion || 0"))]
+
+                monkeypatch.setattr(runner, "read_page_lines", content_lines)
             monkeypatch.setattr(page, "screenshot", screenshot_page)
             monkeypatch.setattr(runner.may_act, "wait", wait_for_permission)
             runner.emit = emit
@@ -2346,7 +2431,26 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                 if resume is not None and not resume.done():
                     resume.cancel()
                     await asyncio.gather(resume, return_exceptions=True)
-            if scenario == "deadline-stop":
+            if scenario == "continuous-motion":
+                assert result == "new answer" and len(frames) == 3
+                assert not await page.evaluate("Boolean(window.finished)")
+            elif scenario == "horizon-stop":
+                assert result is None and len(frames) == 2
+                assert not any(e.get("status") == "completed" for e in events)
+            elif scenario in ("future-revocation", "honest-early", "honest-expired"):
+                assert deadlines[0] is not None
+                assert result == (
+                    "new answer" if scenario == "future-revocation" else "old answer"
+                )
+                assert len(frames) == (4 if scenario == "future-revocation" else 2)
+                assert time.monotonic() >= deadlines[0]
+                if scenario == "future-revocation":
+                    assert await page.evaluate("window.finished === 1")
+            elif scenario == "retry-exhausted":
+                assert result is None and len(frames) == 4
+                assert not any(e.get("status") == "completed" for e in events)
+                assert not await page.evaluate("Boolean(window.finished)")
+            elif scenario == "deadline-stop":
                 assert result is None and len(frames) == 1
                 assert len(screenshots) == paused_at[0][0]
                 assert len(fallback_confirmations) == 1
@@ -2369,16 +2473,20 @@ def test_pure_wait_terminal_freshness(monkeypatch, scenario):
                         len(frames) == 4 and await page.evaluate("window.finished") == 1
                     )
                     assert len(refreshes) == 1
-                elif scenario == "changed_twice":
-                    assert len(refreshes) == 1 and len(frames) == 3
+                elif scenario in ("changed_twice", "content-transition"):
+                    assert len(refreshes) == 2 and len(frames) == 5
+                    assert await page.evaluate("window.finished === 1")
                 elif scenario == "new-wait":
                     assert len(refreshes) == 2 and len(frames) == 6
+                    assert deadlines[1] > deadlines[0]
                 else:
                     assert len(refreshes) == int(
                         scenario
                         in (
                             "changed",
                             "changed_twice",
+                            "content-transition",
+                            "retry-exhausted",
                             "new-wait",
                             "slow-changed",
                             "deadline-changed",

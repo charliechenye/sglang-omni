@@ -710,6 +710,68 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                 and not self.page.is_closed()
             )
 
+        async def confirm_terminal_change(
+            capture: WaitCapture,
+            reference: ScreenSample,
+            fresh: ScreenSample,
+            lines: list[str] | None,
+            deadline: float,
+        ) -> tuple[bool, ScreenSample, bool]:
+            latest = fresh
+            observed = False
+            content_changed = False
+            try:
+                async with asyncio.timeout_at(deadline):
+                    previous_lines = await self.read_page_lines()
+            except TimeoutError:
+                return False, latest, False
+
+            content_pending = (
+                lines is not None
+                and previous_lines is not None
+                and lines != previous_lines
+            )
+
+            async def observe(until: float) -> ScreenSample | None:
+                nonlocal latest, observed, previous_lines, content_changed
+                sample = await capture.capture(until)
+                if sample is None:
+                    return None
+                latest = sample
+                try:
+                    async with asyncio.timeout_at(until):
+                        current_lines = await self.read_page_lines()
+                except TimeoutError:
+                    current_lines = None
+                observed = observed or not content_pending or current_lines is not None
+                content_changed = (
+                    lines is not None
+                    and current_lines is not None
+                    and current_lines == previous_lines
+                    and current_lines != lines
+                )
+                previous_lines = current_lines
+                return sample
+
+            strong = (
+                classify_wait_change(reference, fresh, strong_only=True)
+                is VisualChange.STRONG
+            )
+            if strong or content_pending:
+                confirmed = await confirm_preview(
+                    fresh,
+                    observe,
+                    deadline=deadline,
+                    require_agreement=True,
+                    reference=reference,
+                )
+                return (
+                    confirmed is not None or content_changed,
+                    latest,
+                    observed or confirmed is not None,
+                )
+            return False, latest, True
+
         async def accept() -> None:
             if self.accept_request is not None:
                 await self.accept_request()
@@ -795,6 +857,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
         pending_frame = None
         pending_pure_wait = False
         pending_wait_owner = None
+        terminal_retry_depth = 0
         settle_origin: ScreenSample | None = None
         settle_region = None
         settle_surface = None
@@ -1229,6 +1292,9 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                 else:
                     pending, pending_frame = pending_frame, None
                     from_pure_wait, pending_pure_wait = pending_pure_wait, False
+                    terminal_retry = terminal_retry_depth > 0
+                    if terminal_retry and terminal_only:
+                        return None
                     wait_owner, pending_wait_owner = pending_wait_owner, None
                     if pending is not None and not (
                         self.may_act.is_set()
@@ -1241,7 +1307,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                     else:
                         pass
                     if (
-                        from_pure_wait
+                        (from_pure_wait or terminal_retry)
                         and pending is not None
                         and not terminal_only
                         and not (
@@ -1287,10 +1353,14 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                         shot = pending[1].data
                         self.browser_zoom = pending[0].browser_zoom
                         observed_at = pending[0].started_at
-                    elif settled_shot is not None and self.page is settled_page:
+                    elif (
+                        settled_shot is not None
+                        and self.page is settled_page
+                        and not terminal_retry
+                    ):
                         shot = settled_shot
                     else:
-                        if from_pure_wait and not terminal_only:
+                        if (from_pure_wait or terminal_retry) and not terminal_only:
                             decision_capture = WaitCapture(
                                 self.page, self.tabs.generation, self.may_act.generation
                             )
@@ -2248,6 +2318,27 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                             ):
                                 if self.stopped.is_set():
                                     return None
+                                terminal_deadline = (
+                                    wait_pace.last_pure_wait_deadline
+                                    if wait_pace is not None and not MACOS
+                                    else None
+                                )
+                                if (
+                                    terminal_deadline is not None
+                                    and self.may_act.is_set()
+                                ):
+                                    remaining = max(
+                                        0.0, terminal_deadline - monotonic()
+                                    )
+                                    if remaining:
+                                        try:
+                                            await asyncio.wait_for(
+                                                self.stopped.wait(), remaining
+                                            )
+                                        except TimeoutError:
+                                            pass
+                                if self.stopped.is_set():
+                                    return None
                                 self.tabs.follow()
                                 valid = (
                                     self.may_act.is_set()
@@ -2262,22 +2353,12 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                         decision_capture.revision,
                                     )
                                 )
-                                fresh = None
-                                if valid:
-                                    deadline = monotonic() + browser.SETTLE_S
-                                    try:
-                                        async with asyncio.timeout_at(deadline):
-                                            fresh = await decision_capture.capture(
-                                                deadline
-                                            )
-                                    except TimeoutError:
-                                        fresh = None
-                                    self.tabs.follow()
-                                    valid = (
+
+                                def terminal_capture_valid() -> bool:
+                                    return (
                                         self.may_act.is_set()
                                         and not self.stopped.is_set()
                                         and not self.tabs.opening
-                                        and fresh is not None
                                         and decision_capture.matches_surface(
                                             self.page,
                                             self.tabs.generation,
@@ -2292,15 +2373,47 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                             decision_capture.capture_revision,
                                         )
                                     )
+
+                                fresh = None
+                                if valid:
+                                    deadline = monotonic() + browser.SETTLE_S
+                                    try:
+                                        async with asyncio.timeout_at(deadline):
+                                            fresh = await decision_capture.capture(
+                                                deadline
+                                            )
+                                    except TimeoutError:
+                                        fresh = None
+                                    self.tabs.follow()
+                                    valid = (
+                                        fresh is not None and terminal_capture_valid()
+                                    )
                                 if self.stopped.is_set():
                                     return None
-                                if (
-                                    not valid
-                                    or classify_wait_change(
+                                stale = valid and (
+                                    classify_wait_change(
                                         decision_sample, fresh, strong_only=True
                                     )
                                     is VisualChange.STRONG
-                                ):
+                                )
+                                if terminal_retry and valid:
+                                    stale, fresh, observed_valid = (
+                                        await confirm_terminal_change(
+                                            decision_capture,
+                                            decision_sample,
+                                            fresh,
+                                            page_lines,
+                                            deadline,
+                                        )
+                                    )
+                                    self.tabs.follow()
+                                    valid = observed_valid and terminal_capture_valid()
+                                if self.stopped.is_set():
+                                    return None
+                                if not valid or stale:
+                                    if terminal_retry_depth >= 2:
+                                        return None
+                                    terminal_retry_depth += 1
                                     guessed = ""
                                     pending_wait_owner = None
                                     if valid and decision_capture.reusable(
@@ -2314,6 +2427,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                     break
                             await frame_scope.aclose()
                             decision_capture = None
+                            terminal_retry_depth = 0
                         if wait_pace is not None and action["action"] not in (
                             "wait",
                             "note",
@@ -3319,6 +3433,7 @@ class Executor(ModelCalls, PageChecks, BrowserActions):
                                                 capture.capture
                                             )
                                         observed_wait = True
+                                        terminal_retry_depth = 0
                                         pending_pure_wait = (
                                             len(results) == communication_results
                                             and not DESKTOP

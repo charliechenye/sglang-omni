@@ -110,6 +110,7 @@ class WaitPace:
     late_wake_used: bool = False
     last_wake_change: VisualChange | None = None
     observed_at: float | None = None
+    last_pure_wait_deadline: float | None = field(default=None, init=False)
     last_wait_eligible: bool = field(default=False, init=False)
     last_wait_deadline: bool = field(default=False, init=False)
     _pending_effect: tuple[ScreenSample, ScreenSample | None] | None = field(
@@ -664,6 +665,9 @@ class WaitPace:
             else:
                 pass
 
+        self.last_pure_wait_deadline = (
+            ordinary_deadline if post_action_surface is None else None
+        )
         self.last_wait_deadline = released is None
         # Only time spent in WAIT repays the time saved by earlier visual releases.
         delta_s = WAIT_TIMEOUT_S - (monotonic() - entered)

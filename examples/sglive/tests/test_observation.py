@@ -523,6 +523,9 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
         options = {"post_action_surface": "tab"} if mixed_reply else {}
         released = await pacing.wait(capture, **options)
         assert released is delayed
+        assert pacing.last_pure_wait_deadline == (
+            None if mixed_reply else pytest.approx(wait.WAIT_TIMEOUT_S)
+        )
         expected = (
             [0, 0.15, 0.25]
             if immediate_progress
@@ -543,6 +546,9 @@ def test_mixed_wait_uses_anchor_without_consuming_delayed_progress(
 
         await pacing.wait(unrelated_change)
         assert now() - entered == pytest.approx(1.5)
+        assert pacing.last_pure_wait_deadline == pytest.approx(
+            entered + wait.WAIT_TIMEOUT_S
+        )
 
     asyncio.run(run())
 
