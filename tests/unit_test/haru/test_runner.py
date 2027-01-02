@@ -12,10 +12,14 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.models.haru import runner as haru_runner
 from sglang_omni.models.haru.codec import VibeVoiceCodec
+from sglang_omni.models.haru.config import HaruSampling
 from sglang_omni.models.haru.model_config import CodecConfig
 from sglang_omni.models.haru.runner import HaruModelRunner, HaruSessionAdapter
+from sglang_omni.models.haru.sampling import DryState
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
+from tests.unit_test.fixtures.accelerator import require_cuda
 
 MAX_SESSIONS = 2
 
@@ -227,9 +231,65 @@ def test_a_torch_codec_stream_resets_outside_inference_mode_after_stepping(
         session_adapter.prompt_builder.shutdown()
 
 
+def test_post_prefill_reuses_host_tokens_for_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = torch.tensor([2, 3])
+    monkeypatch.setattr(haru_runner, "sample_text", Mock(return_value=tokens))
+    runner = object.__new__(HaruModelRunner)
+    runner.model = SimpleNamespace(
+        config=SimpleNamespace(
+            frame_samples=4,
+            sample_rate=24000,
+            pad_token_id=0,
+            eop_token_id=1,
+            lm=SimpleNamespace(eos_token_id=None),
+            latent_dim=4,
+        ),
+        stream_weight=torch.zeros(2, 4),
+        dtype=torch.float32,
+    )
+    runner.sample_audio = Mock(return_value=torch.zeros(2, 4))
+    states = [
+        SimpleNamespace(
+            sampling=HaruSampling(temperature=0),
+            generator=torch.Generator().manual_seed(i),
+            codec=Mock(decode=Mock(return_value=torch.zeros(1, 4))),
+            detokenizer=Mock(),
+            dry_state=DryState(set()),
+            frame_index=0,
+        )
+        for i in range(2)
+    ]
+    requests = [
+        SimpleNamespace(request_id=f"r{i}", data=SimpleNamespace(state=state))
+        for i, state in enumerate(states)
+    ]
+    result = SimpleNamespace(
+        logits_output=SimpleNamespace(
+            next_token_logits=torch.zeros(2, 4), hidden_states=torch.zeros(2, 4)
+        ),
+        next_token_ids=None,
+    )
+
+    runner.post_prefill(result, None, None, requests)
+
+    assert result.next_token_ids is tokens
+    host_tokens = runner.resolve_host_token_ids(result)
+    assert host_tokens.tolist() == [2, 3]
+    outputs = SGLangOutputProcessor().process(
+        result, SimpleNamespace(requests=requests), host_token_ids=host_tokens
+    )
+    assert [outputs[f"r{i}"].data for i in range(2)] == [2, 3]
+    for i, state in enumerate(states):
+        assert state.previous_token.data_ptr() == tokens[i : i + 1].data_ptr()
+        assert state.dry_state.history == [i + 2]
+        state.detokenizer.push.assert_called_once_with(i + 2)
+
+
 @pytest.mark.accelerator
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA graph replay")
 def test_audio_head_replay_preserves_each_conversations_feedback() -> None:
+    require_cuda()
     from sglang_omni.models.haru.meanflow_head import MeanFlowHead
     from sglang_omni.models.haru.model_config import HeadConfig
 
@@ -249,12 +309,12 @@ def test_audio_head_replay_preserves_each_conversations_feedback() -> None:
     runner.capture_audio_head(MAX_SESSIONS)
     assert runner.audio_head_graphs
     saved = []
-    for batch in (2, 1, 2, 3):
+    for step, batch in enumerate((2, 1, 2, 3)):
         hidden = torch.randn(batch, config.hidden_size, device=device)
         noise = torch.randn(
             batch, config.latent_dim, device=device, dtype=torch.bfloat16
         )
-        guidance = torch.linspace(1.0, 2.0, batch, device=device)
+        guidance = torch.linspace(1.0, 2.0, batch, device=device) + step * 0.1
         expected = runner.model.unscale_latents(
             runner.model.head.sample(hidden, noise, guidance)
         )

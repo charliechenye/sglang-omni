@@ -346,11 +346,13 @@ class HaruModelRunner(ModelRunner):
             .numpy()
             .astype("<i2", copy=False)
         )
+        host_tokens = tokens.cpu()
+        self.stage_token_ids(result, host_tokens)
         for request, state, token, token_id, latent, pcm in zip(
             requests,
             states,
             tokens.split(1),
-            tokens.tolist(),
+            host_tokens.tolist(),
             latents,
             pcm_rows,
             strict=True,
